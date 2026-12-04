@@ -1,0 +1,217 @@
+import { Button, CheckBox, AboutSlint, Palette } from "std-widgets.slint";
+
+global Colors {
+    out property <color> background: #101622;
+    out property <color> rail: #151c2a;
+    out property <color> surface: #1a2434;
+    out property <color> border: #2d3b4f;
+    out property <color> text: #f6f3eb;
+    out property <color> muted: #a4b1c2;
+    out property <color> accent: #ffc486;
+    out property <color> mint: #77d4c5;
+}
+
+component RailItem inherits Rectangle {
+    in property <string> name;
+    in property <string> counter;
+    in property <bool> selected;
+    callback activated;
+    accessible-role: button;
+    accessible-label: root.name;
+    accessible-action-default => { root.activated(); }
+    forward-focus: rail-focus;
+    border-width: rail-focus.has-focus ? 1px : 0px;
+    border-color: Colors.accent;
+    rail-focus := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == "\n") { root.activated(); return accept; }
+            return reject;
+        }
+    }
+    height: 42px;
+    border-radius: 8px;
+    background: selected ? #293548 : area.has-hover ? #212c3c : transparent;
+
+    if selected: Rectangle {
+        x: 0;
+        y: 10px;
+        width: 3px;
+        height: parent.height - 20px;
+        border-radius: 2px;
+        background: Colors.accent;
+    }
+    Text { x: 16px; width: 30px; height: 100%; vertical-alignment: center; text: root.counter; color: root.selected ? Colors.accent : Colors.muted; font-size: 12px; font-weight: 700; }
+    Text { x: 45px; width: parent.width - 45px; height: 100%; vertical-alignment: center; text: root.name; color: root.selected ? Colors.text : Colors.muted; font-size: 15px; font-weight: 650; }
+    area := TouchArea { clicked => { root.activated(); } }
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> available: true;
+    callback activated;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.available;
+    accessible-action-default => { if (root.available) { root.activated(); } }
+    forward-focus: action-focus;
+    border-width: action-focus.has-focus ? 2px : 0px;
+    border-color: Colors.text;
+    action-focus := FocusScope {
+        width: 0px;
+        enabled: root.available;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == "\n") { root.activated(); return accept; }
+            return reject;
+        }
+    }
+    height: 47px;
+    border-radius: 9px;
+    background: !available ? #354052 : click-area.has-hover ? #ffd8a6 : Colors.accent;
+    Text { text: root.label; color: root.available ? #20180f : Colors.muted; font-size: 15px; font-weight: 750; horizontal-alignment: center; vertical-alignment: center; }
+    click-area := TouchArea { enabled: root.available; clicked => { root.activated(); } }
+}
+
+export component Launcher inherits Window {
+    title: "Costa Livre 2 | Launcher";
+    preferred-width: 1152px;
+    preferred-height: 718px;
+    min-width: 1000px;
+    min-height: 660px;
+    background: Colors.background;
+    default-font-size: 14px;
+    init => { Palette.color-scheme = ColorScheme.dark; }
+
+    in-out property <int> page: 0;
+    in-out property <bool> beta: false;
+    in-out property <bool> auto-update: false;
+    in property <string> version-text: "Não instalado";
+    in property <string> available-text: "Consultando releases";
+    in property <string> status-text: "Consultando o GitHub…";
+    in property <string> release-notes: "Updates e notícias oficiais do Costa Livre 2.";
+    in property <string> location-text;
+    in property <string> trust-text;
+    in property <string> action-text: "Aguarde";
+    in property <bool> action-enabled;
+    in property <bool> busy;
+    in property <bool> download-running;
+    in property <bool> can-repair;
+    in property <bool> can-rollback;
+    in property <bool> has-game;
+    in property <float> progress;
+    callback primary();
+    callback play-installed();
+    callback refresh();
+    callback cancel-transfer();
+    callback repair();
+    callback rollback();
+    callback preferences-changed();
+    callback releases();
+
+    Rectangle {
+        x: 0px; y: 0px;
+        width: 204px;
+        height: 100%;
+        background: Colors.rail;
+        Rectangle { x: parent.width - 1px; width: 1px; height: 100%; background: Colors.border; }
+        Rectangle {
+            x: 22px; y: 30px; width: 40px; height: 40px; border-radius: 11px; background: Colors.accent;
+            Text { text: "CL"; color: #26201d; font-size: 19px; font-weight: 900; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        Text { x: 72px; y: 31px; text: "COSTA LIVRE 2"; font-weight: 850; color: Colors.text; font-size: 14px; }
+        Text { x: 72px; y: 52px; text: "CENTRAL DO JOGO"; font-weight: 650; color: Colors.muted; font-size: 10px; }
+        Text { x: 24px; y: 118px; text: "NAVEGAÇÃO"; color: Colors.muted; font-size: 11px; font-weight: 700; }
+        RailItem { x: 14px; y: 145px; width: 176px; counter: "01"; name: "Início"; selected: root.page == 0; activated => { root.page = 0; } }
+        RailItem { x: 14px; y: 195px; width: 176px; counter: "02"; name: "Novidades"; selected: root.page == 1; activated => { root.page = 1; } }
+        RailItem { x: 14px; y: 245px; width: 176px; counter: "03"; name: "Amigos"; selected: root.page == 2; activated => { root.page = 2; } }
+        RailItem { x: 14px; y: 295px; width: 176px; counter: "04"; name: "Downloads"; selected: root.page == 3; activated => { root.page = 3; } }
+        RailItem { x: 14px; y: 345px; width: 176px; counter: "05"; name: "Configurações"; selected: root.page == 4; activated => { root.page = 4; } }
+        Rectangle { x: 22px; y: parent.height - 77px; width: 160px; height: 1px; background: Colors.border; }
+        Text { x: 22px; y: parent.height - 52px; text: "WINDOWS   /   V0.1.0"; color: Colors.muted; font-size: 11px; font-weight: 700; }
+    }
+
+    Rectangle {
+        x: 228px; y: 22px; width: parent.width - 252px; height: parent.height - 44px;
+        Text { x: 0px; y: 8px; text: "SANTA LUZ  /  COSTA BRASILEIRA"; color: Colors.muted; font-size: 11px; font-weight: 740; }
+        Rectangle {
+            x: parent.width - 126px; y: 0px; width: 126px; height: 33px;
+            border-radius: 16px; background: #202d3b; border-width: 1px; border-color: Colors.border;
+            Rectangle { x: 12px; y: 13px; width: 7px; height: 7px; border-radius: 4px; background: Colors.mint; }
+            Text { x: 25px; width: 95px; height: 100%; vertical-alignment: center; text: root.beta ? "PRÉ-RELEASES" : "CANAL ESTÁVEL"; font-weight: 750; color: Colors.text; font-size: 10px; }
+        }
+
+        if page == 0: Rectangle {
+            y: 46px; width: 100%; height: parent.height - 46px;
+            Rectangle {
+                x: 0px; y: 0px; width: 100%; height: 360px; border-radius: 15px;
+                background: #1c3244; border-width: 1px; border-color: Colors.border; clip: true;
+                Image { source: @image-url("../assets/orla.svg"); width: 100%; height: 100%; image-fit: cover; }
+                Rectangle { x: 32px; y: 32px; width: 172px; height: 27px; border-radius: 14px; background: #2b3442;
+                    Text { text: "EDIÇÃO PARA WINDOWS"; color: Colors.accent; font-weight: 800; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Text { x: 28px; y: 79px; text: "COSTA LIVRE"; color: Colors.text; font-weight: 900; font-size: 55px; }
+                Text { x: 31px; y: 143px; text: "2"; color: Colors.accent; font-weight: 900; font-size: 64px; }
+                Text { x: 34px; y: 225px; text: "A cidade é tua."; color: Colors.text; font-weight: 700; font-size: 22px; }
+                Text { x: 34px; y: 259px; text: "Da orla de Santa Luz às ruas do interior."; color: #e4eaf3; font-size: 13px; }
+                ActionButton { x: 34px; y: 296px; width: 183px; label: root.action-text; available: root.action-enabled; activated => { root.primary(); } }
+                if root.has-game && !root.download-running && root.action-text != "Jogar": Button { x: 228px; y: 300px; width: 142px; height: 39px; text: "Jogar instalada"; clicked => { root.play-installed(); } }
+            }
+            Rectangle {
+                y: 374px; width: 100%; height: 92px; border-radius: 12px; background: Colors.surface; border-width: 1px; border-color: Colors.border;
+                Text { x: 19px; y: 13px; text: "ESTADO DO JOGO"; color: Colors.mint; font-size: 10px; font-weight: 800; }
+                Text { x: 19px; y: 31px; width: parent.width - 175px; text: root.status-text; color: Colors.text; font-size: 14px; overflow: elide; }
+                Rectangle { x: 19px; y: 64px; width: parent.width - 178px; height: 5px; border-radius: 2px; background: #344054;
+                    Rectangle { width: clamp(root.progress, 0, 1) * parent.width; height: 100%; border-radius: 2px; background: Colors.accent; }
+                }
+                Button { x: parent.width - 144px; y: 23px; width: 124px; height: 43px; text: root.download-running ? "Cancelar" : "Buscar update"; enabled: !root.busy || root.download-running; clicked => { if root.download-running { root.cancel-transfer(); } else { root.refresh(); } } }
+            }
+            Rectangle {
+                y: 480px; width: 100%; height: 58px; border-radius: 10px; background: #151e2c;
+                Text { x: 17px; y: 19px; text: "INSTALADA  ·  " + root.version-text; color: Colors.muted; font-size: 12px; font-weight: 700; }
+                Text { x: parent.width / 2; y: 19px; width: parent.width / 2 - 16px; overflow: elide; text: "DISPONÍVEL  ·  " + root.available-text; color: Colors.text; font-size: 12px; font-weight: 700; }
+            }
+        }
+
+        if page != 0: Rectangle {
+            y: 46px; width: 100%; height: parent.height - 46px;
+            Rectangle {
+                x: 0px; y: 0px; width: 100%; height: 150px; border-radius: 15px; clip: true; background: #1c3244;
+                Image { source: @image-url("../assets/orla.svg"); width: 100%; height: 100%; image-fit: cover; }
+                Text { x: 26px; y: 25px; text: "CENTRAL  /  COSTA LIVRE 2"; color: Colors.accent; font-weight: 800; font-size: 11px; }
+                Text { x: 24px; y: 52px; text: root.page == 1 ? "Novidades" : root.page == 2 ? "Amigos" : root.page == 3 ? "Downloads" : "Configurações"; color: Colors.text; font-size: 38px; font-weight: 780; }
+            }
+            Rectangle {
+                y: 166px; width: 100%; height: parent.height - 166px; border-radius: 12px; background: Colors.surface; border-width: 1px; border-color: Colors.border;
+                if root.page == 1: Rectangle {
+                    Text { x: 24px; y: 23px; text: "RELEASES OFICIAIS"; color: Colors.mint; font-size: 11px; font-weight: 750; }
+                    Text { x: 24px; y: 62px; width: parent.width - 48px; wrap: word-wrap; text: root.release-notes; color: Colors.text; font-size: 16px; }
+                    Button { x: 24px; y: 132px; width: 172px; height: 41px; text: "Abrir no GitHub"; clicked => { root.releases(); } }
+                }
+                if root.page == 2: Rectangle {
+                    Text { x: 24px; y: 22px; text: "SOCIAL"; color: Colors.mint; font-size: 11px; font-weight: 750; }
+                    Text { x: 24px; y: 58px; text: "Amigos ficam no jogo por enquanto"; color: Colors.text; font-size: 19px; font-weight: 700; }
+                    Text { x: 24px; y: 97px; width: parent.width - 48px; wrap: word-wrap; text: "Esta versão não conecta à conta Unity. Abra o jogo e use o menu Online para ver teus amigos de verdade."; color: Colors.muted; }
+                }
+                if root.page == 3: Rectangle {
+                    Text { x: 24px; y: 22px; text: "GERENCIAR INSTALAÇÃO"; color: Colors.mint; font-size: 11px; font-weight: 750; }
+                    Text { x: 24px; y: 54px; width: parent.width - 48px; wrap: word-wrap; text: root.status-text; color: Colors.text; font-size: 15px; }
+                    Rectangle { x: 24px; y: 102px; width: parent.width - 48px; height: 6px; border-radius: 3px; background: #344054;
+                        Rectangle { height: 100%; width: clamp(root.progress, 0, 1) * parent.width; background: Colors.accent; border-radius: 3px; }
+                    }
+                    Button { x: 24px; y: 134px; width: 145px; height: 40px; text: "Reparar com a release"; enabled: root.can-repair; clicked => { root.repair(); } }
+                    Button { x: 182px; y: 134px; width: 151px; height: 40px; text: "Voltar à versão anterior"; enabled: root.can-rollback; clicked => { root.rollback(); } }
+                    Button { x: 346px; y: 134px; width: 110px; height: 40px; text: "Cancelar"; enabled: root.download-running; clicked => { root.cancel-transfer(); } }
+                }
+                if root.page == 4: Rectangle {
+                    Text { x: 24px; y: 23px; text: "PREFERÊNCIAS"; color: Colors.mint; font-size: 11px; font-weight: 750; }
+                    CheckBox { x: 24px; y: 49px; width: parent.width - 48px; height: 39px; text: "Instalar atualizações automaticamente"; checked <=> root.auto-update; enabled: !root.busy; toggled => { root.preferences-changed(); } }
+                    CheckBox { x: 24px; y: 91px; width: parent.width - 48px; height: 39px; text: "Incluir versões beta já publicadas"; checked <=> root.beta; enabled: !root.busy; toggled => { root.preferences-changed(); } }
+                    Text { x: 24px; y: 148px; text: "PASTA PADRÃO"; color: Colors.mint; font-size: 11px; font-weight: 750; }
+                    Text { x: 24px; y: 174px; width: parent.width - 48px; overflow: elide; text: root.location-text; color: Colors.text; }
+                    Text { x: 24px; y: 218px; width: parent.width - 48px; wrap: word-wrap; text: root.trust-text; color: Colors.muted; }
+                    AboutSlint { x: 12px; y: 265px; width: 275px; height: 100px; }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,562 @@
+use crate::release::{Candidate, MAX_ARCHIVE};
+use anyhow::{Context, Result, bail, ensure};
+use fs2::FileExt;
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+    process::{Child, Command},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tempfile::{Builder, NamedTempFile};
+use zip::ZipArchive;
+
+const MAX_EXPANDED: u64 = 18 * 1024 * 1024 * 1024;
+const MAX_FILES: usize = 60_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Installed {
+    pub tag: String,
+    pub asset_id: u64,
+    pub directory: String,
+    pub executable: PathBuf,
+    pub published: String,
+}
+
+fn paths_for(root: &Path) -> Result<()> {
+    fs::create_dir_all(root.join("versions"))?;
+    fs::create_dir_all(root.join("active"))?;
+    Ok(())
+}
+
+pub fn lock(root: &Path) -> Result<File> {
+    paths_for(root)?;
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("launcher.lock"))?;
+    FileExt::try_lock_exclusive(&f).context("já existe outro launcher usando essa instalação")?;
+    Ok(f)
+}
+
+pub fn default_root() -> PathBuf {
+    if let Some(p) = std::env::var_os("LOCALAPPDATA") {
+        PathBuf::from(p).join("CostaLivre2Launcher")
+    } else {
+        dirs_for_dev().join("costa-livre-2-launcher")
+    }
+}
+
+#[cfg(not(windows))]
+fn dirs_for_dev() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+#[cfg(windows)]
+fn dirs_for_dev() -> PathBuf {
+    std::env::temp_dir()
+}
+
+fn ordered_markers(root: &Path) -> Vec<PathBuf> {
+    let Ok(items) = fs::read_dir(root.join("active")) else {
+        return Vec::new();
+    };
+    let mut paths = items
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u128>().ok())
+                .is_some()
+                && p.extension().and_then(|s| s.to_str()) == Some("json")
+        })
+        .collect::<Vec<_>>();
+    paths.sort_unstable_by(|a, b| b.cmp(a));
+    paths
+}
+
+pub fn installed(root: &Path) -> Option<Installed> {
+    ordered_markers(root)
+        .into_iter()
+        .find_map(|p| read_marker(root, &p))
+}
+
+pub fn previous(root: &Path) -> Option<Installed> {
+    let active = installed(root)?;
+    ordered_markers(root)
+        .into_iter()
+        .filter_map(|p| read_marker(root, &p))
+        .find(|v| v.directory != active.directory)
+}
+
+fn read_marker(root: &Path, p: &Path) -> Option<Installed> {
+    let meta = fs::symlink_metadata(p).ok()?;
+    if !meta.is_file() || meta.len() > 16384 {
+        return None;
+    }
+    let v: Installed = serde_json::from_slice(&fs::read(p).ok()?).ok()?;
+    let exe = executable_path(root, &v).ok()?;
+    if exe.is_file() && valid_unity_player(&exe) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn executable_path(root: &Path, v: &Installed) -> Result<PathBuf> {
+    let dir = Path::new(&v.directory);
+    ensure!(
+        dir.components().count() == 1,
+        "identificador de instalação inválido"
+    );
+    safe_path(dir)?;
+    safe_path(&v.executable)?;
+    Ok(root.join("versions").join(dir).join(&v.executable))
+}
+
+fn valid_unity_player(exe: &Path) -> bool {
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    let Some(stem) = exe.file_stem().and_then(|p| p.to_str()) else {
+        return false;
+    };
+    let canonical: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    canonical == "costalivre2"
+        && exe
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        && dir.join("UnityPlayer.dll").is_file()
+        && dir
+            .join(format!("{stem}_Data"))
+            .join("globalgamemanagers")
+            .is_file()
+}
+
+fn safe_path(path: &Path) -> Result<()> {
+    ensure!(
+        path.components().count() > 0 && path.components().count() <= 32,
+        "caminho de arquivo inválido"
+    );
+    for part in path.components() {
+        let Component::Normal(os) = part else {
+            bail!("caminho fora da pasta do jogo");
+        };
+        let name = os.to_str().context("nome de arquivo inválido")?;
+        let base = name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        let device = matches!(
+            base.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ["COM", "LPT"].into_iter().any(|p| {
+            base.strip_prefix(p).is_some_and(|s| {
+                [
+                    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³",
+                ]
+                .contains(&s)
+            })
+        });
+        ensure!(
+            !name.is_empty()
+                && name.len() <= 255
+                && !name.ends_with([' ', '.'])
+                && !device
+                && !name
+                    .chars()
+                    .any(|c| c.is_control() || "<>:\"|?*\\/".contains(c)),
+            "nome de arquivo incompatível"
+        );
+    }
+    Ok(())
+}
+
+fn next_id(root: &Path) -> Result<u128> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let max = ordered_markers(root)
+        .first()
+        .and_then(|p| p.file_stem()?.to_str()?.parse::<u128>().ok())
+        .unwrap_or(0);
+    Ok(now.max(
+        max.checked_add(1)
+            .context("registro de instalação inválido")?,
+    ))
+}
+
+fn activate(root: &Path, v: &Installed, id: u128) -> Result<()> {
+    ensure!(
+        valid_unity_player(&executable_path(root, v)?),
+        "instalação incompleta"
+    );
+    let active = root.join("active");
+    let mut tmp = NamedTempFile::new_in(&active)?;
+    serde_json::to_writer(&mut tmp, v)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(active.join(format!("{id:039}.json")))?;
+    Ok(())
+}
+
+pub fn activate_previous(root: &Path) -> Result<Installed> {
+    let old = previous(root).context("não há versão anterior disponível")?;
+    activate(root, &old, next_id(root)?)?;
+    Ok(old)
+}
+
+pub fn launch(root: &Path, version: &Installed) -> Result<Child> {
+    ensure!(cfg!(windows), "o jogo pode ser aberto apenas no Windows");
+    let exe = executable_path(root, version)?;
+    ensure!(
+        valid_unity_player(&exe),
+        "a instalação perdeu arquivos; use Reparar"
+    );
+    let work = exe.parent().context("pasta do jogo inválida")?;
+    Ok(Command::new(&exe).current_dir(work).spawn()?)
+}
+
+fn transfer(
+    client: &Client,
+    c: &Candidate,
+    archive: &Path,
+    cancel: &AtomicBool,
+    notify: &mut impl FnMut(f32, String),
+) -> Result<()> {
+    let free = fs2::available_space(archive.parent().unwrap())?;
+    ensure!(
+        c.size <= MAX_ARCHIVE && free > c.size + 96 * 1024 * 1024,
+        "espaço insuficiente para baixar"
+    );
+    let mut resp = client.get(c.url.clone()).send()?.error_for_status()?;
+    if let Some(n) = resp.content_length() {
+        ensure!(n == c.size, "tamanho da release não confere");
+    }
+    let mut out = File::create(archive)?;
+    let mut sha = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut written = 0u64;
+    let mut last = std::time::Instant::now();
+    loop {
+        ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
+        let n = resp.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        written += n as u64;
+        ensure!(written <= c.size, "pacote maior que o anunciado");
+        out.write_all(&buf[..n])?;
+        sha.update(&buf[..n]);
+        if last.elapsed().as_millis() >= 150 {
+            notify(
+                (written as f32 / c.size as f32) * 0.72,
+                format!(
+                    "{:.0} de {:.0} MB baixados",
+                    written as f64 / 1e6,
+                    c.size as f64 / 1e6
+                ),
+            );
+            last = std::time::Instant::now();
+        }
+    }
+    ensure!(
+        written == c.size && hex::encode(sha.finalize()) == c.sha256,
+        "pacote incompleto ou SHA-256 inválido; nada foi instalado"
+    );
+    out.sync_all()?;
+    Ok(())
+}
+
+fn extract(
+    zip: &mut ZipArchive<File>,
+    target: &Path,
+    cancel: &AtomicBool,
+    notify: &mut impl FnMut(f32, String),
+) -> Result<PathBuf> {
+    ensure!(
+        zip.len() > 0 && zip.len() <= MAX_FILES,
+        "quantidade de arquivos fora do limite"
+    );
+    let required = (0..zip.len()).try_fold(0u64, |total, i| -> Result<_> {
+        let bytes = zip.by_index(i)?.size();
+        total
+            .checked_add(bytes)
+            .context("arquivo expandido grande demais")
+    })?;
+    ensure!(
+        required <= MAX_EXPANDED && fs2::available_space(target)? > required + 96 * 1024 * 1024,
+        "espaço insuficiente para instalar"
+    );
+    let mut player = None;
+    let mut exe_candidates = Vec::new();
+    let total_files = zip.len();
+    for i in 0..total_files {
+        ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
+        let mut entry = zip.by_index(i)?;
+        // ZIP paths are defined with forward slashes; reject other separators on every host.
+        ensure!(
+            !entry.name().contains('\\') && !entry.name().chars().any(|c| c.is_control()),
+            "nome inválido no ZIP"
+        );
+        let path = entry
+            .enclosed_name()
+            .context("arquivo ZIP tentou sair da pasta de instalação")?;
+        safe_path(&path)?;
+        let file_type = entry.unix_mode().unwrap_or(0) & 0o170000;
+        ensure!(
+            matches!(file_type, 0 | 0o040000 | 0o100000),
+            "link ou arquivo especial não permitido"
+        );
+        let to = target.join(&path);
+        if entry.is_dir() {
+            fs::create_dir_all(&to)?;
+        } else {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut dest = OpenOptions::new().write(true).create_new(true).open(&to)?;
+            let size = entry.size();
+            let count = io::copy(&mut entry.by_ref().take(size + 1), &mut dest)?;
+            ensure!(count == size, "arquivo com tamanho diferente do declarado");
+            dest.sync_all()?;
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            {
+                exe_candidates.push(path);
+            }
+        }
+        if i % 50 == 0 {
+            notify(
+                0.74 + 0.24 * i as f32 / total_files as f32,
+                "Preparando os arquivos do jogo…".into(),
+            );
+        }
+    }
+    for exe in exe_candidates {
+        if valid_unity_player(&target.join(&exe)) {
+            ensure!(
+                player.is_none(),
+                "mais de um executável Costa Livre 2 no pacote"
+            );
+            player = Some(exe);
+        }
+    }
+    player.context("o ZIP não contém Costa Livre 2.exe, UnityPlayer.dll e a pasta _Data juntos")
+}
+
+pub fn install(
+    root: &Path,
+    client: &Client,
+    c: &Candidate,
+    cancel: &AtomicBool,
+    mut notify: impl FnMut(f32, String),
+) -> Result<Installed> {
+    paths_for(root)?;
+    let stage = Builder::new()
+        .prefix(".download-")
+        .tempdir_in(root.join("versions"))?;
+    let archive = stage.path().join("game.zip");
+    let payload = stage.path().join("payload");
+    fs::create_dir(&payload)?;
+    transfer(client, c, &archive, cancel, &mut notify)?;
+    notify(0.73, "Integridade verificada. Instalando…".into());
+    let mut zip = ZipArchive::new(File::open(&archive)?)?;
+    let executable = extract(&mut zip, &payload, cancel, &mut notify)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
+    let id = next_id(root)?;
+    let directory = format!("{}-{id:039}", c.asset_id);
+    fs::rename(&payload, root.join("versions").join(&directory))?;
+    let installed = Installed {
+        tag: c.tag.clone(),
+        asset_id: c.asset_id,
+        directory,
+        executable,
+        published: c.published.clone(),
+    };
+    activate(root, &installed, id)?;
+    notify(1.0, "Versão instalada e pronta.".into());
+    Ok(installed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn unsafe_archive_paths_are_rejected() {
+        for name in [
+            "../outside",
+            "/abs",
+            "clean/../../outside",
+            "file:stream",
+            "CON.txt",
+            "foo.",
+            "nul .exe",
+            "COM¹.txt",
+            "foo\\outside",
+        ] {
+            assert!(safe_path(Path::new(name)).is_err(), "{name}");
+        }
+        assert!(safe_path(Path::new("CostaLivre2_Data/sharedassets0.assets")).is_ok());
+    }
+
+    #[test]
+    fn extract_finds_player_inside_release_and_rejects_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let z = tmp.path().join("game.zip");
+        let payload = tmp.path().join("payload");
+        let mk = |duplicate| {
+            fs::create_dir_all(&payload).unwrap();
+            let mut zip = ZipWriter::new(File::create(&z).unwrap());
+            for filename in [
+                "Build/Costa Livre 2.exe",
+                "Build/UnityPlayer.dll",
+                "Build/Costa Livre 2_Data/globalgamemanagers",
+            ] {
+                zip.start_file(filename, SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(b"x").unwrap();
+            }
+            if duplicate {
+                zip.start_file("Build/UnityPlayer.dll", SimpleFileOptions::default())
+                    .unwrap_err();
+            }
+            zip.finish().unwrap();
+        };
+        mk(false);
+        let mut zip = ZipArchive::new(File::open(&z).unwrap()).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            extract(&mut zip, &payload, &cancel, &mut |_, _| {}).unwrap(),
+            Path::new("Build/Costa Livre 2.exe")
+        );
+        // A retry cannot overwrite a path already on disk.
+        assert!(extract(&mut zip, &payload, &cancel, &mut |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn download_install_cancel_and_hash_mismatch_keep_current_version() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = build_zip();
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let flag = AtomicBool::new(false);
+        let (first, server) = serve_zip(archive.clone(), 11, "v1");
+        let v1 = install(root.path(), &client, &first, &flag, |_, _| {}).unwrap();
+        server.join().unwrap();
+        let (mut second, server) = serve_zip(archive.clone(), 12, "v2");
+        second.sha256 = "00".repeat(32);
+        assert!(install(root.path(), &client, &second, &flag, |_, _| {}).is_err());
+        server.join().unwrap();
+        assert_eq!(installed(root.path()).unwrap().tag, "v1");
+        let (third, server) = serve_zip(archive.clone(), 13, "v3");
+        flag.store(true, Ordering::Relaxed);
+        assert!(install(root.path(), &client, &third, &flag, |_, _| {}).is_err());
+        server.join().unwrap();
+        assert_eq!(installed(root.path()).unwrap().directory, v1.directory);
+        let (fourth, server) = serve_zip(archive, 14, "v4");
+        flag.store(false, Ordering::Relaxed);
+        assert!(install(root.path(), &client, &fourth, &flag, |_, _| {}).is_ok());
+        server.join().unwrap();
+        assert_eq!(installed(root.path()).unwrap().tag, "v4");
+        assert!(root.path().join("versions").join(v1.directory).is_dir());
+    }
+
+    fn build_zip() -> Vec<u8> {
+        let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for name in [
+            "CostaLivre2.exe",
+            "UnityPlayer.dll",
+            "CostaLivre2_Data/globalgamemanagers",
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"synthetic local fixture").unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+    fn serve_zip(
+        bytes: Vec<u8>,
+        asset_id: u64,
+        tag: &str,
+    ) -> (Candidate, std::thread::JoinHandle<()>) {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/game.zip", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let candidate = Candidate {
+            tag: tag.into(),
+            asset_id,
+            size: bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(&bytes)),
+            url,
+            published: "2026-12-04".into(),
+        };
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 2048]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = stream.write_all(&bytes);
+        });
+        (candidate, worker)
+    }
+
+    #[test]
+    fn versions_are_transactional_and_rollback_preserves_older_data() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let a = Installed {
+            tag: "v1".into(),
+            asset_id: 12,
+            directory: "first".into(),
+            executable: "CostaLivre2.exe".into(),
+            published: "2026-11-10".into(),
+        };
+        let mut b = a.clone();
+        b.tag = "v2".into();
+        b.directory = "second".into();
+        paths_for(p).unwrap();
+        for v in [&a, &b] {
+            let folder = p.join("versions").join(&v.directory);
+            fs::create_dir_all(folder.join("CostaLivre2_Data")).unwrap();
+            fs::write(folder.join("CostaLivre2.exe"), b"exe").unwrap();
+            fs::write(folder.join("UnityPlayer.dll"), b"dll").unwrap();
+            fs::write(folder.join("CostaLivre2_Data/globalgamemanagers"), b"data").unwrap();
+        }
+        activate(p, &a, 12).unwrap();
+        activate(p, &b, 15).unwrap();
+        fs::write(
+            p.join("active").join(format!("{:039}.json", 20)),
+            b"{partial",
+        )
+        .unwrap();
+        assert_eq!(installed(p).unwrap().tag, "v2");
+        assert_eq!(activate_previous(p).unwrap().tag, "v1");
+        assert_eq!(installed(p).unwrap().tag, "v1");
+        assert_eq!(previous(p).unwrap().tag, "v2");
+    }
+}

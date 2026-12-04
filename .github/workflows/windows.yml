@@ -1,0 +1,48 @@
+name: Build launcher Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-launcher-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CARGO_TERM_COLOR: always
+      CL2_RELEASE_PUBLIC_KEY: ${{ vars.CL2_RELEASE_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Preparar Rust
+        shell: pwsh
+        run: |
+          rustup default stable
+          rustc --version
+      - name: Testar o instalador
+        run: cargo test --no-default-features --locked
+      - name: Compilar launcher nativo
+        run: cargo build --release --locked
+      - name: Testar consulta ao repo de downloads
+        shell: pwsh
+        run: |
+          cargo run --release --locked -- --check-release
+      - name: Empacotar
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item target/release/costa-livre-launcher.exe package/CostaLivre2-Launcher.exe
+          Copy-Item README.md package
+          Compress-Archive -Path package/* -DestinationPath CostaLivre2-Launcher-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CostaLivre2-Launcher-Windows-x64
+          path: CostaLivre2-Launcher-Windows-x64.zip
+          if-no-files-found: error
