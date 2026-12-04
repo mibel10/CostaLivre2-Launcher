@@ -7,16 +7,58 @@ use std::{io::Read, time::Duration};
 pub const REPO: &str = "mibel10/CostaLivre2-Downloads";
 pub const MAX_ARCHIVE: u64 = 2 * 1024 * 1024 * 1024;
 const API: &str = "https://api.github.com/repos/mibel10/CostaLivre2-Downloads/releases?per_page=30";
-const MANIFEST: &str = "windows-update.json";
-const SIGNATURE: &str = "windows-update.sig";
 pub const SIGNING_KEY: Option<&str> = match option_env!("CL2_RELEASE_PUBLIC_KEY") {
     Some(s) if !s.is_empty() => Some(s),
     _ => None,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Windows,
+    Linux,
+}
+
+impl Platform {
+    pub fn current() -> Result<Self> {
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("windows", "x86_64") => Ok(Self::Windows),
+            ("linux", "x86_64") => Ok(Self::Linux),
+            _ => bail!("este launcher é para Windows e Linux x64"),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows",
+            Self::Linux => "Linux",
+        }
+    }
+    fn manifest(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Windows => ("windows-update.json", "windows-update.sig"),
+            Self::Linux => ("linux-update.json", "linux-update.sig"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Archive {
+    WindowsZip,
+    LinuxTarGz,
+}
+
+impl Archive {
+    pub fn platform(self) -> Platform {
+        match self {
+            Self::WindowsZip => Platform::Windows,
+            Self::LinuxTarGz => Platform::Linux,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Candidate {
     pub tag: String,
+    pub archive: Archive,
     pub asset_id: u64,
     pub size: u64,
     pub sha256: String,
@@ -130,6 +172,38 @@ fn windows_zip(name: &str) -> bool {
         })
 }
 
+fn archive_for(name: &str, platform: Platform) -> Option<Archive> {
+    if platform == Platform::Windows {
+        return windows_zip(name).then_some(Archive::WindowsZip);
+    }
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".tar.gz")?;
+    let mut linux = false;
+    for token in stem.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(
+            token,
+            "windows"
+                | "win"
+                | "win64"
+                | "xbox"
+                | "android"
+                | "macos"
+                | "arm64"
+                | "aarch64"
+                | "i686"
+                | "debug"
+                | "symbols"
+                | "server"
+                | "launcher"
+        ) || (token == "x86" && !stem.contains("x86_64"))
+        {
+            return None;
+        }
+        linux |= matches!(token, "linux" | "linux64");
+    }
+    linux.then_some(Archive::LinuxTarGz)
+}
+
 fn read_small(client: &Client, url: &str, limit: usize) -> Result<Vec<u8>> {
     let response = client.get(url).send()?.error_for_status()?;
     let mut output = Vec::new();
@@ -163,24 +237,31 @@ pub fn check(client: &Client, allow_beta: bool) -> Result<Option<Candidate>> {
     let mut releases: Vec<Release> = serde_json::from_slice(&response)?;
     // GitHub returns a mix of version tags and beta labels; publication date is authoritative.
     releases.sort_by(|a, b| b.published_at.cmp(&a.published_at));
-    select(&releases, allow_beta, client)
+    select(&releases, allow_beta, client, Platform::current()?)
 }
 
-fn select(releases: &[Release], allow_beta: bool, client: &Client) -> Result<Option<Candidate>> {
+fn select(
+    releases: &[Release],
+    allow_beta: bool,
+    client: &Client,
+    platform: Platform,
+) -> Result<Option<Candidate>> {
     for r in releases {
         if r.draft || (!allow_beta && r.prerelease) || r.published_at.is_none() {
             continue;
         }
-        let mut zips = r
+        let mut packages = r
             .assets
             .iter()
-            .filter(|a| a.state == "uploaded" && windows_zip(&a.name));
-        let Some(a) = zips.next() else {
+            .filter(|a| a.state == "uploaded")
+            .filter_map(|a| archive_for(&a.name, platform).map(|format| (a, format)));
+        let Some((a, archive)) = packages.next() else {
             continue;
         };
-        if zips.next().is_some() {
+        if packages.next().is_some() {
             bail!(
-                "há mais de um ZIP Windows na release {}; publique só um ZIP Windows x64",
+                "há mais de um pacote {} x64 na release {}; publique apenas um por plataforma",
+                platform.name(),
                 r.tag_name
             );
         }
@@ -196,6 +277,7 @@ fn select(releases: &[Release], allow_beta: bool, client: &Client) -> Result<Opt
             .context("o GitHub não informou um SHA-256 válido para esta release")?;
         let c = Candidate {
             tag: r.tag_name.clone(),
+            archive,
             asset_id: a.id,
             size: a.size,
             sha256: digest.to_ascii_lowercase(),
@@ -210,8 +292,9 @@ fn select(releases: &[Release], allow_beta: bool, client: &Client) -> Result<Opt
                     .with_context(|| format!("falta o arquivo assinado {name}"))
                     .and_then(allowed_asset_url)
             };
-            let raw = read_small(client, companion(MANIFEST)?.as_str(), 32_768)?;
-            let sig = read_small(client, companion(SIGNATURE)?.as_str(), 512)?;
+            let (manifest, signature) = platform.manifest();
+            let raw = read_small(client, companion(manifest)?.as_str(), 32_768)?;
+            let sig = read_small(client, companion(signature)?.as_str(), 512)?;
             verify_manifest(&raw, std::str::from_utf8(&sig)?, key, &c, &a.name)?;
         }
         return Ok(Some(c));
@@ -241,6 +324,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn selects_only_the_package_for_this_platform() {
+        assert_eq!(
+            archive_for("CostaLivre2-Linux.tar.gz", Platform::Linux),
+            Some(Archive::LinuxTarGz)
+        );
+        assert_eq!(
+            archive_for("CostaLivre2-linux-x86_64.tar.gz", Platform::Linux),
+            Some(Archive::LinuxTarGz)
+        );
+        assert_eq!(
+            archive_for("CostaLivre2-Windows-x64.zip", Platform::Windows),
+            Some(Archive::WindowsZip)
+        );
+        for name in [
+            "CostaLivre2-Windows-x64.zip",
+            "CostaLivre2-Linux-ARM64.tar.gz",
+            "CostaLivre2-Linux-x86.tar.gz",
+            "CostaLivre2-Linux-Server.tar.gz",
+            "CostaLivre2-Launcher-Linux.tar.gz",
+            "CostaLivre2-Linux.zip",
+        ] {
+            assert!(archive_for(name, Platform::Linux).is_none(), "{name}");
+        }
+        assert!(archive_for("CostaLivre2-Linux.tar.gz", Platform::Windows).is_none());
+    }
+
     fn example_url(host: &str) -> String {
         format!("https://{host}/{REPO}/releases/download/v0/CostaLivre2-Windows-x64.zip")
     }
@@ -268,6 +378,7 @@ mod tests {
         let key = hex::encode(signing_key.verifying_key().as_bytes());
         let c = Candidate {
             tag: "v0".into(),
+            archive: Archive::WindowsZip,
             asset_id: 1,
             size: 123,
             sha256: "af".repeat(32),

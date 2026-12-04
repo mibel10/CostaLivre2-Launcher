@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use costa_livre_launcher::{
     install::{self, Installed},
-    release::{self, Candidate},
+    release::{self, Candidate, Platform},
 };
 use serde::{Deserialize, Serialize};
 use slint::{ComponentHandle, Timer, TimerMode};
@@ -37,6 +37,7 @@ enum Busy {
 
 struct Model {
     folder: PathBuf,
+    platform: Platform,
     active: Option<Installed>,
     remote: Option<Candidate>,
     busy: Busy,
@@ -126,7 +127,7 @@ impl Model {
             .as_ref()
             .map(|r| r.tag.as_str())
             .unwrap_or(if self.no_release {
-                "Sem release Windows pública"
+                "Sem pacote para este sistema"
             } else if self.busy == Busy::Checking {
                 "Consultando releases"
             } else {
@@ -134,8 +135,8 @@ impl Model {
             });
         ui.set_available_text(visible.into());
         let info = match &self.remote {
-            Some(r) => format!("{} · Pacote Windows de {:.0} MB. As notas completas ficam na página de releases.", r.tag, r.size as f64 / 1e6),
-            None if self.no_release => "Nenhum ZIP Windows foi publicado no canal escolhido. As novidades e notas oficiais ficam no GitHub.".into(),
+            Some(r) => format!("{} · Pacote {} de {:.0} MB. As notas completas ficam na página de releases.", r.tag, self.platform.name(), r.size as f64 / 1e6),
+            None if self.no_release => "Não há pacote para este sistema no canal escolhido. As notas oficiais ficam no GitHub.".into(),
             None => "Veja as notícias e notas dos lançamentos oficiais do Costa Livre 2.".into(),
         };
         ui.set_release_notes(info.into());
@@ -176,9 +177,7 @@ impl Model {
         ui.set_friends_rows(slint::ModelRc::new(slint::VecModel::from(model)));
         ui.set_social_message(self.friends_status.clone().into());
         ui.set_social_loading(self.friends_loading);
-        ui.set_social_sync_enabled(
-            cfg!(windows) && !self.friends_loading && self.busy != Busy::Downloading,
-        );
+        ui.set_social_sync_enabled(!self.friends_loading && self.busy != Busy::Downloading);
     }
 
     fn play(&mut self) {
@@ -273,7 +272,10 @@ impl Model {
                         self.remote = remote;
                         self.no_release = self.remote.is_none();
                         self.message = if self.no_release {
-                            "O canal selecionado ainda não tem ZIP Windows publicado.".into()
+                            format!(
+                                "O canal selecionado ainda não tem pacote {} publicado.",
+                                self.platform.name()
+                            )
                         } else if self.newer() {
                             format!("{} está disponível.", self.remote.as_ref().unwrap().tag)
                         } else {
@@ -521,20 +523,27 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
 }
 
 fn main() -> Result<()> {
+    let platform = Platform::current()?;
     if std::env::args().any(|a| a == "--check-release") {
         match release::check(&release::client()?, true)? {
             Some(v) => println!(
-                "{}: ZIP Windows verificado ({:.0} MB)",
+                "{}: pacote {} selecionado ({:.0} MB)",
                 v.tag,
+                platform.name(),
                 v.size as f64 / 1e6
             ),
-            None => println!("Nenhum ZIP Windows publicado em {}.", release::REPO),
+            None => println!(
+                "Nenhum pacote {} publicado em {}.",
+                platform.name(),
+                release::REPO
+            ),
         }
         return Ok(());
     }
     let root = install::default_root();
     let _lock = install::lock(&root)?;
     let ui = Launcher::new().context("abrir interface Slint")?;
+    ui.set_platform_label(platform.name().into());
     let prefs = read_preferences(&root);
     ui.set_beta(prefs.beta);
     ui.set_auto_update(prefs.auto);
@@ -550,6 +559,7 @@ fn main() -> Result<()> {
     let active = install::installed(&root);
     let state = Rc::new(RefCell::new(Model {
         folder: root,
+        platform,
         active,
         remote: None,
         busy: Busy::Idle,

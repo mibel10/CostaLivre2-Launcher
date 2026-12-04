@@ -1,4 +1,4 @@
-use crate::release::{Candidate, MAX_ARCHIVE};
+use crate::release::{Archive, Candidate, MAX_ARCHIVE, Platform};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use reqwest::blocking::Client;
@@ -46,24 +46,28 @@ pub fn lock(root: &Path) -> Result<File> {
 }
 
 pub fn default_root() -> PathBuf {
-    if let Some(p) = std::env::var_os("LOCALAPPDATA") {
-        PathBuf::from(p).join("CostaLivre2Launcher")
-    } else {
-        dirs_for_dev().join("costa-livre-2-launcher")
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(std::env::temp_dir)
+            .join("CostaLivre2Launcher")
     }
-}
-
-#[cfg(not(windows))]
-fn dirs_for_dev() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(std::env::temp_dir)
-}
-
-#[cfg(windows)]
-fn dirs_for_dev() -> PathBuf {
-    std::env::temp_dir()
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .map(|p| p.join(".local/share"))
+            })
+            .unwrap_or_else(std::env::temp_dir)
+            .join("costa-livre-2-launcher")
+    }
 }
 
 fn ordered_markers(root: &Path) -> Vec<PathBuf> {
@@ -124,6 +128,17 @@ pub(crate) fn executable_path(root: &Path, v: &Installed) -> Result<PathBuf> {
     Ok(root.join("versions").join(dir).join(&v.executable))
 }
 
+fn platform_for_executable(exe: &Path) -> Option<Platform> {
+    let extension = exe.extension()?.to_str()?;
+    if extension.eq_ignore_ascii_case("exe") {
+        Some(Platform::Windows)
+    } else if extension == "x86_64" {
+        Some(Platform::Linux)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn valid_unity_player(exe: &Path) -> bool {
     let Some(dir) = exe.parent() else {
         return false;
@@ -131,21 +146,36 @@ pub(crate) fn valid_unity_player(exe: &Path) -> bool {
     let Some(stem) = exe.file_stem().and_then(|p| p.to_str()) else {
         return false;
     };
+    let Some(platform) = platform_for_executable(exe) else {
+        return false;
+    };
     let canonical: String = stem
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect();
-    canonical == "costalivre2"
-        && exe
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        && dir.join("UnityPlayer.dll").is_file()
+    let player = match platform {
+        Platform::Windows => "UnityPlayer.dll",
+        Platform::Linux => "UnityPlayer.so",
+    };
+    let shape = canonical == "costalivre2"
+        && exe.is_file()
+        && dir.join(player).is_file()
         && dir
             .join(format!("{stem}_Data"))
             .join("globalgamemanagers")
-            .is_file()
+            .is_file();
+    #[cfg(unix)]
+    if shape && platform == Platform::Linux {
+        use std::os::unix::fs::PermissionsExt;
+        return fs::metadata(exe).is_ok_and(|m| m.permissions().mode() & 0o100 != 0);
+    }
+    shape
+}
+
+pub(crate) fn valid_local_unity_player(exe: &Path) -> bool {
+    Platform::current().is_ok_and(|p| platform_for_executable(exe) == Some(p))
+        && valid_unity_player(exe)
 }
 
 fn valid_zip_name(name: &str) -> bool {
@@ -225,11 +255,10 @@ pub fn activate_previous(root: &Path) -> Result<Installed> {
 }
 
 pub fn launch(root: &Path, version: &Installed) -> Result<Child> {
-    ensure!(cfg!(windows), "o jogo pode ser aberto apenas no Windows");
     let exe = executable_path(root, version)?;
     ensure!(
-        valid_unity_player(&exe),
-        "a instalação perdeu arquivos; use Reparar"
+        valid_local_unity_player(&exe),
+        "a instalação não corresponde a este sistema ou perdeu arquivos; use Reparar"
     );
     let work = exe.parent().context("pasta do jogo inválida")?;
     Ok(Command::new(&exe).current_dir(work).spawn()?)
@@ -362,6 +391,88 @@ fn extract(
     player.context("o ZIP não contém Costa Livre 2.exe, UnityPlayer.dll e a pasta _Data juntos")
 }
 
+fn extract_linux(
+    file: File,
+    target: &Path,
+    cancel: &AtomicBool,
+    notify: &mut impl FnMut(f32, String),
+) -> Result<PathBuf> {
+    let free = fs2::available_space(target)?.saturating_sub(96 * 1024 * 1024);
+    let mut remaining = free.min(MAX_EXPANDED);
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut candidates = Vec::new();
+    for (i, entry) in archive.entries()?.enumerate() {
+        ensure!(i < MAX_FILES, "quantidade de arquivos fora do limite");
+        ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
+        let mut entry = entry?;
+        let ty = entry.header().entry_type();
+        ensure!(
+            ty.is_dir() || ty.is_file(),
+            "link ou arquivo especial não permitido no TAR"
+        );
+        let raw = entry.path()?.into_owned();
+        let raw_text = raw.to_str().context("arquivo TAR com nome inválido")?;
+        ensure!(valid_zip_name(raw_text), "nome inválido no TAR");
+        // POSIX tar -C folder . deliberately emits ./ and ./foo entries.
+        let relative = if let Ok(rest) = raw.strip_prefix(".") {
+            rest
+        } else {
+            raw.as_path()
+        };
+        if relative.as_os_str().is_empty() && ty.is_dir() {
+            continue;
+        }
+        safe_path(relative)?;
+        let to = target.join(relative);
+        if ty.is_dir() {
+            fs::create_dir_all(&to)?;
+            continue;
+        }
+        let size = entry.size();
+        ensure!(
+            size <= remaining,
+            "o TAR expandido excede o limite ou o espaço disponível"
+        );
+        remaining -= size;
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut dest = OpenOptions::new().write(true).create_new(true).open(&to)?;
+        let executable = relative.extension().and_then(|s| s.to_str()) == Some("x86_64");
+        let had_execute = entry.header().mode().unwrap_or(0) & 0o111 != 0;
+        let count = io::copy(&mut entry.by_ref().take(size + 1), &mut dest)?;
+        ensure!(
+            count == size,
+            "arquivo TAR com tamanho diferente do declarado"
+        );
+        #[cfg(unix)]
+        if executable || had_execute {
+            use std::os::unix::fs::PermissionsExt;
+            dest.set_permissions(fs::Permissions::from_mode(0o755))?;
+        }
+        #[cfg(not(unix))]
+        let _ = had_execute;
+        dest.sync_all()?;
+        if executable {
+            candidates.push(relative.to_owned());
+        }
+        if i % 30 == 0 {
+            notify(0.84, format!("Preparando o pacote Linux… {i} arquivos"));
+        }
+    }
+    let mut players = candidates
+        .into_iter()
+        .filter(|p| valid_unity_player(&target.join(p)));
+    let player = players
+        .next()
+        .context("o TAR não contém CostaLivre2.x86_64, UnityPlayer.so e a pasta _Data juntos")?;
+    ensure!(
+        players.next().is_none(),
+        "mais de um executável Costa Livre 2 no pacote Linux"
+    );
+    Ok(player)
+}
+
 pub fn install(
     root: &Path,
     client: &Client,
@@ -373,13 +484,20 @@ pub fn install(
     let stage = Builder::new()
         .prefix(".download-")
         .tempdir_in(root.join("versions"))?;
-    let archive = stage.path().join("game.zip");
+    let archive = stage.path().join("game.package");
     let payload = stage.path().join("payload");
     fs::create_dir(&payload)?;
     transfer(client, c, &archive, cancel, &mut notify)?;
     notify(0.73, "Integridade verificada. Instalando…".into());
-    let mut zip = ZipArchive::new(File::open(&archive)?)?;
-    let executable = extract(&mut zip, &payload, cancel, &mut notify)?;
+    let executable = match c.archive {
+        Archive::WindowsZip => extract(
+            &mut ZipArchive::new(File::open(&archive)?)?,
+            &payload,
+            cancel,
+            &mut notify,
+        )?,
+        Archive::LinuxTarGz => extract_linux(File::open(&archive)?, &payload, cancel, &mut notify)?,
+    };
     ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
     let id = next_id(root)?;
     let directory = format!("{}-{id:039}", c.asset_id);
@@ -486,6 +604,66 @@ mod tests {
         assert!(root.path().join("versions").join(v1.directory).is_dir());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_release_installs_executes_and_rejects_links_without_replacing_active() {
+        let root = tempfile::tempdir().unwrap();
+        let flag = AtomicBool::new(false);
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let (mut good, server) = serve_zip(build_linux(false), 20, "linux-v1");
+        good.archive = Archive::LinuxTarGz;
+        let active = install(root.path(), &client, &good, &flag, |_, _| {}).unwrap();
+        server.join().unwrap();
+        let mut p = launch(root.path(), &active).unwrap();
+        assert!(p.wait().unwrap().success());
+        let game_dir = executable_path(root.path(), &active)
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            fs::read_to_string(game_dir.join("launch-proof.txt")).unwrap(),
+            "ok"
+        );
+        let (mut bad, server) = serve_zip(build_linux(true), 21, "linux-v2");
+        bad.archive = Archive::LinuxTarGz;
+        assert!(install(root.path(), &client, &bad, &flag, |_, _| {}).is_err());
+        server.join().unwrap();
+        assert_eq!(installed(root.path()).unwrap().tag, "linux-v1");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_linux(with_link: bool) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut bundle = tar::Builder::new(encoder);
+        for (name, data) in [
+            (
+                "./CostaLivre2.x86_64",
+                &b"#!/bin/sh\nprintf ok > launch-proof.txt\n"[..],
+            ),
+            ("./UnityPlayer.so", &b"fixture"[..]),
+            ("./CostaLivre2_Data/globalgamemanagers", &b"fixture"[..]),
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(0o644); // The launcher restores the player execute bit.
+            h.set_size(data.len() as u64);
+            h.set_cksum();
+            bundle.append_data(&mut h, name, data).unwrap();
+        }
+        if with_link {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            bundle
+                .append_link(&mut h, "bad-link", "../outside")
+                .unwrap();
+        }
+        bundle.into_inner().unwrap().finish().unwrap()
+    }
+
     fn build_zip() -> Vec<u8> {
         let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for name in [
@@ -510,6 +688,7 @@ mod tests {
             .unwrap();
         let candidate = Candidate {
             tag: tag.into(),
+            archive: Archive::WindowsZip,
             asset_id,
             size: bytes.len() as u64,
             sha256: hex::encode(Sha256::digest(&bytes)),

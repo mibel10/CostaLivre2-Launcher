@@ -118,10 +118,7 @@ pub fn refresh(
     in_game: bool,
     allow_helper: bool,
 ) -> Result<Snapshot> {
-    ensure!(
-        cfg!(windows),
-        "A sincronização é compatível com o launcher Windows."
-    );
+    crate::release::Platform::current()?;
     let folder = root.join("social");
     fs::create_dir_all(&folder)?;
     for p in [root, folder.as_path()] {
@@ -191,7 +188,7 @@ pub fn refresh(
                 .context("Instale uma versão compatível e abra o jogo para sincronizar.")?;
             let exe = install::executable_path(root, v)?;
             ensure!(
-                install::valid_unity_player(&exe),
+                install::valid_local_unity_player(&exe),
                 "Instalação do jogo incompleta."
             );
             let game_dir = exe.parent().context("Pasta do jogo inválida.")?;
@@ -199,7 +196,7 @@ pub fn refresh(
                 .context("Abra esta versão do jogo uma vez e sincronize pela aba Amigos.")?;
             let mut path = String::new();
             marker.take(8_192).read_to_string(&mut path)?;
-            // Older releases could ignore companion arguments and run the full game. Only
+            // Older builds could ignore companion arguments. Only
             // allow a helper after this exact installed directory announced protocol support.
             ensure!(
                 fs::canonicalize(&path)
