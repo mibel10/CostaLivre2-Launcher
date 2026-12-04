@@ -30,6 +30,8 @@ jobs:
         run: cargo test --no-default-features --locked
       - name: Compilar launcher nativo
         run: cargo build --release --locked
+      - name: Testar navegação por controle
+        run: cargo test --release --locked --lib gamepad::tests
       - name: Consultar pacotes Linux
         run: target/release/costa-livre-launcher --check-release
       - name: Empacotar

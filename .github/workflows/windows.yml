@@ -27,7 +27,9 @@ jobs:
           rustup default stable
           rustc --version
       - name: Testar o instalador
-        run: cargo test --no-default-features --locked
+        run: cargo test --no-default-features --locked -- --test-threads=1 --nocapture
+      - name: Testar navegação por controle
+        run: cargo test --release --locked --lib gamepad::tests -- --test-threads=1 --nocapture
       - name: Compilar launcher nativo
         run: cargo build --release --locked
       - name: Testar consulta ao repo de downloads
