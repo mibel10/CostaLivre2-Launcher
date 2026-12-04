@@ -275,7 +275,8 @@ export component Launcher inherits Window {
                     TextEdit { x: 24px; y: 40px; width: parent.width - 48px; height: parent.height - 132px;
                         text <=> root.report-draft; wrap: word-wrap; }
                     Button { x: 24px; y: parent.height - 74px; width: 140px; height: 35px; text: "Salvar rascunho"; clicked => { root.save-report(); } }
-                    Button { x: 176px; y: parent.height - 74px; width: 134px; height: 35px; text: "Abrir GitHub"; clicked => { root.open-issues(); } }
+                    Button { x: 176px; y: parent.height - 74px; width: 152px; height: 35px; text: "GitHub privado"; clicked => { root.open-issues(); } }
+                    Button { x: 340px; y: parent.height - 74px; width: 152px; height: 35px; text: "Recriar rascunho"; clicked => { root.generate-report(); } }
                     Text { x: 24px; y: parent.height - 30px; width: parent.width - 48px; text: root.report-status;
                         color: Colors.muted; overflow: elide; font-size: 12px; }
                 }

@@ -99,24 +99,37 @@ pub fn client() -> Result<Client> {
         .user_agent("CostaLivre2-Launcher/0.1")
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(45))
-        .redirect(Policy::custom(|a| {
-            let host = a.url().host_str();
-            if a.previous().len() < 6
-                && a.url().scheme() == "https"
-                && matches!(
-                    host,
-                    Some(
-                        "release-assets.githubusercontent.com"
-                            | "objects.githubusercontent.com"
-                            | "github.com"
-                    )
+        .redirect(redirect_policy())
+        .build()?)
+}
+
+pub(crate) fn redirect_policy() -> Policy {
+    Policy::custom(|a| {
+        let host = a.url().host_str();
+        if a.previous().len() < 6
+            && a.url().scheme() == "https"
+            && matches!(
+                host,
+                Some(
+                    "release-assets.githubusercontent.com"
+                        | "objects.githubusercontent.com"
+                        | "github.com"
                 )
-            {
-                a.follow()
-            } else {
-                a.error("redirecionamento de download não permitido")
-            }
-        }))
+            )
+        {
+            a.follow()
+        } else {
+            a.error("redirecionamento de download não permitido")
+        }
+    })
+}
+
+pub fn download_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent("CostaLivre2-Launcher/0.1")
+        .connect_timeout(Duration::from_secs(8))
+        .read_timeout(Duration::from_secs(30))
+        .redirect(redirect_policy())
         .build()?)
 }
 

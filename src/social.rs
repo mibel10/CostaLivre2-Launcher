@@ -153,6 +153,16 @@ pub fn refresh(
 ) -> Result<Snapshot> {
     crate::release::Platform::current()?;
     let folder = root.join("social");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        match fs::DirBuilder::new().mode(0o700).create(&folder) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    #[cfg(not(unix))]
     fs::create_dir_all(&folder)?;
     for p in [root, folder.as_path()] {
         let m = fs::symlink_metadata(p)?;
@@ -169,6 +179,12 @@ pub fn refresh(
             "Pasta de sincronização redirecionada."
         );
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700))?;
+    }
+    clean_stale_requests(&folder);
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|e| anyhow!("não consegui gerar um pedido local: {e}"))?;
     let nonce = hex::encode(random);
@@ -177,10 +193,14 @@ pub fn refresh(
         response: folder.join(format!("{nonce}.json")),
         child: None,
     };
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&request.stub)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&request.stub)?;
     let now = Instant::now();
     let deadline = now + Duration::from_secs(20);
     let mut evaluated_helper = false;
@@ -210,7 +230,11 @@ pub fn refresh(
             let utc = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             return decode(&bytes, &nonce, utc);
         }
-        if !evaluated_helper && now.elapsed() >= Duration::from_secs(4) && !in_game {
+        if !evaluated_helper
+            && now.elapsed() >= Duration::from_secs(4)
+            && !in_game
+            && !install::game_in_use(root)
+        {
             evaluated_helper = true;
             if !allow_helper {
                 return Err(anyhow!(
@@ -267,6 +291,35 @@ pub fn refresh(
     Err(anyhow!(
         "Sem resposta do jogo. Abra a versão mais recente e tente sincronizar de novo."
     ))
+}
+
+fn clean_stale_requests(folder: &Path) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let managed = path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+            && matches!(
+                path.extension().and_then(|n| n.to_str()),
+                Some("req" | "json" | "tmp")
+            );
+        if managed
+            && fs::symlink_metadata(&path).ok().is_some_and(|meta| {
+                meta.is_file()
+                    && meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > Duration::from_secs(300))
+            })
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(test)]

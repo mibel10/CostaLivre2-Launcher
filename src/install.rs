@@ -1,16 +1,16 @@
 use crate::release::{Archive, Candidate, MAX_ARCHIVE, Platform};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
-use reqwest::blocking::Client;
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Child, Command},
     sync::atomic::{AtomicBool, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::{Builder, NamedTempFile};
 use zip::ZipArchive;
@@ -42,7 +42,70 @@ pub fn lock(root: &Path) -> Result<File> {
         .truncate(false)
         .open(root.join("launcher.lock"))?;
     FileExt::try_lock_exclusive(&f).context("já existe outro launcher usando essa instalação")?;
+    clean_staging(root);
     Ok(f)
+}
+
+/// Only scan our interrupted staging directories, under the process lock.
+fn clean_staging(root: &Path) {
+    let Ok(entries) = fs::read_dir(root.join("versions")) else {
+        return;
+    };
+    for item in entries.flatten() {
+        let path = item.path();
+        if !item.file_name().to_string_lossy().starts_with(".download-") {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > Duration::from_secs(24 * 60 * 60))
+            {
+                // If a separate worker still holds this directory, leave it alone.
+                let Ok(lease) = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path.join(".lease"))
+                else {
+                    continue;
+                };
+                if FileExt::try_lock_exclusive(&lease).is_ok() {
+                    drop(lease); // Windows will not remove an open lock file.
+                    let _ = fs::remove_dir_all(&path);
+                }
+            }
+        }
+    }
+}
+
+/// The Unity desktop player holds this lock while it can access the profile.
+pub fn game_in_use(root: &Path) -> bool {
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("game.lock"))
+    {
+        Ok(f) => f,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    FileExt::try_lock_exclusive(&file).is_err()
+}
+
+pub fn lease_profile(root: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("game.lock"))?;
+    FileExt::try_lock_exclusive(&file).context("o perfil está em uso")?;
+    Ok(file)
 }
 
 pub fn default_root() -> PathBuf {
@@ -89,18 +152,31 @@ fn ordered_markers(root: &Path) -> Vec<PathBuf> {
     paths
 }
 
-pub fn installed(root: &Path) -> Option<Installed> {
+/// Return the last selected version, even when some of its files need repair.
+pub fn selected(root: &Path) -> Option<Installed> {
     ordered_markers(root)
         .into_iter()
         .find_map(|p| read_marker(root, &p))
 }
 
-pub fn previous(root: &Path) -> Option<Installed> {
-    let active = installed(root)?;
+#[cfg(test)]
+fn installed(root: &Path) -> Option<Installed> {
     ordered_markers(root)
         .into_iter()
         .filter_map(|p| read_marker(root, &p))
-        .find(|v| v.directory != active.directory)
+        .find(|v| complete(root, v))
+}
+
+pub fn complete(root: &Path, v: &Installed) -> bool {
+    executable_path(root, v).is_ok_and(|exe| valid_unity_player(&exe))
+}
+
+pub fn previous(root: &Path) -> Option<Installed> {
+    let active = selected(root)?;
+    ordered_markers(root)
+        .into_iter()
+        .filter_map(|p| read_marker(root, &p))
+        .find(|v| v.asset_id != active.asset_id && complete(root, v))
 }
 
 fn read_marker(root: &Path, p: &Path) -> Option<Installed> {
@@ -109,15 +185,11 @@ fn read_marker(root: &Path, p: &Path) -> Option<Installed> {
         return None;
     }
     let v: Installed = serde_json::from_slice(&fs::read(p).ok()?).ok()?;
-    let exe = executable_path(root, &v).ok()?;
-    if exe.is_file() && valid_unity_player(&exe) {
-        Some(v)
-    } else {
-        None
-    }
+    executable_path(root, &v).ok()?;
+    Some(v)
 }
 
-pub(crate) fn executable_path(root: &Path, v: &Installed) -> Result<PathBuf> {
+pub fn executable_path(root: &Path, v: &Installed) -> Result<PathBuf> {
     let dir = Path::new(&v.directory);
     ensure!(
         dir.components().count() == 1,
@@ -173,7 +245,7 @@ pub(crate) fn valid_unity_player(exe: &Path) -> bool {
     shape
 }
 
-pub(crate) fn valid_local_unity_player(exe: &Path) -> bool {
+pub fn valid_local_unity_player(exe: &Path) -> bool {
     Platform::current().is_ok_and(|p| platform_for_executable(exe) == Some(p))
         && valid_unity_player(exe)
 }
@@ -264,7 +336,18 @@ pub fn launch(root: &Path, version: &Installed) -> Result<Child> {
     Ok(Command::new(&exe).current_dir(work).spawn()?)
 }
 
-fn transfer(
+async fn until_cancel<F: std::future::Future>(future: F, cancel: &AtomicBool) -> Result<F::Output> {
+    let mut pending = std::pin::pin!(future);
+    loop {
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(125), pending.as_mut()).await
+        {
+            return Ok(result);
+        }
+        ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
+    }
+}
+
+async fn transfer(
     client: &Client,
     c: &Candidate,
     archive: &Path,
@@ -276,25 +359,25 @@ fn transfer(
         c.size <= MAX_ARCHIVE && free > c.size + 96 * 1024 * 1024,
         "espaço insuficiente para baixar"
     );
-    let mut resp = client.get(c.url.clone()).send()?.error_for_status()?;
+    let mut resp = until_cancel(client.get(c.url.clone()).send(), cancel)
+        .await??
+        .error_for_status()?;
     if let Some(n) = resp.content_length() {
         ensure!(n == c.size, "tamanho da release não confere");
     }
     let mut out = File::create(archive)?;
     let mut sha = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
     let mut written = 0u64;
     let mut last = std::time::Instant::now();
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
-        let n = resp.read(&mut buf)?;
-        if n == 0 {
+        let Some(chunk) = until_cancel(resp.chunk(), cancel).await?? else {
             break;
-        }
-        written += n as u64;
+        };
+        written += chunk.len() as u64;
         ensure!(written <= c.size, "pacote maior que o anunciado");
-        out.write_all(&buf[..n])?;
-        sha.update(&buf[..n]);
+        out.write_all(&chunk)?;
+        sha.update(&chunk);
         if last.elapsed().as_millis() >= 150 {
             notify(
                 (written as f32 / c.size as f32) * 0.72,
@@ -313,6 +396,20 @@ fn transfer(
     );
     out.sync_all()?;
     Ok(())
+}
+
+fn copy_cancel(mut from: impl Read, mut to: impl Write, cancel: &AtomicBool) -> Result<u64> {
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut written = 0;
+    loop {
+        ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
+        let count = from.read(&mut buf)?;
+        if count == 0 {
+            return Ok(written);
+        }
+        to.write_all(&buf[..count])?;
+        written += count as u64;
+    }
 }
 
 fn extract(
@@ -361,7 +458,7 @@ fn extract(
             }
             let mut dest = OpenOptions::new().write(true).create_new(true).open(&to)?;
             let size = entry.size();
-            let count = io::copy(&mut entry.by_ref().take(size + 1), &mut dest)?;
+            let count = copy_cancel(entry.by_ref().take(size + 1), &mut dest, cancel)?;
             ensure!(count == size, "arquivo com tamanho diferente do declarado");
             dest.sync_all()?;
             if path
@@ -440,7 +537,7 @@ fn extract_linux(
         let mut dest = OpenOptions::new().write(true).create_new(true).open(&to)?;
         let executable = relative.extension().and_then(|s| s.to_str()) == Some("x86_64");
         let had_execute = entry.header().mode().unwrap_or(0) & 0o111 != 0;
-        let count = io::copy(&mut entry.by_ref().take(size + 1), &mut dest)?;
+        let count = copy_cancel(entry.by_ref().take(size + 1), &mut dest, cancel)?;
         ensure!(
             count == size,
             "arquivo TAR com tamanho diferente do declarado"
@@ -484,10 +581,16 @@ pub fn install(
     let stage = Builder::new()
         .prefix(".download-")
         .tempdir_in(root.join("versions"))?;
+    let lease = File::create(stage.path().join(".lease"))?;
+    FileExt::try_lock_exclusive(&lease)?;
     let archive = stage.path().join("game.package");
     let payload = stage.path().join("payload");
     fs::create_dir(&payload)?;
-    transfer(client, c, &archive, cancel, &mut notify)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(transfer(client, c, &archive, cancel, &mut notify))?;
+    drop(runtime);
     notify(0.73, "Integridade verificada. Instalando…".into());
     let executable = match c.archive {
         Archive::WindowsZip => extract(
@@ -509,7 +612,10 @@ pub fn install(
         executable,
         published: c.published.clone(),
     };
-    activate(root, &installed, id)?;
+    if let Err(err) = activate(root, &installed, id) {
+        let _ = fs::remove_dir_all(root.join("versions").join(&installed.directory));
+        return Err(err);
+    }
     notify(1.0, "Versão instalada e pronta.".into());
     Ok(installed)
 }
@@ -721,6 +827,7 @@ mod tests {
         };
         let mut b = a.clone();
         b.tag = "v2".into();
+        b.asset_id = 13;
         b.directory = "second".into();
         paths_for(p).unwrap();
         for v in [&a, &b] {
@@ -741,5 +848,75 @@ mod tests {
         assert_eq!(activate_previous(p).unwrap().tag, "v1");
         assert_eq!(installed(p).unwrap().tag, "v1");
         assert_eq!(previous(p).unwrap().tag, "v2");
+    }
+
+    #[test]
+    fn repaired_duplicate_is_not_a_rollback_and_damage_remains_visible() {
+        let root = tempfile::tempdir().unwrap();
+        let client = Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        for (tag, id) in [("v1", 8), ("v2", 9), ("v2", 9)] {
+            let (candidate, server) = serve_zip(build_zip(), id, tag);
+            install(
+                root.path(),
+                &client,
+                &candidate,
+                &AtomicBool::new(false),
+                |_, _| {},
+            )
+            .unwrap();
+            server.join().unwrap();
+        }
+        let p = root.path();
+        let active = selected(p).unwrap();
+        assert_eq!(previous(p).unwrap().asset_id, 8);
+        fs::remove_file(executable_path(p, &active).unwrap()).unwrap();
+        assert_eq!(selected(p).unwrap().directory, active.directory);
+        assert!(!complete(p, &active));
+        assert_eq!(previous(p).unwrap().asset_id, 8);
+    }
+
+    #[test]
+    fn extraction_observes_cancel_between_chunks() {
+        struct CancelOnWrite<'a>(&'a AtomicBool);
+        impl Write for CancelOnWrite<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.store(true, Ordering::Relaxed);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let flag = AtomicBool::new(false);
+        let source = vec![1; 300_000];
+        assert!(copy_cancel(&source[..], CancelOnWrite(&flag), &flag).is_err());
+    }
+    #[test]
+    fn waiting_for_download_can_be_cancelled_without_waiting_for_network() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let result = runtime.block_on(until_cancel(
+            std::future::pending::<()>(),
+            &AtomicBool::new(true),
+        ));
+        assert!(result.is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn desktop_profile_lock_is_visible_and_clears_on_close() {
+        let folder = tempfile::tempdir().unwrap();
+        let first = lease_profile(folder.path()).unwrap();
+        assert!(game_in_use(folder.path()));
+        assert!(lease_profile(folder.path()).is_err());
+        drop(first);
+        assert!(!game_in_use(folder.path()));
+        assert!(lease_profile(folder.path()).is_ok());
     }
 }
