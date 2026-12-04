@@ -1,0 +1,8 @@
+// Keep stable city indices, because they are persisted by the launcher.
+export component CityArt inherits Image {
+    in property <int> city: 0;
+    source: city == 1 ? @image-url("../assets/calado.svg")
+        : city == 2 ? @image-url("../assets/antutu.svg")
+        : @image-url("../assets/orla.svg");
+    image-fit: cover;
+}

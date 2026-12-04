@@ -17,6 +17,12 @@ pub struct Friend {
     pub state: String,
     pub online: bool,
 }
+#[derive(Clone, Debug, Deserialize)]
+pub struct Invite {
+    pub id: String,
+    pub sender: String,
+    pub room: String,
+}
 #[derive(Debug, Deserialize)]
 pub struct Snapshot {
     schema: String,
@@ -25,8 +31,15 @@ pub struct Snapshot {
     status: String,
     utc: u64,
     pub friends: Vec<Friend>,
+    #[serde(default)]
+    pub invites: Vec<Invite>,
+    #[serde(default)]
+    pub live: bool,
 }
 impl Snapshot {
+    pub fn owner_key(&self) -> &str {
+        &self.owner
+    }
     pub fn owner_suffix(&self) -> String {
         self.owner
             .chars()
@@ -89,6 +102,26 @@ fn decode(data: &[u8], nonce: &str, utc: u64) -> Result<Snapshot> {
             "conta Unity ausente"
         ),
         _ => return Err(anyhow!("protocolo de amigos incompatível")),
+    }
+    snap.invites.truncate(24);
+    snap.invites
+        .retain(|i| i.id.len() == 64 && i.id.bytes().all(|b| b.is_ascii_hexdigit()));
+    for i in &mut snap.invites {
+        i.sender = i
+            .sender
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect();
+        i.room = i
+            .room
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect();
+    }
+    if !snap.live {
+        snap.invites.clear();
     }
     for friend in &mut snap.friends {
         friend.name = friend

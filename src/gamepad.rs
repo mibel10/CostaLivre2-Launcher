@@ -1,0 +1,159 @@
+//! Desktop gamepad input mapped to launcher actions rather than synthetic key presses.
+
+use gilrs::{Button, EventType, GamepadId, Gilrs};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
+
+const MAX_EVENTS_PER_POLL: usize = 128;
+const OWNER_GRACE: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PadAction {
+    PreviousTab,
+    NextTab,
+    PreviousAction,
+    NextAction,
+    Confirm,
+    Back,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PadStatus {
+    Unavailable,
+    Disconnected,
+    Connected,
+}
+
+pub struct GamepadInput {
+    backend: Option<Gilrs>,
+    held: HashSet<(GamepadId, Button)>,
+    owner: Option<(GamepadId, Instant)>,
+    active_last_poll: bool,
+    discarding_backlog: bool,
+}
+
+impl GamepadInput {
+    /// A missing input backend leaves the mouse and keyboard working normally.
+    pub fn new() -> Self {
+        Self {
+            backend: Gilrs::new().ok(),
+            held: HashSet::new(),
+            owner: None,
+            active_last_poll: false,
+            discarding_backlog: false,
+        }
+    }
+
+    pub fn status(&self) -> PadStatus {
+        match &self.backend {
+            None => PadStatus::Unavailable,
+            Some(backend) if backend.gamepads().next().is_some() => PadStatus::Connected,
+            Some(_) => PadStatus::Disconnected,
+        }
+    }
+
+    /// Pass false while the launcher is unfocused. This still drains connection and
+    /// release events, but never dispatches old input when focus returns.
+    pub fn poll(&mut self, active: bool) -> Vec<PadAction> {
+        let Some(backend) = self.backend.as_mut() else {
+            return Vec::new();
+        };
+        let dispatch = active && self.active_last_poll && !self.discarding_backlog;
+        self.active_last_poll = active;
+        if !dispatch {
+            self.owner = None;
+        }
+
+        let mut actions = Vec::new();
+        for _ in 0..MAX_EVENTS_PER_POLL {
+            let Some(event) = backend.next_event() else {
+                self.discarding_backlog = false;
+                return actions;
+            };
+            match event.event {
+                EventType::Connected | EventType::Disconnected => {
+                    self.held.retain(|(id, _)| *id != event.id);
+                    if self.owner.is_some_and(|(id, _)| id == event.id) {
+                        self.owner = None;
+                    }
+                }
+                EventType::ButtonReleased(button, _) => {
+                    self.held.remove(&(event.id, button));
+                }
+                EventType::ButtonPressed(button, _) => {
+                    let Some(action) = map_button(button) else {
+                        continue;
+                    };
+                    let first_edge = self.held.insert((event.id, button));
+                    if !dispatch || !first_edge || backend.connected_gamepad(event.id).is_none() {
+                        continue;
+                    }
+                    let now = Instant::now();
+                    if self.owner.is_some_and(|(owner, last)| {
+                        owner != event.id && now.duration_since(last) < OWNER_GRACE
+                    }) {
+                        continue;
+                    }
+                    self.owner = Some((event.id, now));
+                    actions.push(action);
+                }
+                // Ignore repeats, raw axis updates, and button value changes; the
+                // Gilrs default D-pad filter already normalizes hat axes to buttons.
+                _ => {}
+            }
+        }
+        // If we hit the cap, drop queued actions until a later poll has drained the
+        // queue. This protects UI responsiveness and stale actions after sleep.
+        self.discarding_backlog = true;
+        actions
+    }
+}
+
+impl Default for GamepadInput {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn map_button(button: Button) -> Option<PadAction> {
+    Some(match button {
+        Button::LeftTrigger => PadAction::PreviousTab,
+        Button::RightTrigger => PadAction::NextTab,
+        Button::DPadUp | Button::DPadLeft => PadAction::PreviousAction,
+        Button::DPadDown | Button::DPadRight => PadAction::NextAction,
+        Button::South => PadAction::Confirm,
+        Button::East => PadAction::Back,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bumpers_change_tabs_without_binding_analog_triggers() {
+        assert_eq!(
+            map_button(Button::LeftTrigger),
+            Some(PadAction::PreviousTab)
+        );
+        assert_eq!(map_button(Button::RightTrigger), Some(PadAction::NextTab));
+        assert_eq!(map_button(Button::LeftTrigger2), None);
+        assert_eq!(map_button(Button::RightTrigger2), None);
+    }
+
+    #[test]
+    fn dpad_and_face_buttons_use_stable_physical_layout() {
+        for button in [Button::DPadLeft, Button::DPadUp] {
+            assert_eq!(map_button(button), Some(PadAction::PreviousAction));
+        }
+        for button in [Button::DPadRight, Button::DPadDown] {
+            assert_eq!(map_button(button), Some(PadAction::NextAction));
+        }
+        assert_eq!(map_button(Button::South), Some(PadAction::Confirm));
+        assert_eq!(map_button(Button::East), Some(PadAction::Back));
+        assert_eq!(map_button(Button::Unknown), None);
+    }
+}

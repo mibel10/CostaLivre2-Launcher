@@ -11,6 +11,13 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 - Instala em `%LOCALAPPDATA%\CostaLivre2Launcher` no Windows e `$XDG_DATA_HOME/costa-livre-2-launcher` no Linux (normalmente `~/.local/share/costa-livre-2-launcher`). Cada instalação usa uma pasta diferente e só se torna ativa depois da verificação e extração. Não move nem altera os saves do Unity, nem apaga as versões anteriores automaticamente.
 - **Amigos** mostra a lista e a presença reais do Unity Friends usando uma build compatível do jogo. A V1 atualiza o jogo, não o próprio launcher.
 
+## Temas, controle, alertas e suporte
+
+- Em **Configurações**, escolha o fundo **Santa Luz**, **Calado** ou **Antutu City**. O launcher salva a escolha.
+- Controle: **LB/RB** trocam de aba; **direcional** escolhe uma ação; **A** executa; **B** volta ao início. As dicas aparecem no painel esquerdo. Teclado e mouse continuam disponíveis; o launcher ignora o controle enquanto está fora de foco.
+- Ative **Avisar na área de trabalho sobre novos convites** se quiser pop-ups. O launcher só recebe convites reais quando o jogo e o launcher estão abertos e conectados a Amigos. O contador interno continua funcionando se as notificações do sistema estiverem desabilitadas. A primeira sincronização é usada como referência, não como convite novo.
+- **Reportar bug** gera um rascunho editável com a versão do launcher, versão do jogo, sistema e última etapa com erro. O modelo não inclui logs, caminhos, nomes de usuário, áudio, chaves nem tokens. Você pode copiar, salvar localmente e, se tiver acesso ao repositório, abrir o formulário do GitHub e postar manualmente. O launcher não envia o texto.
+
 ## Sincronizar amigos
 
 1. Instale uma build do Costa Livre 2 para seu sistema que inclua o protocolo local `cl2-friends-v1`.
@@ -37,7 +44,7 @@ O executável fica em `target/release/costa-livre-launcher.exe`. O workflow **Bu
 No Linux x64, usando Ubuntu 24.04 ou compatível:
 
 ```bash
-sudo apt install pkg-config libfontconfig1-dev libxkbcommon-dev
+sudo apt install pkg-config libfontconfig1-dev libxkbcommon-dev libudev-dev
 cargo test --no-default-features --locked
 cargo build --release --locked
 ./target/release/costa-livre-launcher --check-release

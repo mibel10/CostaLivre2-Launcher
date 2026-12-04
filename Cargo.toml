@@ -7,7 +7,7 @@ build = "build.rs"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:slint", "dep:slint-build"]
+desktop = ["dep:slint", "dep:slint-build", "dep:gilrs"]
 
 [[bin]]
 name = "costa-livre-launcher"
@@ -21,6 +21,7 @@ fs2 = "0.4"
 flate2 = "1.1"
 tar = "0.4"
 getrandom = "0.3"
+gilrs = { version = "=0.11.2", optional = true }
 hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "json"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -28,7 +29,13 @@ serde_json = "1.0"
 sha2 = "0.10"
 tempfile = "3.20"
 zip = { version = "4.6", default-features = false, features = ["deflate"] }
-slint = { version = "=1.15.1", optional = true, default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2"] }
+slint = { version = "=1.15.1", optional = true, default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "unstable-winit-030"] }
 
 [build-dependencies]
 slint-build = { version = "=1.15.1", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winrt-notification = "0.5.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+notify-rust = "4.18.2"

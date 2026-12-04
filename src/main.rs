@@ -2,10 +2,15 @@
 
 use anyhow::{Context, Result};
 use costa_livre_launcher::{
+    gamepad::{GamepadInput, PadAction, PadStatus},
+    invites, reports,
+};
+use costa_livre_launcher::{
     install::{self, Installed},
     release::{self, Candidate, Platform},
 };
 use serde::{Deserialize, Serialize};
+use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::{
     cell::RefCell,
@@ -27,6 +32,10 @@ slint::include_modules!();
 struct Preferences {
     beta: bool,
     auto: bool,
+    #[serde(default)]
+    invite_notifications: bool,
+    #[serde(default)]
+    city: u8,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Busy {
@@ -53,6 +62,8 @@ struct Model {
     friends_status: String,
     friends: Option<costa_livre_launcher::social::Snapshot>,
     next_friends_refresh: Instant,
+    invite_tracker: invites::InviteTracker,
+    report_stage: reports::Stage,
 }
 
 enum Notification {
@@ -176,6 +187,20 @@ impl Model {
             .collect::<Vec<_>>();
         ui.set_friends_rows(slint::ModelRc::new(slint::VecModel::from(model)));
         ui.set_social_message(self.friends_status.clone().into());
+        let count = self
+            .friends
+            .as_ref()
+            .filter(|s| s.live)
+            .map(|s| s.invites.len())
+            .unwrap_or(0);
+        ui.set_invite_count(
+            if count == 0 {
+                String::new()
+            } else {
+                format!("{count} convite(s) no jogo · abra Online → Amigos")
+            }
+            .into(),
+        );
         ui.set_social_loading(self.friends_loading);
         ui.set_social_sync_enabled(!self.friends_loading && self.busy != Busy::Downloading);
     }
@@ -190,7 +215,10 @@ impl Model {
                     self.child = Some(child);
                     self.message = "Jogo aberto.".into();
                 }
-                Err(err) => self.message = format!("Não consegui abrir: {err}"),
+                Err(err) => {
+                    self.report_stage = reports::Stage::Start;
+                    self.message = format!("Não consegui abrir: {err}");
+                }
             }
         }
     }
@@ -238,6 +266,14 @@ impl Model {
                 self.friends_loading = false;
                 match result {
                     Ok(snapshot) => {
+                        if snapshot.live {
+                            let new = self
+                                .invite_tracker
+                                .observe(snapshot.owner_key(), &snapshot.invites);
+                            if self.prefs.invite_notifications {
+                                invites::notify(new);
+                            }
+                        }
                         self.friends_status = if snapshot.friends.is_empty() {
                             format!(
                                 "Conta •{} sincronizada. A lista está vazia.",
@@ -253,7 +289,11 @@ impl Model {
                         self.friends = Some(snapshot);
                     }
                     Err(e) => {
+                        if self.friends.as_ref().is_some_and(|v| v.live) {
+                            self.invite_tracker = invites::InviteTracker::default();
+                        }
                         self.friends = None;
+                        self.report_stage = reports::Stage::Friends;
                         self.friends_status = e.to_string();
                     }
                 }
@@ -294,6 +334,7 @@ impl Model {
                     }
                     Err(err) => {
                         self.remote = None;
+                        self.report_stage = reports::Stage::Check;
                         self.message = format!("Não consegui verificar as releases: {err:#}");
                     }
                 }
@@ -307,6 +348,9 @@ impl Model {
                         self.progress = 1.0;
                     }
                     Err(err) => {
+                        if !self.cancel.load(Ordering::Relaxed) {
+                            self.report_stage = reports::Stage::Install;
+                        }
                         self.message = if self.cancel.load(Ordering::Relaxed) {
                             "Download cancelado.".into()
                         } else {
@@ -330,6 +374,10 @@ impl Model {
             .is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_some()));
         if game_closed {
             self.child = None;
+            self.invite_tracker = invites::InviteTracker::default();
+            self.friends = None;
+            self.friends_status =
+                "Jogo fechado. Clique em Sincronizar para consultar a lista.".into();
             self.message = "Jogo fechado.".into();
             if self.prefs.auto
                 && self.newer()
@@ -441,7 +489,10 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                             .push_str(&format!(" Não consegui salvar essa preferência: {e}."));
                     }
                 }
-                Err(e) => m.message = format!("Não consegui restaurar a instalação: {e}."),
+                Err(e) => {
+                    m.report_stage = reports::Stage::Restore;
+                    m.message = format!("Não consegui restaurar a instalação: {e}.");
+                }
             }
             if let Some(w) = w.upgrade() {
                 m.paint(&w);
@@ -467,16 +518,14 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         ui.on_preferences_changed(move || {
             if let Some(ui) = w.upgrade() {
                 let mut m = m.borrow_mut();
-                if m.busy != Busy::Idle {
-                    return;
-                }
-                m.prefs = Preferences {
-                    beta: ui.get_beta(),
-                    auto: ui.get_auto_update(),
-                };
+                let update_changed =
+                    m.prefs.beta != ui.get_beta() || m.prefs.auto != ui.get_auto_update();
+                m.prefs.invite_notifications = ui.get_invite_notifications();
+                m.prefs.beta = ui.get_beta();
+                m.prefs.auto = ui.get_auto_update();
                 if let Err(e) = write_preferences(&m.folder, &m.prefs) {
                     m.message = format!("Não consegui salvar as preferências: {e}.");
-                } else {
+                } else if update_changed && m.busy == Busy::Idle {
                     m.auto_declined = None;
                     m.remote = None;
                     m.check(tx.clone());
@@ -500,16 +549,63 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
     {
         let w = ui.as_weak();
         let m = Rc::clone(state);
+        ui.on_city_changed(move || {
+            if let Some(ui) = w.upgrade() {
+                let mut m = m.borrow_mut();
+                m.prefs.city = ui.get_city().clamp(0, 2) as u8;
+                if let Err(e) = write_preferences(&m.folder, &m.prefs) {
+                    m.message = format!("Não consegui salvar a cidade: {e}.");
+                    m.paint(&ui);
+                }
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
+        ui.on_generate_report(move || {
+            if let Some(ui) = w.upgrade() {
+                let m = m.borrow();
+                let tag = m.active.as_ref().map(|a| a.tag.as_str());
+                ui.set_report_draft(reports::draft(m.platform.name(), tag, m.report_stage).into());
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
+        ui.on_save_report(move || {
+            if let Some(ui) = w.upgrade() {
+                let m = m.borrow();
+                match reports::save(&m.folder, ui.get_report_draft().as_str()) {
+                    Ok(path) => ui.set_report_status(format!("Salvo em {}", path.display()).into()),
+                    Err(e) => ui.set_report_status(format!("Não consegui salvar: {e}").into()),
+                }
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        ui.on_open_issues(move || {
+            if let Some(ui) = w.upgrade() {
+                let message = match open_browser(
+                    "https://github.com/mibel10/CostaLivre2-Launcher/issues/new",
+                ) {
+                    Ok(_) => {
+                        "GitHub aberto. Cole o texto que você revisou; nada foi enviado.".into()
+                    }
+                    Err(e) => format!("Não consegui abrir o GitHub: {e}."),
+                };
+                ui.set_report_status(message.into());
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
         ui.on_releases(move || {
             let url = format!("https://github.com/{}/releases", release::REPO);
-            let result = if cfg!(windows) {
-                Command::new("rundll32.exe")
-                    .arg("url.dll,FileProtocolHandler")
-                    .arg(&url)
-                    .spawn()
-            } else {
-                Command::new("xdg-open").arg(&url).spawn()
-            };
+            let result = open_browser(&url);
             if let Err(e) = result {
                 let mut m = m.borrow_mut();
                 m.message = format!("Não consegui abrir o navegador: {e}.");
@@ -519,6 +615,137 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                 }
             }
         });
+    }
+}
+
+fn open_browser(url: &str) -> std::io::Result<Child> {
+    #[cfg(windows)]
+    {
+        Command::new("rundll32.exe")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(url)
+            .spawn()
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("xdg-open").arg(url).spawn()
+    }
+}
+
+type UiAction = (&'static str, fn(&Launcher));
+fn page_actions(ui: &Launcher) -> Vec<UiAction> {
+    let mut a: Vec<UiAction> = Vec::new();
+    match ui.get_page() {
+        0 => {
+            if ui.get_action_enabled() {
+                a.push(("Ação principal", Launcher::invoke_primary));
+            }
+            if ui.get_has_game() && ui.get_action_text() != "Jogar" && !ui.get_download_running() {
+                a.push(("Jogar instalada", Launcher::invoke_play_installed));
+            }
+            if ui.get_download_running() {
+                a.push(("Cancelar download", Launcher::invoke_cancel_transfer));
+            } else if !ui.get_busy() {
+                a.push(("Buscar update", Launcher::invoke_refresh));
+            }
+        }
+        1 => a.push(("Abrir releases", Launcher::invoke_releases)),
+        2 if ui.get_social_sync_enabled() => {
+            a.push(("Sincronizar amigos", Launcher::invoke_social_refresh))
+        }
+        3 => {
+            if ui.get_can_repair() {
+                a.push(("Reparar", Launcher::invoke_repair));
+            }
+            if ui.get_can_rollback() {
+                a.push(("Voltar de versão", Launcher::invoke_rollback));
+            }
+            if ui.get_download_running() {
+                a.push(("Cancelar download", Launcher::invoke_cancel_transfer));
+            }
+        }
+        4 => {
+            if !ui.get_busy() {
+                a.push(("Alternar auto-update", |w| {
+                    w.set_auto_update(!w.get_auto_update());
+                    w.invoke_preferences_changed();
+                }));
+                a.push(("Alternar beta", |w| {
+                    w.set_beta(!w.get_beta());
+                    w.invoke_preferences_changed();
+                }));
+            }
+            a.push(("Alternar alertas de convite", |w| {
+                w.set_invite_notifications(!w.get_invite_notifications());
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Trocar cidade do fundo", |w| {
+                w.set_city((w.get_city() + 1) % 3)
+            }));
+        }
+        5 => {
+            a.push(("Salvar rascunho", Launcher::invoke_save_report));
+            a.push(("Abrir GitHub", Launcher::invoke_open_issues));
+        }
+        _ => {}
+    }
+    a
+}
+
+#[derive(Default)]
+struct PadUi {
+    tab: i32,
+    focus: usize,
+}
+fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
+    let focused = ui
+        .window()
+        .with_winit_window(|w| w.has_focus())
+        .unwrap_or(false);
+    if ui.get_page() != nav.tab {
+        nav.tab = ui.get_page();
+        nav.focus = 0;
+    }
+    for ev in pad.poll(focused) {
+        match ev {
+            PadAction::PreviousTab => ui.set_page((ui.get_page() - 1).rem_euclid(6)),
+            PadAction::NextTab => ui.set_page((ui.get_page() + 1).rem_euclid(6)),
+            PadAction::Back => ui.set_page(0),
+            PadAction::PreviousAction | PadAction::NextAction => {
+                let n = page_actions(ui).len();
+                if n > 0 {
+                    let cur = nav.focus.min(n - 1);
+                    nav.focus = if ev == PadAction::NextAction {
+                        (cur + 1) % n
+                    } else {
+                        (cur + n - 1) % n
+                    };
+                }
+            }
+            PadAction::Confirm => {
+                let actions = page_actions(ui);
+                if let Some((_, f)) = actions.get(nav.focus.min(actions.len().saturating_sub(1))) {
+                    f(ui);
+                }
+            }
+        }
+        if ui.get_page() != nav.tab {
+            nav.tab = ui.get_page();
+            nav.focus = 0;
+        }
+    }
+    let hint = if pad.status() == PadStatus::Connected {
+        let actions = page_actions(ui);
+        nav.focus = nav.focus.min(actions.len().saturating_sub(1));
+        match actions.get(nav.focus) {
+            Some((label, _)) => format!("LB/RB  Abas · ↑↓  Ações\nA  {label}"),
+            None => "LB/RB  Abas · B  Início".into(),
+        }
+    } else {
+        String::new()
+    };
+    if hint.as_str() != ui.get_controller_hint().as_str() {
+        ui.set_controller_hint(hint.into());
     }
 }
 
@@ -547,6 +774,8 @@ fn main() -> Result<()> {
     let prefs = read_preferences(&root);
     ui.set_beta(prefs.beta);
     ui.set_auto_update(prefs.auto);
+    ui.set_invite_notifications(prefs.invite_notifications);
+    ui.set_city(i32::from(prefs.city.min(2)));
     ui.set_location_text(root.display().to_string().into());
     ui.set_trust_text(
         if release::SIGNING_KEY.is_some() {
@@ -576,6 +805,8 @@ fn main() -> Result<()> {
             .into(),
         friends: None,
         next_friends_refresh: Instant::now(),
+        invite_tracker: invites::InviteTracker::default(),
+        report_stage: reports::Stage::default(),
     }));
     let (tx, rx) = mpsc::channel();
     bind(&ui, &state, &tx);
@@ -587,16 +818,19 @@ fn main() -> Result<()> {
         state.paint(&ui);
     }
     let state_timer = Rc::clone(&state);
-    timer.start(TimerMode::Repeated, Duration::from_millis(120), move || {
+    let pad = RefCell::new(GamepadInput::new());
+    let nav = RefCell::new(PadUi::default());
+    timer.start(TimerMode::Repeated, Duration::from_millis(55), move || {
         if let Some(ui) = weak.upgrade() {
+            poll_pad(&ui, &mut pad.borrow_mut(), &mut nav.borrow_mut());
             let mut model = state_timer.borrow_mut();
             let mut changed = false;
             for event in rx.try_iter() {
                 model.handle(event, tx.clone());
                 changed = true;
             }
-            if ui.get_page() == 2
-                && model.child.is_some()
+            if (ui.get_page() == 2 || model.prefs.invite_notifications)
+                && (model.child.is_some() || model.friends.as_ref().is_some_and(|v| v.live))
                 && Instant::now() >= model.next_friends_refresh
                 && !model.friends_loading
                 && model.busy != Busy::Downloading
