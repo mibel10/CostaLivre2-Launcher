@@ -1,0 +1,262 @@
+use crate::install::{self, Installed};
+use anyhow::{Context, Result, anyhow, ensure};
+use serde::Deserialize;
+use std::{
+    fs::{self, OpenOptions},
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread::sleep,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const MAX_BYTES: u64 = 350_000;
+#[derive(Debug, Deserialize)]
+pub struct Friend {
+    pub name: String,
+    pub state: String,
+    pub online: bool,
+}
+#[derive(Debug, Deserialize)]
+pub struct Snapshot {
+    schema: String,
+    nonce: String,
+    owner: String,
+    status: String,
+    utc: u64,
+    pub friends: Vec<Friend>,
+}
+impl Snapshot {
+    pub fn owner_suffix(&self) -> String {
+        self.owner
+            .chars()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    }
+}
+
+struct Request {
+    stub: PathBuf,
+    response: PathBuf,
+    child: Option<Child>,
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.stub);
+        let _ = fs::remove_file(&self.response);
+        if let Some(p) = &mut self.child {
+            // This can only refer to the short-lived child this request created.
+            if !p.try_wait().is_ok_and(|s| s.is_some()) {
+                let _ = p.kill();
+            }
+            let _ = p.wait();
+        }
+    }
+}
+
+fn decode(data: &[u8], nonce: &str, utc: u64) -> Result<Snapshot> {
+    let mut snap: Snapshot = serde_json::from_slice(data)?;
+    ensure!(
+        snap.schema == "cl2-friends-v1"
+            && snap.nonce == nonce
+            && snap.utc <= utc + 2
+            && utc.saturating_sub(snap.utc) <= 45
+            && snap.friends.len() <= 300,
+        "resposta inválida ou antiga"
+    );
+    match snap.status.as_str() {
+        "open_game" => {
+            return Err(anyhow!(
+                "Abra o jogo e conecte no menu Amigos pelo menos uma vez."
+            ));
+        }
+        "unavailable" => {
+            return Err(anyhow!(
+                "O Unity Friends não respondeu. Tente novamente pelo menu Amigos do jogo."
+            ));
+        }
+        "ok" => ensure!(
+            !snap.owner.is_empty()
+                && snap.owner.len() <= 640
+                && !snap.owner.chars().any(|c| c.is_control()),
+            "conta Unity ausente"
+        ),
+        _ => return Err(anyhow!("protocolo de amigos incompatível")),
+    }
+    for friend in &mut snap.friends {
+        friend.name = friend
+            .name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect();
+        friend.state = friend
+            .state
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(90)
+            .collect();
+    }
+    snap.friends.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(snap)
+}
+
+pub fn refresh(
+    root: &Path,
+    installed: Option<&Installed>,
+    in_game: bool,
+    allow_helper: bool,
+) -> Result<Snapshot> {
+    ensure!(
+        cfg!(windows),
+        "A sincronização é compatível com o launcher Windows."
+    );
+    let folder = root.join("social");
+    fs::create_dir_all(&folder)?;
+    for p in [root, folder.as_path()] {
+        let m = fs::symlink_metadata(p)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(
+                m.file_attributes() & 0x400 == 0,
+                "Pasta de sincronização redirecionada."
+            );
+        }
+        ensure!(
+            !m.file_type().is_symlink(),
+            "Pasta de sincronização redirecionada."
+        );
+    }
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|e| anyhow!("não consegui gerar um pedido local: {e}"))?;
+    let nonce = hex::encode(random);
+    let mut request = Request {
+        stub: folder.join(format!("{nonce}.req")),
+        response: folder.join(format!("{nonce}.json")),
+        child: None,
+    };
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&request.stub)?;
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(20);
+    let mut evaluated_helper = false;
+    while Instant::now() < deadline {
+        if request.response.is_file() {
+            let metadata = fs::symlink_metadata(&request.response)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(
+                    metadata.file_attributes() & 0x400 == 0,
+                    "Resposta redirecionada."
+                );
+            }
+            ensure!(
+                metadata.is_file() && metadata.len() <= MAX_BYTES,
+                "resposta de amigos acima do limite"
+            );
+            let mut bytes = Vec::new();
+            fs::File::open(&request.response)?
+                .take(MAX_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() as u64 <= MAX_BYTES,
+                "resposta de amigos acima do limite"
+            );
+            let utc = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            return decode(&bytes, &nonce, utc);
+        }
+        if !evaluated_helper && now.elapsed() >= Duration::from_secs(4) && !in_game {
+            evaluated_helper = true;
+            if !allow_helper {
+                return Err(anyhow!(
+                    "Abra o jogo ou clique em Sincronizar para atualizar a lista."
+                ));
+            }
+            let v = installed
+                .context("Instale uma versão compatível e abra o jogo para sincronizar.")?;
+            let exe = install::executable_path(root, v)?;
+            ensure!(
+                install::valid_unity_player(&exe),
+                "Instalação do jogo incompleta."
+            );
+            let game_dir = exe.parent().context("Pasta do jogo inválida.")?;
+            let marker = fs::File::open(folder.join("companion-path.txt"))
+                .context("Abra esta versão do jogo uma vez e sincronize pela aba Amigos.")?;
+            let mut path = String::new();
+            marker.take(8_192).read_to_string(&mut path)?;
+            // Older releases could ignore companion arguments and run the full game. Only
+            // allow a helper after this exact installed directory announced protocol support.
+            ensure!(
+                fs::canonicalize(&path)
+                    .ok()
+                    .is_some_and(|p| fs::canonicalize(game_dir).is_ok_and(|g| p == g)),
+                "Abra esta versão do jogo uma vez e sincronize pela aba Amigos."
+            );
+            let mut command = Command::new(&exe);
+            command
+                .current_dir(game_dir)
+                .args([
+                    "-batchmode",
+                    "-nographics",
+                    "-logFile",
+                    "-",
+                    "--cl2-friends",
+                    &nonce,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x0800_0000);
+            }
+            request.child = Some(
+                command
+                    .spawn()
+                    .context("Não consegui iniciar o leitor de amigos.")?,
+            );
+        }
+        sleep(Duration::from_millis(125));
+    }
+    Err(anyhow!(
+        "Sem resposta do jogo. Abra a versão mais recente e tente sincronizar de novo."
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn filters_stale_or_wrong_nonce_and_keeps_real_empty_distinct_from_error() {
+        let raw = br#"{"schema":"cl2-friends-v1","nonce":"abc","owner":"player123","status":"ok","utc":200,"friends":[]}"#;
+        assert!(decode(raw, "abc", 210).unwrap().friends.is_empty());
+        assert!(decode(raw, "wrong", 210).is_err());
+        assert!(decode(raw, "abc", 246).is_err());
+        let error = br#"{"schema":"cl2-friends-v1","nonce":"abc","owner":"","status":"open_game","utc":200,"friends":[]}"#;
+        assert!(decode(error, "abc", 210).is_err());
+    }
+    #[test]
+    fn real_status_is_read_without_overwriting_presence() {
+        let raw = br#"{"schema":"cl2-friends-v1","nonce":"abc","owner":"player123","status":"ok","utc":200,"friends":[{"name":"B","state":"Offline","online":false},{"name":"A","state":"Santa Luz","online":true}]}"#;
+        let snap = decode(raw, "abc", 200).unwrap();
+        assert_eq!(snap.owner_suffix(), "yer123");
+        assert_eq!(snap.friends[0].state, "Santa Luz");
+        assert!(snap.friends[0].online);
+    }
+}

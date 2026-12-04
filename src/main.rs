@@ -48,12 +48,17 @@ struct Model {
     next_check: Instant,
     no_release: bool,
     auto_declined: Option<u64>,
+    friends_loading: bool,
+    friends_status: String,
+    friends: Option<costa_livre_launcher::social::Snapshot>,
+    next_friends_refresh: Instant,
 }
 
 enum Notification {
     Checked(Result<Option<Candidate>>),
     Progress(f32, String),
     Installed(Result<Installed>),
+    Friends(Result<costa_livre_launcher::social::Snapshot>),
 }
 
 impl Model {
@@ -76,6 +81,7 @@ impl Model {
     }
 
     fn paint(&self, ui: &Launcher) {
+        self.paint_friends(ui);
         let has_game = self.active.is_some();
         let downloading = self.busy == Busy::Downloading;
         let running = self.child.is_some();
@@ -98,7 +104,7 @@ impl Model {
                 && !downloading
                 && (has_game || self.remote.is_some() && self.busy == Busy::Idle),
         );
-        ui.set_has_game(has_game && !running);
+        ui.set_has_game(has_game && !running && !self.friends_loading);
         ui.set_busy(self.busy != Busy::Idle);
         ui.set_download_running(downloading);
         ui.set_can_repair(self.busy == Busy::Idle && !running && self.repairable());
@@ -135,8 +141,48 @@ impl Model {
         ui.set_release_notes(info.into());
     }
 
+    fn refresh_friends(&mut self, sender: mpsc::Sender<Notification>, allow_helper: bool) {
+        if self.friends_loading || self.busy == Busy::Downloading {
+            return;
+        }
+        self.friends_loading = true;
+        self.friends_status = "Consultando a lista do mesmo jogador da Unity…".into();
+        self.next_friends_refresh = Instant::now() + Duration::from_secs(25);
+        let root = self.folder.clone();
+        let installed = self.active.clone();
+        let game_open = self.child.is_some();
+        std::thread::spawn(move || {
+            let reply = costa_livre_launcher::social::refresh(
+                &root,
+                installed.as_ref(),
+                game_open,
+                allow_helper,
+            );
+            let _ = sender.send(Notification::Friends(reply));
+        });
+    }
+
+    fn paint_friends(&self, ui: &Launcher) {
+        let rows = self.friends.as_ref().map(|snapshot| &snapshot.friends);
+        let model = rows
+            .into_iter()
+            .flatten()
+            .map(|f| FriendRow {
+                label: f.name.clone().into(),
+                detail: f.state.clone().into(),
+                online: f.online,
+            })
+            .collect::<Vec<_>>();
+        ui.set_friends_rows(slint::ModelRc::new(slint::VecModel::from(model)));
+        ui.set_social_message(self.friends_status.clone().into());
+        ui.set_social_loading(self.friends_loading);
+        ui.set_social_sync_enabled(
+            cfg!(windows) && !self.friends_loading && self.busy != Busy::Downloading,
+        );
+    }
+
     fn play(&mut self) {
-        if self.child.is_some() || self.busy == Busy::Downloading {
+        if self.child.is_some() || self.busy == Busy::Downloading || self.friends_loading {
             return;
         }
         if let Some(v) = &self.active {
@@ -165,7 +211,7 @@ impl Model {
     }
 
     fn start_install(&mut self, events: mpsc::Sender<Notification>) {
-        if self.busy != Busy::Idle || self.child.is_some() {
+        if self.busy != Busy::Idle || self.child.is_some() || self.friends_loading {
             return;
         }
         let Some(candidate) = self.remote.clone() else {
@@ -189,6 +235,30 @@ impl Model {
 
     fn handle(&mut self, event: Notification, sender: mpsc::Sender<Notification>) {
         match event {
+            Notification::Friends(result) => {
+                self.friends_loading = false;
+                match result {
+                    Ok(snapshot) => {
+                        self.friends_status = if snapshot.friends.is_empty() {
+                            format!(
+                                "Conta •{} sincronizada. A lista está vazia.",
+                                snapshot.owner_suffix()
+                            )
+                        } else {
+                            format!(
+                                "Conta •{} sincronizada · {} amizades",
+                                snapshot.owner_suffix(),
+                                snapshot.friends.len()
+                            )
+                        };
+                        self.friends = Some(snapshot);
+                    }
+                    Err(e) => {
+                        self.friends = None;
+                        self.friends_status = e.to_string();
+                    }
+                }
+            }
             Notification::Progress(p, s) => {
                 self.progress = p;
                 if !self.cancel.load(Ordering::Relaxed) {
@@ -416,6 +486,18 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
     {
         let w = ui.as_weak();
         let m = Rc::clone(state);
+        let tx = tx.clone();
+        ui.on_social_refresh(move || {
+            let mut m = m.borrow_mut();
+            m.refresh_friends(tx.clone(), true);
+            if let Some(ui) = w.upgrade() {
+                m.paint(&ui);
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
         ui.on_releases(move || {
             let url = format!("https://github.com/{}/releases", release::REPO);
             let result = if cfg!(windows) {
@@ -479,6 +561,11 @@ fn main() -> Result<()> {
         next_check: Instant::now(),
         no_release: false,
         auto_declined: None,
+        friends_loading: false,
+        friends_status: "Abra o jogo e conecte ao menu Amigos. Depois clique em Sincronizar."
+            .into(),
+        friends: None,
+        next_friends_refresh: Instant::now(),
     }));
     let (tx, rx) = mpsc::channel();
     bind(&ui, &state, &tx);
@@ -496,6 +583,15 @@ fn main() -> Result<()> {
             let mut changed = false;
             for event in rx.try_iter() {
                 model.handle(event, tx.clone());
+                changed = true;
+            }
+            if ui.get_page() == 2
+                && model.child.is_some()
+                && Instant::now() >= model.next_friends_refresh
+                && !model.friends_loading
+                && model.busy != Busy::Downloading
+            {
+                model.refresh_friends(tx.clone(), false);
                 changed = true;
             }
             if model.tick(&tx) || changed {

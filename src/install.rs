@@ -113,7 +113,7 @@ fn read_marker(root: &Path, p: &Path) -> Option<Installed> {
     }
 }
 
-fn executable_path(root: &Path, v: &Installed) -> Result<PathBuf> {
+pub(crate) fn executable_path(root: &Path, v: &Installed) -> Result<PathBuf> {
     let dir = Path::new(&v.directory);
     ensure!(
         dir.components().count() == 1,
@@ -124,7 +124,7 @@ fn executable_path(root: &Path, v: &Installed) -> Result<PathBuf> {
     Ok(root.join("versions").join(dir).join(&v.executable))
 }
 
-fn valid_unity_player(exe: &Path) -> bool {
+pub(crate) fn valid_unity_player(exe: &Path) -> bool {
     let Some(dir) = exe.parent() else {
         return false;
     };
@@ -146,6 +146,10 @@ fn valid_unity_player(exe: &Path) -> bool {
             .join(format!("{stem}_Data"))
             .join("globalgamemanagers")
             .is_file()
+}
+
+fn valid_zip_name(name: &str) -> bool {
+    !name.contains('\\') && !name.chars().any(|c| c.is_control())
 }
 
 fn safe_path(path: &Path) -> Result<()> {
@@ -309,10 +313,7 @@ fn extract(
         ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
         let mut entry = zip.by_index(i)?;
         // ZIP paths are defined with forward slashes; reject other separators on every host.
-        ensure!(
-            !entry.name().contains('\\') && !entry.name().chars().any(|c| c.is_control()),
-            "nome inválido no ZIP"
-        );
+        ensure!(valid_zip_name(entry.name()), "nome inválido no ZIP");
         let path = entry
             .enclosed_name()
             .context("arquivo ZIP tentou sair da pasta de instalação")?;
@@ -411,10 +412,13 @@ mod tests {
             "foo.",
             "nul .exe",
             "COM¹.txt",
-            "foo\\outside",
         ] {
             assert!(safe_path(Path::new(name)).is_err(), "{name}");
         }
+        // Check the raw ZIP name before converting it to a Windows Path, where
+        // backslashes are already interpreted as separators.
+        assert!(!valid_zip_name("foo\\outside"));
+        assert!(valid_zip_name("foo/outside"));
         assert!(safe_path(Path::new("CostaLivre2_Data/sharedassets0.assets")).is_ok());
     }
 

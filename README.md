@@ -9,7 +9,18 @@ Central nativa para Windows x64 feita em **Rust + Slint**. O launcher não preci
 - Instala, atualiza e abre a build Windows. Atualização automática é opcional; a primeira instalação sempre exige clicar em **Instalar**. Uma versão mais antiga só entra por ação explícita de voltar.
 - Mostra progresso, cancela transferências, pode reinstalar a release disponível e volta para a instalação anterior. Baixa o ZIP completo, não usa atualizações diferenciais e não retoma um download interrompido.
 - Instala em `%LOCALAPPDATA%\CostaLivre2Launcher`. Cada instalação usa uma pasta diferente e só se torna ativa depois da verificação e extração. Não move nem altera os saves do Unity, nem apaga as versões anteriores automaticamente.
-- **Amigos** explica que a integração real com a Unity ainda não foi ligada. Não cria perfis ou status fictícios. A V1 atualiza o jogo, não o próprio launcher.
+- **Amigos** mostra a lista e a presença reais do Unity Friends usando uma build Windows compatível do jogo. A V1 atualiza o jogo, não o próprio launcher.
+
+## Sincronizar amigos
+
+1. Instale uma build Windows do Costa Livre 2 que inclua o protocolo local `cl2-friends-v1`.
+2. Abra o jogo e acesse **Online → Amigos**, aguardando a conexão com Unity Friends.
+3. Na aba **Amigos** do launcher, clique em **Sincronizar**. O sufixo da conta corresponde ao ID mostrado no jogo. O launcher mostra os contatos reais e atualiza automaticamente a aba enquanto o jogo aberto por ele estiver rodando.
+4. Depois da primeira sincronização bem-sucedida naquela instalação, **Sincronizar** também pode consultar explicitamente um modo discreto do mesmo executável com o jogo fechado. Uma versão antiga nunca é iniciada nesse modo.
+
+O jogo é o único a autenticar no Unity: o launcher não lê tokens do Unity, não cria um segundo usuário e não publica sua própria presença. A troca local usa apenas uma resposta temporária com ID de conta, nomes e presença (apagada após leitura). Fechar o launcher não desconecta o jogo. A aba é somente leitura; pedidos e convites continuam no jogo.
+
+O vínculo permanente no jogo usa **Unity Player Accounts**, preservando o PlayerId anterior. Ele depende de habilitar o provedor, cadastrar Windows e preencher o Client ID no projeto Unity. A lista no mesmo PC também pode ser consultada com a sessão já existente, sem o vínculo permanente.
 
 ## Compilar e conseguir o executável
 

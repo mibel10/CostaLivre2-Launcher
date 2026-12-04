@@ -1,4 +1,4 @@
-import { Button, CheckBox, AboutSlint, Palette } from "std-widgets.slint";
+import { Button, CheckBox, AboutSlint, Palette, ScrollView } from "std-widgets.slint";
 
 global Colors {
     out property <color> background: #101622;
@@ -72,6 +72,7 @@ component ActionButton inherits Rectangle {
     click-area := TouchArea { enabled: root.available; clicked => { root.activated(); } }
 }
 
+export struct FriendRow { label: string, detail: string, online: bool }
 export component Launcher inherits Window {
     title: "Costa Livre 2 | Launcher";
     preferred-width: 1152px;
@@ -99,6 +100,11 @@ export component Launcher inherits Window {
     in property <bool> can-rollback;
     in property <bool> has-game;
     in property <float> progress;
+    in property <[FriendRow]> friends-rows;
+    in property <string> social-message;
+    in property <bool> social-loading;
+    in property <bool> social-sync-enabled;
+    callback social-refresh();
     callback primary();
     callback play-installed();
     callback refresh();
@@ -188,9 +194,27 @@ export component Launcher inherits Window {
                     Button { x: 24px; y: 132px; width: 172px; height: 41px; text: "Abrir no GitHub"; clicked => { root.releases(); } }
                 }
                 if root.page == 2: Rectangle {
-                    Text { x: 24px; y: 22px; text: "SOCIAL"; color: Colors.mint; font-size: 11px; font-weight: 750; }
-                    Text { x: 24px; y: 58px; text: "Amigos ficam no jogo por enquanto"; color: Colors.text; font-size: 19px; font-weight: 700; }
-                    Text { x: 24px; y: 97px; width: parent.width - 48px; wrap: word-wrap; text: "Esta versão não conecta à conta Unity. Abra o jogo e use o menu Online para ver teus amigos de verdade."; color: Colors.muted; }
+                    Text { x: 24px; y: 22px; text: "UNITY FRIENDS"; color: Colors.mint; font-size: 11px; font-weight: 750; }
+                    Button { x: parent.width - 164px; y: 18px; width: 140px; height: 37px;
+                        text: root.social-loading ? "Sincronizando…" : "Sincronizar"; enabled: root.social-sync-enabled;
+                        clicked => { root.social-refresh(); } }
+                    Text { x: 24px; y: 64px; width: parent.width - 48px; height: 44px; wrap: word-wrap;
+                        text: root.social-message; color: Colors.muted; }
+                    if root.friends-rows.length > 0: ScrollView {
+                        x: 24px; y: 112px; width: parent.width - 48px; height: parent.height - 132px;
+                        VerticalLayout {
+                            spacing: 6px;
+                            for friend in root.friends-rows: Rectangle {
+                                height: 49px; border-radius: 8px; background: #212c3d;
+                                Rectangle { x: 12px; y: 20px; width: 9px; height: 9px; border-radius: 5px;
+                                    background: friend.online ? Colors.mint : #64758c; }
+                                Text { x: 31px; width: parent.width * 0.56 - 31px; height: 100%; vertical-alignment: center;
+                                    text: friend.label; color: Colors.text; font-weight: 700; overflow: elide; }
+                                Text { x: parent.width * 0.57; width: parent.width * 0.43 - 12px; height: 100%; vertical-alignment: center;
+                                    text: friend.detail; color: friend.online ? Colors.mint : Colors.muted; overflow: elide; }
+                            }
+                        }
+                    }
                 }
                 if root.page == 3: Rectangle {
                     Text { x: 24px; y: 22px; text: "GERENCIAR INSTALAÇÃO"; color: Colors.mint; font-size: 11px; font-weight: 750; }
