@@ -15,6 +15,8 @@ pub enum PadAction {
     NextTab,
     PreviousAction,
     NextAction,
+    ScrollPrevious,
+    ScrollNext,
     Confirm,
     Back,
 }
@@ -121,8 +123,10 @@ fn map_button(button: Button) -> Option<PadAction> {
     Some(match button {
         Button::LeftTrigger => PadAction::PreviousTab,
         Button::RightTrigger => PadAction::NextTab,
-        Button::DPadUp | Button::DPadLeft => PadAction::PreviousAction,
-        Button::DPadDown | Button::DPadRight => PadAction::NextAction,
+        Button::DPadUp => PadAction::PreviousAction,
+        Button::DPadLeft => PadAction::ScrollPrevious,
+        Button::DPadDown => PadAction::NextAction,
+        Button::DPadRight => PadAction::ScrollNext,
         Button::South => PadAction::Confirm,
         Button::East => PadAction::Back,
         _ => return None,
@@ -146,12 +150,10 @@ mod tests {
 
     #[test]
     fn dpad_and_face_buttons_use_stable_physical_layout() {
-        for button in [Button::DPadLeft, Button::DPadUp] {
-            assert_eq!(map_button(button), Some(PadAction::PreviousAction));
-        }
-        for button in [Button::DPadRight, Button::DPadDown] {
-            assert_eq!(map_button(button), Some(PadAction::NextAction));
-        }
+        assert_eq!(map_button(Button::DPadUp), Some(PadAction::PreviousAction));
+        assert_eq!(map_button(Button::DPadDown), Some(PadAction::NextAction));
+        assert_eq!(map_button(Button::DPadLeft), Some(PadAction::ScrollPrevious));
+        assert_eq!(map_button(Button::DPadRight), Some(PadAction::ScrollNext));
         assert_eq!(map_button(Button::South), Some(PadAction::Confirm));
         assert_eq!(map_button(Button::East), Some(PadAction::Back));
         assert_eq!(map_button(Button::Unknown), None);

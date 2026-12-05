@@ -1152,6 +1152,34 @@ fn primary_action_id(ui: &Launcher) -> &'static str {
     }
 }
 
+// Localization and temporary labels do not change the actual focus target.
+fn action_focus_key(label: &str) -> &'static str {
+    match label {
+        "Jogar" | "Atualizar" | "Instalar" | "Reparar" => "play",
+        "Jogar instalada" => "play-installed",
+        "Cancelar download" | "Recuperar instalação" | "Ver release" | "Buscar update" => "status",
+        "Trocar cidade" => "play-city",
+        "Abrir releases" => "news-open",
+        "Sincronizar amigos" => "friends-refresh",
+        "Buscar atualização" => "update-refresh",
+        "Reparar instalação" => "update-repair",
+        "Voltar de versão" | "Confirmar restauração" => "update-rollback",
+        "Cancelar instalação" => "update-cancel",
+        "Alternar auto-update" => "settings-auto",
+        "Alternar beta" => "settings-beta",
+        "Alternar alertas de convite" => "settings-invites",
+        "Testar aviso de convite" => "settings-invite-test",
+        "Alternar modo leve" => "settings-light",
+        "Alternar downloads em segundo plano" => "settings-background",
+        "Alternar limite de download" => "settings-rate",
+        "Trocar cidade do fundo" => "settings-city",
+        "Salvar rascunho" => "report-save",
+        "Abrir no GitHub" => "report-open",
+        "Recriar rascunho" => "report-reset",
+        _ => "",
+    }
+}
+
 fn page_actions(ui: &Launcher) -> Vec<UiAction> {
     let mut a: Vec<UiAction> = Vec::new();
     match ui.get_page() {
@@ -1182,7 +1210,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 a.push(("Buscar atualização", Launcher::invoke_refresh));
             }
             if ui.get_can_repair() {
-                a.push(("Reparar", Launcher::invoke_repair));
+                a.push(("Reparar instalação", Launcher::invoke_repair));
             }
             if ui.get_can_rollback() {
                 a.push((
@@ -1191,7 +1219,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 ));
             }
             if ui.get_can_cancel_transfer() {
-                a.push(("Cancelar download", Launcher::invoke_cancel_transfer));
+                a.push(("Cancelar instalação", Launcher::invoke_cancel_transfer));
             }
         }
         4 => {
@@ -1209,6 +1237,9 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 w.set_invite_notifications(!w.get_invite_notifications());
                 w.invoke_preferences_changed();
             }));
+            if !ui.get_invite_test_pending() {
+                a.push(("Testar aviso de convite", Launcher::invoke_test_invite));
+            }
             a.push(("Alternar modo leve", |w| {
                 w.set_low_profile(!w.get_low_profile());
                 w.invoke_preferences_changed();
@@ -1236,6 +1267,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
         5 => {
             a.push(("Salvar rascunho", Launcher::invoke_save_report));
             a.push(("Abrir no GitHub", Launcher::invoke_open_issues));
+            a.push(("Recriar rascunho", Launcher::invoke_generate_report));
         }
         _ => {}
     }
@@ -1262,15 +1294,20 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             PadAction::PreviousTab => ui.set_page((ui.get_page() - 1).rem_euclid(6)),
             PadAction::NextTab => ui.set_page((ui.get_page() + 1).rem_euclid(6)),
             PadAction::Back => ui.set_page(0),
-            PadAction::PreviousAction | PadAction::NextAction => {
+            PadAction::ScrollPrevious | PadAction::ScrollNext if matches!(ui.get_page(), 1..=3) => {
+                ui.set_pad_scroll_direction(if ev == PadAction::ScrollNext { 1 } else { -1 });
+                ui.set_pad_scroll_sequence(ui.get_pad_scroll_sequence().wrapping_add(1));
+            }
+            PadAction::PreviousAction | PadAction::NextAction | PadAction::ScrollPrevious | PadAction::ScrollNext => {
+                let forward = matches!(ev, PadAction::NextAction | PadAction::ScrollNext);
                 let actions = page_actions(ui);
                 let n = actions.len();
                 if n > 0 {
                     let current = actions.iter().position(|a| Some(a.0) == nav.focus);
                     let idx = match current {
-                        Some(i) if ev == PadAction::NextAction => (i + 1) % n,
+                        Some(i) if forward => (i + 1) % n,
                         Some(i) => (i + n - 1) % n,
-                        None if ev == PadAction::NextAction => 0,
+                        None if forward => 0,
                         None => n - 1,
                     };
                     nav.focus = Some(actions[idx].0);
@@ -1296,6 +1333,7 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
     }
     let hint = if pad.status() == PadStatus::Connected {
         let flags = [
+            ui.get_invite_test_pending(),
             ui.get_action_enabled(),
             ui.get_can_play_installed(),
             ui.get_download_running(),
@@ -1324,13 +1362,24 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
         } else if nav.focus == Some("Confirmar restauração") && !ui.get_confirm_recovery() {
             nav.focus = actions.iter().find(|a| a.0 == "Voltar de versão").map(|a| a.0);
         }
+        // Keep focus on an available action and never run a newly substituted action
+        // in response to the same confirm press.
+        if !actions.iter().any(|a| Some(a.0) == nav.focus) {
+            nav.focus = actions.first().map(|a| a.0);
+        }
         nav.hint_key = Some((ui.get_page(), availability, nav.focus, action));
+        let focus = nav.focus.map(action_focus_key).unwrap_or_default();
+        if ui.get_pad_focus() != focus {
+            ui.set_pad_focus(focus.into());
+        }
+        let help = if matches!(ui.get_page(), 1..=3) { "  ·  ←→ Rolar" } else { "" };
         match actions.iter().find(|a| Some(a.0) == nav.focus) {
-            Some((label, _)) => format!("LB/RB  Abas · ↑↓  Ações · A  {label}"),
+            Some((label, _)) => format!("LB/RB  Abas · ↑↓  Ações · A  {label}{help}"),
             None => "LB/RB  Abas · ↑↓  Escolher ação · B  Início".into(),
         }
     } else {
         nav.hint_key = None;
+        ui.set_pad_focus("".into());
         String::new()
     };
     if hint.as_str() != ui.get_controller_hint().as_str() {

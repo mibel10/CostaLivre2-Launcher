@@ -39,6 +39,14 @@ component Panel inherits Rectangle {
 
 component Action inherits Rectangle {
     in property <string> label;
+    in property <bool> pad-focused;
+    callback reveal(length, length);
+    changed pad-focused => {
+        if root.pad-focused && root.available {
+            focus.focus();
+            root.reveal(root.y, root.height);
+        }
+    }
     in property <bool> available: true;
     in property <bool> primary: false;
     in property <bool> prominent: false;
@@ -46,8 +54,8 @@ component Action inherits Rectangle {
     callback activated;
     height: 42px;
     border-radius: 8px;
-    border-width: focus.has-focus ? 2px : 1px;
-    border-color: focus.has-focus || active ? Colors.accent : primary && available ? Colors.accent : Colors.border;
+    border-width: pad-focused || focus.has-focus ? 2px : 1px;
+    border-color: pad-focused || focus.has-focus || active ? Colors.accent : primary && available ? Colors.accent : Colors.border;
     background: !available ? Colors.surface : primary ? (touch.pressed ? #095bc5 : touch.has-hover ? #2479eb : #1265dc) : active || touch.has-hover ? Colors.inset : Colors.surface;
     animate background { duration: 110ms; }
     accessible-role: button;
@@ -65,6 +73,34 @@ component Action inherits Rectangle {
     }
     Text { width: parent.width - 12px; x: 6px; height: 100%; text: root.label; color: !root.available ? Colors.muted : root.primary ? #ffffff : root.active ? Colors.accent : Colors.text; font-size: root.prominent ? 21px : 13px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
     touch := TouchArea { enabled: root.available; clicked => { root.activated(); } }
+}
+
+component PadCheck inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+    in property <bool> available: true;
+    in property <bool> pad-focused;
+    callback toggled;
+    callback reveal(length, length);
+    changed pad-focused => {
+        if root.pad-focused && root.available {
+            input.focus();
+            root.reveal(root.y, root.height);
+        }
+    }
+    min-height: input.preferred-height + 4px;
+    border-radius: 6px;
+    border-width: root.pad-focused ? 1px : 0px;
+    border-color: Colors.accent;
+    input := CheckBox {
+        x: 5px;
+        width: root.width - 10px;
+        height: root.height;
+        text: root.text;
+        checked <=> root.checked;
+        enabled: root.available;
+        toggled => { root.toggled(); }
+    }
 }
 
 component Nav inherits Rectangle {
@@ -127,6 +163,9 @@ export component Launcher inherits Window {
     in property <string> invite-test-status;
     callback test-invite();
     in property <string> controller-hint;
+    in property <string> pad-focus;
+    in property <int> pad-scroll-direction;
+    in property <int> pad-scroll-sequence;
     callback city-changed();
     callback generate-report();
     callback save-report();
@@ -243,15 +282,15 @@ export component Launcher inherits Window {
                 color: #83ccff; font-weight: 900; }
             Note { x: 20px; y: parent.height - 134px; width: parent.width - 40px; text: root.descriptions[root.city]; color: #f0f5ff; }
             Action { x: 20px; y: parent.height - 100px; width: root.compact ? 175px : 246px; height: 58px;
-                label: root.action-text == "Jogar" ? "▶  Jogar" : root.action-text;
+                pad-focused: root.pad-focus == "play"; label: root.action-text == "Jogar" ? "▶  Jogar" : root.action-text;
                 available: root.action-enabled; prominent: true; primary: true; activated => { root.primary(); } }
             if root.can-play-installed && root.action-text != "Jogar": Action {
                 x: root.compact ? 203px : 275px; y: parent.height - 92px; width: 133px;
-                label: "Jogar instalada"; activated => { root.play-installed(); } }
+                pad-focused: root.pad-focus == "play-installed"; label: "Jogar instalada"; activated => { root.play-installed(); } }
             HorizontalLayout {
                 x: parent.width - 248px; y: parent.height - 37px; width: 228px; height: 32px; spacing: 4px;
                 for place[idx] in root.cities: Action { horizontal-stretch: 1; height: 30px;
-                    label: idx == 0 ? "Santa Luz" : idx == 1 ? "Calado" : "Antutu";
+                    pad-focused: root.pad-focus == "play-city" && root.city == idx; label: idx == 0 ? "Santa Luz" : idx == 1 ? "Calado" : "Antutu";
                     active: root.city == idx; activated => { root.city = idx; } }
             }
         }
@@ -266,7 +305,7 @@ export component Launcher inherits Window {
                 text: root.version-text + "   ·   " + root.available-text + "   ·   " + (root.beta ? "Estável + beta" : "Estável");
                 color: Colors.muted; }
             Action { x: parent.width - 151px; y: 33px; width: 135px;
-                label: root.committing-transfer ? "Consolidando" : root.download-running ? (root.can-cancel-transfer ? "Cancelar" : "Cancelando") : root.recovery-message != "" && root.can-rollback ? "Recuperar" : root.has-release-link ? "Ver release" : "Buscar atualização";
+                pad-focused: root.pad-focus == "status"; label: root.committing-transfer ? "Consolidando" : root.download-running ? (root.can-cancel-transfer ? "Cancelar" : "Cancelando") : root.recovery-message != "" && root.can-rollback ? "Recuperar" : root.has-release-link ? "Ver release" : "Buscar atualização";
                 available: !root.busy || root.can-cancel-transfer; activated => {
                     if root.can-cancel-transfer { root.cancel-transfer(); }
                     else if root.recovery-message != "" && root.can-rollback { root.page = 3; }
@@ -293,9 +332,14 @@ export component Launcher inherits Window {
             if root.page == 1: Rectangle {
                 width: 100%; height: 100%;
                 Tag { x: 21px; y: 16px; text: "RADAR DO PATCH"; }
-                Action { x: parent.width - 170px; y: 14px; width: 149px; label: "Abrir no GitHub"; activated => { root.releases(); } }
+                Action { x: parent.width - 170px; y: 14px; width: 149px; pad-focused: root.pad-focus == "news-open"; label: "Abrir no GitHub"; activated => { root.releases(); } }
                 Name { x: 21px; y: 35px; width: parent.width - 205px; text: root.available-text; }
-                ScrollView { x: 21px; y: 76px; width: parent.width - 42px; height: parent.height - 94px;
+                ScrollView { private property <int> scroll-event: root.pad-scroll-sequence;
+                    changed scroll-event => {
+                        self.viewport-y = clamp(self.viewport-y - root.pad-scroll-direction * 100px,
+                            min(0px, self.height - self.viewport-height), 0px);
+                    }
+                    x: 21px; y: 76px; width: parent.width - 42px; height: parent.height - 94px;
                     VerticalLayout {
                         padding-right: 10px; spacing: 8px; alignment: start;
                         if root.release-diagnostic != "": Note {
@@ -327,10 +371,15 @@ export component Launcher inherits Window {
                 width: 100%; height: 100%;
                 Tag { x: 21px; y: 16px; text: "UNITY FRIENDS"; }
                 Name { x: 21px; y: 35px; text: "Rede de amigos"; }
-                Action { x: parent.width - 166px; y: 14px; width: 145px; label: root.social-loading ? "Sincronizando…" : "Sincronizar"; available: root.social-sync-enabled; activated => { root.social-refresh(); } }
+                Action { x: parent.width - 166px; y: 14px; width: 145px; pad-focused: root.pad-focus == "friends-refresh"; label: root.social-loading ? "Sincronizando…" : "Sincronizar"; available: root.social-sync-enabled; activated => { root.social-refresh(); } }
                 Note { x: 21px; y: 67px; width: parent.width - 42px; height: 45px; text: root.social-message; }
                 Tag { x: 21px; y: 110px; width: parent.width - 42px; text: root.invite-count; }
-                if root.friends-rows.length > 0: ScrollView { x: 21px; y: 136px; width: parent.width - 42px; height: parent.height - 153px;
+                if root.friends-rows.length > 0: ScrollView { private property <int> scroll-event: root.pad-scroll-sequence;
+                    changed scroll-event => {
+                        self.viewport-y = clamp(self.viewport-y - root.pad-scroll-direction * 100px,
+                            min(0px, self.height - self.viewport-height), 0px);
+                    }
+                    x: 21px; y: 136px; width: parent.width - 42px; height: parent.height - 153px;
                     VerticalLayout { spacing: 6px;
                         for friend in root.friends-rows: Rectangle {
                             height: 48px; border-radius: 8px; background: Colors.inset;
@@ -348,24 +397,32 @@ export component Launcher inherits Window {
                 Note { x: 21px; y: 72px; width: parent.width - 42px; height: 53px; text: root.status-text; color: Colors.text; }
                 ProgressRail { x: 21px; y: 127px; width: parent.width - 42px; amount: root.progress; }
                 HorizontalLayout { x: 21px; y: 154px; width: parent.width - 42px; height: 42px; spacing: 8px;
-                    Action { horizontal-stretch: 1; label: "Buscar atualização"; available: !root.busy; activated => { root.refresh(); } }
-                    Action { horizontal-stretch: 1; label: "Reparar instalação"; available: root.can-repair; activated => { root.repair(); } }
-                    Action { horizontal-stretch: 1; label: root.confirm-recovery ? "Confirmar restauração" : "Voltar à versão anterior"; available: root.can-rollback; active: root.confirm-recovery; activated => { root.rollback(); } }
-                    Action { horizontal-stretch: 1; label: root.committing-transfer ? "Consolidando" : root.download-running && !root.can-cancel-transfer ? "Cancelando" : "Cancelar"; available: root.can-cancel-transfer; activated => { root.cancel-transfer(); } }
+                    Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "update-refresh"; label: "Buscar atualização"; available: !root.busy; activated => { root.refresh(); } }
+                    Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "update-repair"; label: "Reparar instalação"; available: root.can-repair; activated => { root.repair(); } }
+                    Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "update-rollback"; label: root.confirm-recovery ? "Confirmar restauração" : "Voltar à versão anterior"; available: root.can-rollback; active: root.confirm-recovery; activated => { root.rollback(); } }
+                    Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "update-cancel"; label: root.committing-transfer ? "Consolidando" : root.download-running && !root.can-cancel-transfer ? "Cancelando" : "Cancelar"; available: root.can-cancel-transfer; activated => { root.cancel-transfer(); } }
                 }
                 Tag { x: 21px; y: 216px; width: parent.width - 42px; text: root.recovery-message != "" ? "RECUPERAÇÃO" : "PASTA DO JOGO"; }
                 Note { x: 21px; y: 236px; width: parent.width - 42px; height: 72px;
                     text: root.recovery-message == "" ? root.location-text : root.recovery-message + (root.can-rollback ? " Você pode voltar à versão anterior. Os saves transacionais conhecidos são copiados antes de trocar; preferências legadas do sistema e dados em nuvem ficam de fora." : " Não há versão anterior disponível para restaurar.");
                 }
             }
-            if root.page == 4: ScrollView {
+            if root.page == 4: settings := ScrollView {
+                function reveal-row(row: length, size: length) {
+                    if row < -self.viewport-y { self.viewport-y = -row; }
+                    else if row + size > -self.viewport-y + self.height {
+                        self.viewport-y = max(min(0px, self.height - self.viewport-height), self.height - row - size);
+                    }
+                }
                 x: 21px; y: 13px; width: parent.width - 42px; height: parent.height - 26px;
                 VerticalLayout { spacing: 8px; padding-right: 8px;
                     Tag { text: "ATUALIZAÇÕES E CONVITES"; }
-                    CheckBox { text: "Instalar atualizações automaticamente"; checked <=> root.auto-update; enabled: !root.busy; toggled => { root.preferences-changed(); } }
-                    CheckBox { text: "Incluir versões beta já publicadas"; checked <=> root.beta; enabled: !root.busy; toggled => { root.preferences-changed(); } }
-                    CheckBox { text: "Avisar na área de trabalho sobre novos convites"; checked <=> root.invite-notifications; toggled => { root.preferences-changed(); } }
+                    PadCheck { pad-focused: root.pad-focus == "settings-auto"; reveal(y, h) => { settings.reveal-row(y, h); } text: "Instalar atualizações automaticamente"; checked <=> root.auto-update; available: !root.busy; toggled => { root.preferences-changed(); } }
+                    PadCheck { pad-focused: root.pad-focus == "settings-beta"; reveal(y, h) => { settings.reveal-row(y, h); } text: "Incluir versões beta já publicadas"; checked <=> root.beta; available: !root.busy; toggled => { root.preferences-changed(); } }
+                    PadCheck { pad-focused: root.pad-focus == "settings-invites"; reveal(y, h) => { settings.reveal-row(y, h); } text: "Avisar na área de trabalho sobre novos convites"; checked <=> root.invite-notifications; toggled => { root.preferences-changed(); } }
                     Action {
+                        pad-focused: root.pad-focus == "settings-invite-test";
+                        reveal(y, h) => { settings.reveal-row(y, h); }
                         label: root.invite-test-pending ? "Enviando aviso…" : "Testar aviso de convite";
                         available: !root.invite-test-pending;
                         width: 230px;
@@ -373,14 +430,16 @@ export component Launcher inherits Window {
                     }
                     if root.invite-test-status != "": Note { text: root.invite-test-status; }
                     Tag { text: "DESEMPENHO"; }
-                    CheckBox { text: "Modo leve · abrir numa janela de 960 × 540"; checked <=> root.low-profile; toggled => { root.preferences-changed(); } }
+                    PadCheck { pad-focused: root.pad-focus == "settings-light"; reveal(y, h) => { settings.reveal-row(y, h); } text: "Modo leve · abrir numa janela de 960 × 540"; checked <=> root.low-profile; toggled => { root.preferences-changed(); } }
                     Note { text: "Vale na próxima vez que o jogo abrir. Não altera seu save."; }
                     Tag { text: "DOWNLOADS"; }
-                    CheckBox { text: "Baixar atualizações enquanto jogo a versão instalada"; checked <=> root.background-downloads; enabled: !root.download-running && !root.restoring; toggled => { root.preferences-changed(); } }
+                    PadCheck { pad-focused: root.pad-focus == "settings-background"; reveal(y, h) => { settings.reveal-row(y, h); } text: "Baixar atualizações enquanto jogo a versão instalada"; checked <=> root.background-downloads; available: !root.download-running && !root.restoring; toggled => { root.preferences-changed(); } }
                     Note { text: "A nova versão só é aplicada depois que o jogo fecha."; }
-                    HorizontalLayout { spacing: 8px; height: 42px;
+                    rate-row := HorizontalLayout { spacing: 8px; height: 42px;
                         for rate[idx] in [0, 2048, 5120, 10240]: Action {
                             horizontal-stretch: 1; label: idx == 0 ? "Sem limite" : idx == 1 ? "2 MiB/s" : idx == 2 ? "5 MiB/s" : "10 MiB/s";
+                            pad-focused: root.pad-focus == "settings-rate" && root.download-rate == rate;
+                            reveal(y, h) => { settings.reveal-row(rate-row.y, h); }
                             active: root.download-rate == rate; available: !root.download-running && !root.restoring;
                             activated => { root.download-rate = rate; root.preferences-changed(); }
                         }
@@ -389,8 +448,10 @@ export component Launcher inherits Window {
                     Note { text: root.location-text; color: Colors.text; }
                     Note { text: root.trust-text; }
                     Tag { text: "ARTE DA CIDADE"; }
-                    HorizontalLayout { spacing: 8px; height: 42px;
-                        for place[idx] in root.cities: Action { horizontal-stretch: 1; label: place; active: root.city == idx; activated => { root.city = idx; } }
+                    city-row := HorizontalLayout { spacing: 8px; height: 42px;
+                        for place[idx] in root.cities: Action { horizontal-stretch: 1; label: place; active: root.city == idx;
+                            pad-focused: root.pad-focus == "settings-city" && root.city == idx;
+                            reveal(y, h) => { settings.reveal-row(city-row.y, h); } activated => { root.city = idx; } }
                     }
                     AboutSlint { width: 275px; height: 78px; }
                 }
@@ -400,9 +461,9 @@ export component Launcher inherits Window {
                 Tag { x: 21px; y: 15px; text: "NADA É ENVIADO AUTOMATICAMENTE"; }
                 TextEdit { x: 21px; y: 40px; width: parent.width - 42px; height: parent.height - 130px; text <=> root.report-draft; wrap: word-wrap; }
                 HorizontalLayout { x: 21px; y: parent.height - 76px; width: parent.width - 42px; height: 42px; spacing: 8px;
-                    Action { horizontal-stretch: 1; label: "Salvar rascunho"; primary: true; activated => { root.save-report(); } }
-                    Action { horizontal-stretch: 1; label: "Abrir no GitHub"; activated => { root.open-issues(); } }
-                    Action { horizontal-stretch: 1; label: "Recriar rascunho"; activated => { root.generate-report(); } }
+                    Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "report-save"; label: "Salvar rascunho"; primary: true; activated => { root.save-report(); } }
+                    Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "report-open"; label: "Abrir no GitHub"; activated => { root.open-issues(); } }
+                    Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "report-reset"; label: "Recriar rascunho"; activated => { root.generate-report(); } }
                 }
                 Text { x: 21px; y: parent.height - 25px; width: parent.width - 42px; text: root.report-status; color: Colors.muted; overflow: elide; font-size: 12px; }
             }
