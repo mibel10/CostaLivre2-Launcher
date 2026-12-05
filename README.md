@@ -81,3 +81,7 @@ Para Linux, use `linux-update.json` e `linux-update.sig` com os mesmos campos, m
 Mantenha a chave privada apenas no ambiente de assinatura e não a inclua no repositório nem no launcher. Com o modo assinado ativo, ausência de manifesto, assinatura inválida ou digest divergente impede a instalação.
 
 Feito com [Slint](https://slint.dev/). Consulte as licenças das dependências antes de redistribuir o binário.
+
+### Visual do launcher
+
+A tela inicial usa uma ilustração local da cidade selecionada, marca em SVG e navegação lateral. As outras abas usam cabeçalhos estáticos sem carregar a ilustração de fundo. O visual não exige efeito de blur, vídeo, dependências novas ou outra consulta de rede. Os testes de interface conferem navegação, instalação, atalhos e recuperação com a janela normal e compacta.

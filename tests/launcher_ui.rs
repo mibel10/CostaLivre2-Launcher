@@ -70,6 +70,8 @@ fn native_views_render_and_route_actions() {
     ui.on_primary(move || count.set(count.get() + 1));
     let check = launched.clone();
     ui.on_refresh(move || check.set(check.get() + 10));
+    let installed = launched.clone();
+    ui.on_play_installed(move || installed.set(installed.get() + 2));
     let report = ui.as_weak();
     ui.on_generate_report(move || {
         report
@@ -79,46 +81,57 @@ fn native_views_render_and_route_actions() {
     ui.show().unwrap();
     render(&window, 1120, 740, "01-inicio");
 
-    click(&ui, 120.0, 493.0);
+    click(&ui, 335.0, 520.0);
     assert_eq!(launched.get(), 1);
     ui.set_action_enabled(false);
-    click(&ui, 120.0, 493.0);
+    click(&ui, 335.0, 520.0);
     assert_eq!(launched.get(), 1, "cannot activate disabled install action");
+    ui.set_can_play_installed(true);
+    ui.set_action_text("Atualizar".into());
+    click(&ui, 552.0, 520.0);
+    assert_eq!(launched.get(), 3, "existing game can be played when update is blocked");
+    ui.set_can_play_installed(false);
+    ui.set_action_text("Jogar".into());
+    ui.set_action_enabled(true);
+    ui.set_has_game(true);
+    ui.set_status_text("Jogo instalado".into());
+    ui.set_version_text("Versão instalada".into());
+    render(&window, 1120, 740, "06-inicio-jogar");
 
-    click(&ui, 950.0, 493.0);
+    click(&ui, 970.0, 561.0);
     assert_eq!(ui.get_city(), 1);
     render(&window, 1120, 740, "02-calado");
-    click(&ui, 1030.0, 493.0);
+    click(&ui, 1055.0, 561.0);
     assert_eq!(ui.get_city(), 2);
     render(&window, 1120, 740, "03-antutu");
     for page in 1..=5 {
-        // Navigation bounds come from the 1120px reference window.
-        click(&ui, 214.0 + (page as f32 + 0.5) * (771.0 / 6.0), 32.0);
+        // Rows start below the brand lockup and remain inside the rail.
+        click(&ui, 87.0, 119.0 + 51.0 * page as f32 + 21.0);
         assert_eq!(ui.get_page(), page);
         render(&window, 1120, 740, &format!("04-aba-{page}"));
         if page == 3 {
-            click(&ui, 124.0, 373.0);
-            assert_eq!(launched.get(), 11);
+            click(&ui, 310.0, 306.0);
+            assert_eq!(launched.get(), 13);
         }
     }
     assert_eq!(ui.get_report_draft(), "Rascunho local de diagnóstico");
     window.set_size(PhysicalSize::new(784, 630));
-    click(&ui, 135.0, 30.0);
+    click(&ui, 82.0, 140.0);
     assert_eq!(ui.get_page(), 0);
     render(&window, 784, 630, "05-inicio-compacto");
     let opened = launched.clone();
     ui.on_releases(move || opened.set(opened.get() + 100));
     ui.set_has_release_link(true);
     ui.set_release_diagnostic("Beta encontrada, mas nenhum pacote foi reconhecido.".into());
-    click(&ui, 685.0, 451.0);
+    click(&ui, 685.0, 535.0);
     assert_eq!(
         launched.get(),
-        111,
+        113,
         "the home release button opens the release"
     );
     ui.set_recovery_message("Falha ao iniciar o jogo.".into());
     ui.set_can_rollback(true);
-    click(&ui, 685.0, 451.0);
+    click(&ui, 685.0, 535.0);
     assert_eq!(
         ui.get_page(),
         3,
