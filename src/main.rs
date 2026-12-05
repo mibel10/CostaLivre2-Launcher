@@ -20,7 +20,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -54,6 +54,15 @@ enum Busy {
     Restoring,
 }
 
+const TRANSFER_OPEN: u8 = 0;
+const TRANSFER_CANCELLED: u8 = 1;
+const TRANSFER_COMMITTING: u8 = 2;
+
+/// Cancellation and the commit worker contend on one atomic boundary.
+fn claim_transfer(phase: &AtomicU8, next: u8) -> bool {
+    phase.compare_exchange(TRANSFER_OPEN, next, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
 struct Model {
     folder: PathBuf,
     platform: Platform,
@@ -68,6 +77,8 @@ struct Model {
     child: Option<Child>,
     launched_at: Option<Instant>,
     cancel: Arc<AtomicBool>,
+    transfer_phase: Arc<AtomicU8>,
+    launcher_lock: Arc<install::LauncherLock>,
     prefs: Preferences,
     next_check: Instant,
     next_activation_probe: Instant,
@@ -97,6 +108,7 @@ enum Notification {
     Progress(f32, String),
     Prepared(Result<install::PreparedInstall>),
     Activated(Result<Installed>),
+    InstallCommitting,
     Restored(Result<(Installed, Option<PathBuf>)>),
     Friends(u64, Result<costa_livre_launcher::social::Snapshot>),
 }
@@ -205,6 +217,8 @@ impl Model {
         self.paint_friends(ui);
         let has_game = self.active_complete();
         let downloading = self.busy == Busy::Downloading;
+        let phase = self.transfer_phase.load(Ordering::Acquire);
+        let committing = downloading && phase == TRANSFER_COMMITTING;
         let running = self.game_running();
         let can_background_update =
             running && has_game && self.newer() && self.prefs.background_downloads;
@@ -214,6 +228,8 @@ impl Model {
             "Perfil inacessível"
         } else if running && !can_background_update {
             "Jogo aberto"
+        } else if committing {
+            "Consolidando…"
         } else if downloading {
             "Instalando…"
         } else if self.friends_loading {
@@ -247,6 +263,7 @@ impl Model {
                 && self.busy != Busy::Restoring
                 && !running
                 && !self.friends_loading
+                && !committing
                 && (!downloading || self.prefs.background_downloads),
         );
         ui.set_recovery_message(self.recovery.as_deref().unwrap_or_default().into());
@@ -257,6 +274,8 @@ impl Model {
         ui.set_busy(self.busy != Busy::Idle);
         ui.set_restoring(self.busy == Busy::Restoring);
         ui.set_download_running(downloading);
+        ui.set_can_cancel_transfer(downloading && phase == TRANSFER_OPEN);
+        ui.set_committing_transfer(committing);
         ui.set_can_repair(
             self.busy == Busy::Idle
                 && self.profile_error.is_none()
@@ -514,6 +533,7 @@ impl Model {
         self.progress = 0.0;
         self.message = format!("Baixando {}…", candidate.tag);
         self.cancel.store(false, Ordering::Relaxed);
+        self.transfer_phase.store(TRANSFER_OPEN, Ordering::Release);
         let cancel = Arc::clone(&self.cancel);
         let folder = self.folder.clone();
         let rate = self.prefs.download_rate.min(10240);
@@ -635,6 +655,8 @@ impl Model {
                 Err(err) => self.finish_install(Err(err)),
             },
             Notification::Activated(result) => self.finish_install(result),
+            Notification::InstallCommitting => self.message =
+                "Consolidando a instalação verificada. Esta etapa não pode ser cancelada.".into(),
             Notification::Restored(result) => {
                 self.busy = Busy::Idle;
                 match result {
@@ -673,7 +695,7 @@ impl Model {
                 self.progress = 1.0;
             }
             Err(err) => {
-                let cancelled = self.cancel.load(Ordering::Relaxed);
+                let cancelled = self.transfer_phase.load(Ordering::Acquire) == TRANSFER_CANCELLED;
                 if !cancelled {
                     self.report_stage = reports::Stage::Install;
                 }
@@ -761,11 +783,19 @@ impl Model {
                 let prepared = self.prepared.take().expect("verificado acima");
                 let folder = self.folder.clone();
                 let cancel = self.cancel.clone();
+                let phase = Arc::clone(&self.transfer_phase);
+                let launcher_lock = Arc::clone(&self.launcher_lock);
                 let tx = tx.clone();
                 self.message = "Aplicando os arquivos verificados…".into();
                 std::thread::spawn(move || {
                     let result = match lease {
-                        Ok(_profile) => prepared.activate(&folder, &cancel),
+                        Ok(profile) => prepared.activate_with_commit_and_retention(&folder, &cancel, || {
+                            if !claim_transfer(&phase, TRANSFER_COMMITTING) {
+                                return false;
+                            }
+                            let _ = tx.send(Notification::InstallCommitting);
+                            true
+                        }, &launcher_lock, &profile),
                         Err(e) => {
                             drop(prepared);
                             Err(e.context(
@@ -935,6 +965,10 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let m = Rc::clone(state);
         ui.on_cancel_transfer(move || {
             let mut m = m.borrow_mut();
+            if m.busy != Busy::Downloading || !claim_transfer(&m.transfer_phase, TRANSFER_CANCELLED) {
+                if let Some(w) = w.upgrade() { m.paint(&w); }
+                return;
+            }
             m.cancel.store(true, Ordering::Relaxed);
             m.message = "Cancelando…".into();
             if let Some(w) = w.upgrade() {
@@ -1098,7 +1132,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             if ui.get_can_play_installed() && ui.get_action_text() != "Jogar" {
                 a.push(("Jogar instalada", Launcher::invoke_play_installed));
             }
-            if ui.get_download_running() {
+            if ui.get_can_cancel_transfer() {
                 a.push(("Cancelar download", Launcher::invoke_cancel_transfer));
             } else if ui.get_recovery_message() != "" && ui.get_can_rollback() {
                 a.push(("Recuperar instalação", |w| w.set_page(3)));
@@ -1126,7 +1160,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                     Launcher::invoke_rollback,
                 ));
             }
-            if ui.get_download_running() {
+            if ui.get_can_cancel_transfer() {
                 a.push(("Cancelar download", Launcher::invoke_cancel_transfer));
             }
         }
@@ -1243,6 +1277,7 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             ui.get_recovery_message() != "",
             ui.get_restoring(),
             ui.get_confirm_recovery(),
+            ui.get_can_cancel_transfer(),
         ];
         let availability = flags
             .into_iter()
@@ -1292,7 +1327,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let root = install::default_root();
-    let _lock = install::lock(&root)?;
+    let launcher_lock = Arc::new(install::lock(&root)?);
     let ui = Launcher::new().context("abrir interface Slint")?;
     ui.set_platform_label(platform.name().into());
     let prefs = read_preferences(&root);
@@ -1326,6 +1361,8 @@ fn main() -> Result<()> {
         child: None,
         launched_at: None,
         cancel: Arc::new(AtomicBool::new(false)),
+        transfer_phase: Arc::new(AtomicU8::new(TRANSFER_OPEN)),
+        launcher_lock,
         prefs,
         next_check: Instant::now(),
         next_activation_probe: Instant::now(),
@@ -1421,6 +1458,24 @@ fn main() -> Result<()> {
         }
     });
     ui.run()?;
-    state.borrow().cancel.store(true, Ordering::Relaxed);
+    let state = state.borrow();
+    if state.busy == Busy::Downloading && claim_transfer(&state.transfer_phase, TRANSFER_CANCELLED) {
+        state.cancel.store(true, Ordering::Relaxed);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn only_cancellation_or_commit_can_claim_the_boundary() {
+        let open = AtomicU8::new(TRANSFER_OPEN);
+        assert!(claim_transfer(&open, TRANSFER_CANCELLED));
+        assert!(!claim_transfer(&open, TRANSFER_COMMITTING));
+        let open = AtomicU8::new(TRANSFER_OPEN);
+        assert!(claim_transfer(&open, TRANSFER_COMMITTING));
+        assert!(!claim_transfer(&open, TRANSFER_CANCELLED));
+    }
 }

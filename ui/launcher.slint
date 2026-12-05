@@ -159,6 +159,8 @@ export component Launcher inherits Window {
     in property <bool> busy;
     in property <bool> restoring;
     in property <bool> download-running;
+    in property <bool> can-cancel-transfer;
+    in property <bool> committing-transfer;
     in property <bool> can-repair;
     in property <bool> can-rollback;
     in property <bool> has-game;
@@ -261,9 +263,9 @@ export component Launcher inherits Window {
                 text: root.version-text + "   ·   " + root.available-text + "   ·   " + (root.beta ? "Estável + beta" : "Estável");
                 color: Colors.muted; }
             Action { x: parent.width - 151px; y: 33px; width: 135px;
-                label: root.download-running ? "Cancelar" : root.recovery-message != "" && root.can-rollback ? "Recuperar" : root.has-release-link ? "Ver release" : "Buscar atualização";
-                available: !root.busy || root.download-running; activated => {
-                    if root.download-running { root.cancel-transfer(); }
+                label: root.committing-transfer ? "Consolidando" : root.download-running ? (root.can-cancel-transfer ? "Cancelar" : "Cancelando") : root.recovery-message != "" && root.can-rollback ? "Recuperar" : root.has-release-link ? "Ver release" : "Buscar atualização";
+                available: !root.busy || root.can-cancel-transfer; activated => {
+                    if root.can-cancel-transfer { root.cancel-transfer(); }
                     else if root.recovery-message != "" && root.can-rollback { root.page = 3; }
                     else if root.has-release-link { root.releases(); }
                     else { root.refresh(); }
@@ -346,7 +348,7 @@ export component Launcher inherits Window {
                     Action { horizontal-stretch: 1; label: "Buscar atualização"; available: !root.busy; activated => { root.refresh(); } }
                     Action { horizontal-stretch: 1; label: "Reparar instalação"; available: root.can-repair; activated => { root.repair(); } }
                     Action { horizontal-stretch: 1; label: root.confirm-recovery ? "Confirmar restauração" : "Voltar à versão anterior"; available: root.can-rollback; active: root.confirm-recovery; activated => { root.rollback(); } }
-                    Action { horizontal-stretch: 1; label: "Cancelar"; available: root.download-running; activated => { root.cancel-transfer(); } }
+                    Action { horizontal-stretch: 1; label: root.committing-transfer ? "Consolidando" : root.download-running && !root.can-cancel-transfer ? "Cancelando" : "Cancelar"; available: root.can-cancel-transfer; activated => { root.cancel-transfer(); } }
                 }
                 Tag { x: 21px; y: 216px; width: parent.width - 42px; text: root.recovery-message != "" ? "RECUPERAÇÃO" : "PASTA DO JOGO"; }
                 Note { x: 21px; y: 236px; width: parent.width - 42px; height: 72px;
