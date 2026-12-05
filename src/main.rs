@@ -1121,7 +1121,10 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 a.push(("Reparar", Launcher::invoke_repair));
             }
             if ui.get_can_rollback() {
-                a.push(("Voltar de versão", Launcher::invoke_rollback));
+                a.push((
+                    if ui.get_confirm_recovery() { "Confirmar restauração" } else { "Voltar de versão" },
+                    Launcher::invoke_rollback,
+                ));
             }
             if ui.get_download_running() {
                 a.push(("Cancelar download", Launcher::invoke_cancel_transfer));
@@ -1211,7 +1214,11 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             }
             PadAction::Confirm => {
                 if let Some((_, f)) = page_actions(ui).iter().find(|a| Some(a.0) == nav.focus) {
+                    let was_rollback = nav.focus == Some("Voltar de versão");
                     f(ui);
+                    if was_rollback && ui.get_confirm_recovery() {
+                        nav.focus = Some("Confirmar restauração");
+                    }
                 } else {
                     // If the selected action disappeared, do not execute its replacement.
                     nav.focus = None;
@@ -1235,6 +1242,7 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             ui.get_can_repair(),
             ui.get_recovery_message() != "",
             ui.get_restoring(),
+            ui.get_confirm_recovery(),
         ];
         let availability = flags
             .into_iter()
@@ -1248,6 +1256,8 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
         let actions = page_actions(ui);
         if nav.focus.is_none() {
             nav.focus = actions.first().map(|a| a.0);
+        } else if nav.focus == Some("Confirmar restauração") && !ui.get_confirm_recovery() {
+            nav.focus = actions.iter().find(|a| a.0 == "Voltar de versão").map(|a| a.0);
         }
         nav.hint_key = Some((ui.get_page(), availability, nav.focus, action));
         match actions.iter().find(|a| Some(a.0) == nav.focus) {
