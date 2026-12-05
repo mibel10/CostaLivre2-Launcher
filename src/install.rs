@@ -25,6 +25,8 @@ pub struct Installed {
     pub directory: String,
     pub executable: PathBuf,
     pub published: String,
+    #[serde(default)]
+    inventory_version: u8,
 }
 
 fn paths_for(root: &Path) -> Result<()> {
@@ -464,12 +466,18 @@ fn prune_completed(root: &Path) {
             represented.insert(version.directory);
         }
     }
-    let Ok(entries) = fs::read_dir(root.join("versions")) else { return };
+    let Ok(entries) = fs::read_dir(root.join("versions")) else {
+        return;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if generated_version_name(name) && !keep(name) && !represented.contains(name)
-            && entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+        if generated_version_name(name)
+            && !keep(name)
+            && !represented.contains(name)
+            && entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
         {
             let _ = fs::remove_dir_all(entry.path());
         }
@@ -487,8 +495,138 @@ fn generated_version_name(name: &str) -> bool {
 
 pub fn activate_previous(root: &Path) -> Result<Installed> {
     let old = previous(root).context("não há versão anterior disponível")?;
+    if old.inventory_version != 0 {
+        verify_installed_full(root, &old)?;
+    }
     activate(root, &old, next_id(root)?)?;
     Ok(old)
+}
+
+const INVENTORY: &str = ".cl2-inventory-v1.json";
+const MAX_INVENTORY_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InventoryEntry {
+    path: PathBuf,
+    size: u64,
+    sha256: String,
+}
+
+fn sha256_file(path: &Path, cancel: &AtomicBool, buffer: &mut [u8]) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut sha = Sha256::new();
+    loop {
+        ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
+        let read = file.read(buffer)?;
+        if read == 0 {
+            break;
+        }
+        sha.update(&buffer[..read]);
+    }
+    Ok(hex::encode(sha.finalize()))
+}
+
+fn write_inventory(payload: &Path, cancel: &AtomicBool) -> Result<()> {
+    let mut pending = vec![payload.to_owned()];
+    let mut inventory = Vec::new();
+    let mut buffer = vec![0; 128 * 1024];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            let path = entry.path();
+            if ty.is_dir() {
+                pending.push(path);
+            } else if ty.is_file() {
+                let relative = path.strip_prefix(payload)?;
+                safe_path(relative)?;
+                inventory.push(InventoryEntry {
+                    path: relative.to_owned(),
+                    size: entry.metadata()?.len(),
+                    sha256: sha256_file(&path, cancel, &mut buffer)?,
+                });
+            }
+        }
+    }
+    inventory.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let body = serde_json::to_vec(&inventory)?;
+    ensure!(
+        body.len() as u64 <= MAX_INVENTORY_BYTES,
+        "inventário excede o limite"
+    );
+    let mut list = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(payload.join(INVENTORY))?;
+    list.write_all(&body)?;
+    list.sync_all()?;
+    Ok(())
+}
+
+/// Verify presence and size against the locally generated inventory. Old
+/// installations have no inventory; they retain the familiar core-file check.
+pub fn verify_installed(root: &Path, version: &Installed) -> Result<()> {
+    verify_inventory(root, version, false)
+}
+
+/// Thorough verification for explicit recovery flows; avoid using this in UI paint.
+pub fn verify_installed_full(root: &Path, version: &Installed) -> Result<()> {
+    verify_inventory(root, version, true)
+}
+
+fn verify_inventory(root: &Path, version: &Installed, full: bool) -> Result<()> {
+    let exe = executable_path(root, version)?;
+    ensure!(
+        valid_local_unity_player(&exe),
+        "a instalação não corresponde a este sistema ou perdeu arquivos; use Reparar"
+    );
+    if version.inventory_version == 0 {
+        return Ok(());
+    }
+    ensure!(
+        version.inventory_version == 1,
+        "inventário incompatível; use Reparar"
+    );
+    let payload = root.join("versions").join(&version.directory);
+    let list = File::open(payload.join(INVENTORY))
+        .context("não consegui ler o inventário; use Reparar")?;
+    let mut data = Vec::new();
+    list.take(MAX_INVENTORY_BYTES + 1).read_to_end(&mut data)?;
+    ensure!(
+        data.len() as u64 <= MAX_INVENTORY_BYTES,
+        "inventário inválido; use Reparar"
+    );
+    let inventory: Vec<InventoryEntry> =
+        serde_json::from_slice(&data).context("inventário inválido; use Reparar")?;
+    ensure!(
+        !inventory.is_empty() && inventory.len() <= MAX_FILES,
+        "inventário inválido; use Reparar"
+    );
+    let mut buffer = if full {
+        vec![0; 128 * 1024]
+    } else {
+        Vec::new()
+    };
+    let never_cancel = AtomicBool::new(false);
+    for entry in inventory {
+        safe_path(&entry.path)?;
+        let path = payload.join(&entry.path);
+        let valid = fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == entry.size);
+        ensure!(
+            valid,
+            "arquivo ausente ou incompleto: {}; use Reparar",
+            entry.path.display()
+        );
+        if full {
+            ensure!(
+                sha256_file(&path, &never_cancel, &mut buffer)? == entry.sha256,
+                "arquivo alterado: {}; use Reparar",
+                entry.path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn launch(root: &Path, version: &Installed) -> Result<Child> {
@@ -496,11 +634,8 @@ pub fn launch(root: &Path, version: &Installed) -> Result<Child> {
 }
 
 pub fn launch_with_args(root: &Path, version: &Installed, args: &[&str]) -> Result<Child> {
+    verify_installed(root, version)?;
     let exe = executable_path(root, version)?;
-    ensure!(
-        valid_local_unity_player(&exe),
-        "a instalação não corresponde a este sistema ou perdeu arquivos; use Reparar"
-    );
     let work = exe.parent().context("pasta do jogo inválida")?;
     Ok(Command::new(&exe).args(args).current_dir(work).spawn()?)
 }
@@ -866,6 +1001,7 @@ impl PreparedInstall {
             directory,
             executable: self.executable,
             published: self.published,
+            inventory_version: 1,
         };
         match activate(root, &installed, id) {
             Ok(true) if retain_only_active_and_rollback => prune_completed(root),
@@ -925,6 +1061,7 @@ pub fn prepare(
         Archive::LinuxTarGz => extract_linux(File::open(&archive)?, &payload, cancel, &mut notify)?,
     };
     ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
+    write_inventory(&payload, cancel)?;
     let _ = fs::remove_file(&archive);
     notify(0.98, "Arquivos verificados e preparados.".into());
     Ok(PreparedInstall {
@@ -966,6 +1103,66 @@ mod tests {
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     #[test]
+    fn verification_detects_unity_data_truncation_before_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let payload = root.path().join("versions/test-player");
+        let data = payload.join("CostaLivre2_Data");
+        fs::create_dir_all(&data).unwrap();
+        let exe = match Platform::current().unwrap() {
+            Platform::Windows => {
+                fs::write(payload.join("UnityPlayer.dll"), b"player").unwrap();
+                payload.join("CostaLivre2.exe")
+            }
+            Platform::Linux => {
+                fs::write(payload.join("UnityPlayer.so"), b"player").unwrap();
+                payload.join("CostaLivre2.x86_64")
+            }
+        };
+        fs::write(&exe, b"executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(data.join("globalgamemanagers"), b"managers").unwrap();
+        let scene = data.join("level0");
+        fs::write(&scene, b"scene").unwrap();
+        let mut version = Installed {
+            directory: "test-player".into(),
+            asset_id: 12,
+            executable: exe.file_name().unwrap().into(),
+            tag: "test".into(),
+            published: String::new(),
+            inventory_version: 0,
+        };
+        verify_installed(root.path(), &version).unwrap(); // Legacy install.
+        write_inventory(&payload, &AtomicBool::new(false)).unwrap();
+        version.inventory_version = 1;
+        verify_installed(root.path(), &version).unwrap();
+        fs::write(&scene, b"Scene").unwrap();
+        assert!(
+            verify_installed_full(root.path(), &version)
+                .unwrap_err()
+                .to_string()
+                .contains("level0")
+        );
+        fs::write(scene, b"").unwrap();
+        assert!(
+            verify_installed(root.path(), &version)
+                .unwrap_err()
+                .to_string()
+                .contains("level0")
+        );
+        fs::remove_file(payload.join(INVENTORY)).unwrap();
+        assert!(
+            verify_installed(root.path(), &version)
+                .unwrap_err()
+                .to_string()
+                .contains("inventário")
+        );
+    }
+
+    #[test]
     fn marker_publication_preserves_existing_marker() {
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("active.json");
@@ -989,10 +1186,19 @@ mod tests {
             fs::write(base.join("Costa Livre 2.exe"), b"data").unwrap();
             fs::write(base.join("UnityPlayer.dll"), b"data").unwrap();
             fs::write(base.join("Costa Livre 2_Data/globalgamemanagers"), b"data").unwrap();
-            activate(root, &Installed {
-                directory: name, asset_id: asset, tag: id.to_string(),
-                executable: "Costa Livre 2.exe".into(), published: String::new(),
-            }, id).unwrap();
+            activate(
+                root,
+                &Installed {
+                    directory: name,
+                    asset_id: asset,
+                    tag: id.to_string(),
+                    executable: "Costa Livre 2.exe".into(),
+                    published: String::new(),
+                    inventory_version: 0,
+                },
+                id,
+            )
+            .unwrap();
         }
         let versions = root.join("versions");
         fs::create_dir(versions.join("manually-installed")).unwrap();
@@ -1203,6 +1409,7 @@ mod tests {
             directory: "first".into(),
             executable: "CostaLivre2.exe".into(),
             published: "2026-11-10".into(),
+            inventory_version: 0,
         };
         let mut b = a.clone();
         b.tag = "v2".into();
