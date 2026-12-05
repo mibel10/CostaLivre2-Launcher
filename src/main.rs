@@ -7,7 +7,7 @@ use costa_livre_launcher::{
 };
 use costa_livre_launcher::{
     install::{self, Installed},
-    release::{self, Candidate, Platform},
+    release::{self, Candidate, Platform, ReleaseAvailability, ReleaseHint},
 };
 use serde::{Deserialize, Serialize};
 use slint::winit_030::WinitWindowAccessor;
@@ -68,7 +68,7 @@ struct Model {
     cancel: Arc<AtomicBool>,
     prefs: Preferences,
     next_check: Instant,
-    no_release: bool,
+    release_diagnostic: Option<ReleaseDiagnostic>,
     auto_declined: Option<u64>,
     install_retry_at: Instant,
     install_retry_count: u8,
@@ -85,10 +85,62 @@ struct Model {
 }
 
 enum Notification {
-    Checked(Result<Option<release::ReleaseWithRadar>>),
+    Checked(Result<ReleaseAvailability>),
     Progress(f32, String),
     Prepared(Result<install::PreparedInstall>),
     Friends(Result<costa_livre_launcher::social::Snapshot>),
+}
+
+enum ReleaseDiagnostic {
+    NoPublishedRelease,
+    BetaDisabled(ReleaseHint, bool),
+    NoCompatiblePackage(ReleaseHint),
+    CheckFailed(String),
+}
+
+impl ReleaseDiagnostic {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::NoPublishedRelease => "Sem versão publicada",
+            Self::BetaDisabled(..) => "Beta desativada",
+            Self::NoCompatiblePackage(_) => "Sem pacote compatível",
+            Self::CheckFailed(_) => "Consulta indisponível",
+        }
+    }
+
+    fn detail(&self, platform: Platform) -> String {
+        match self {
+            Self::NoPublishedRelease => {
+                "Ainda não há versão publicada. Rascunhos não aparecem no launcher.".into()
+            }
+            Self::BetaDisabled(info, true) => format!(
+                "Beta {} encontrada para {}. Ative “Incluir versões beta já publicadas” em Configurações.",
+                info.tag,
+                platform.name()
+            ),
+            Self::BetaDisabled(info, false) => format!(
+                "Beta {} encontrada, mas não há pacote {} reconhecido. As betas também estão desativadas nas Configurações.",
+                info.tag,
+                platform.name()
+            ),
+            Self::NoCompatiblePackage(info) => format!(
+                "{} {} encontrada, mas nenhum pacote {} foi reconhecido.",
+                if info.prerelease { "Beta" } else { "Versão" },
+                info.tag,
+                platform.name()
+            ),
+            Self::CheckFailed(error) => format!("Não consegui verificar as releases: {error}"),
+        }
+    }
+
+    fn release_url(&self) -> Option<&str> {
+        match self {
+            Self::BetaDisabled(info, _) | Self::NoCompatiblePackage(info) => {
+                Some(info.url.as_str())
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Model {
@@ -142,8 +194,10 @@ impl Model {
             "Jogar"
         } else if self.repairable() && self.busy == Busy::Idle {
             "Reparar"
+        } else if let Some(diagnostic) = &self.release_diagnostic {
+            diagnostic.label()
         } else {
-            "Sem release"
+            "Sem pacote"
         };
         ui.set_action_text(action.into());
         ui.set_action_enabled(
@@ -195,28 +249,38 @@ impl Model {
                 .into(),
         );
 
+        let diagnostic = self.release_diagnostic.as_ref();
+        ui.set_release_diagnostic(
+            diagnostic
+                .map(|d| d.detail(self.platform))
+                .unwrap_or_default()
+                .into(),
+        );
+        ui.set_has_release_link(
+            diagnostic
+                .and_then(ReleaseDiagnostic::release_url)
+                .is_some(),
+        );
         let visible = self
             .remote
             .as_ref()
             .map(|r| r.tag.as_str())
-            .unwrap_or(if self.no_release {
-                "Sem pacote para este sistema"
-            } else if self.busy == Busy::Checking {
-                "Consultando releases"
-            } else {
-                "Não verificado"
+            .unwrap_or_else(|| {
+                if self.busy == Busy::Checking {
+                    "Consultando releases"
+                } else {
+                    diagnostic.map_or("Não verificado", ReleaseDiagnostic::label)
+                }
             });
         ui.set_available_text(visible.into());
         let info = self
             .radar
             .as_ref()
             .and_then(|r| r.notes.as_deref())
-            .unwrap_or(if self.no_release {
-                "Não há pacote para este sistema no canal escolhido."
-            } else if self.remote.is_some() {
+            .unwrap_or(if self.remote.is_some() {
                 "A release não publicou notas."
             } else {
-                "Assim que uma release compatível for encontrada, as notas aparecem aqui."
+                "As notas aparecem aqui quando há um pacote reconhecido."
             });
         let grouped = |rows: Option<&Vec<String>>, fallback: &str| -> String {
             rows.filter(|rows| !rows.is_empty())
@@ -348,7 +412,7 @@ impl Model {
         self.message = "Consultando releases oficiais…".into();
         let beta = self.prefs.beta;
         std::thread::spawn(move || {
-            let result = release::client().and_then(|c| release::check_with_radar(&c, beta));
+            let result = release::client().and_then(|c| release::check_availability(&c, beta));
             let _ = events.send(Notification::Checked(result));
         });
     }
@@ -432,38 +496,47 @@ impl Model {
             }
             Notification::Checked(result) => {
                 self.busy = Busy::Idle;
-                self.no_release = false;
-                match result {
-                    Ok(remote) => {
-                        let (candidate, radar) = remote.map(|r| (r.candidate, r.radar)).unzip();
-                        self.radar = radar;
-                        if let Some(id) = candidate.as_ref().map(|r| r.asset_id) {
-                            if self.install_retry_asset != Some(id) {
-                                self.install_retry_count = 0;
-                                self.install_retry_at = Instant::now();
-                                self.install_retry_asset = Some(id);
-                            }
+                self.release_diagnostic = None;
+                self.remote = None;
+                self.radar = None;
+                use ReleaseAvailability::*;
+                let diagnostic = match result {
+                    Ok(Available(data)) => {
+                        let candidate = data.candidate;
+                        if self.install_retry_asset != Some(candidate.asset_id) {
+                            self.install_retry_count = 0;
+                            self.install_retry_at = Instant::now();
+                            self.install_retry_asset = Some(candidate.asset_id);
                         }
-                        self.remote = candidate;
-                        self.no_release = self.remote.is_none();
-                        self.message = if self.no_release {
-                            format!(
-                                "O canal selecionado ainda não tem pacote {} publicado.",
-                                self.platform.name()
-                            )
-                        } else if self.newer() {
+                        self.radar = Some(data.radar);
+                        self.remote = Some(candidate);
+                        self.message = if self.newer() {
                             format!("{} está disponível.", self.remote.as_ref().unwrap().tag)
                         } else {
                             "A versão instalada já é a mais recente deste canal.".into()
                         };
+                        None
+                    }
+                    Ok(NoPublishedRelease) => Some(ReleaseDiagnostic::NoPublishedRelease),
+                    Ok(BetaDisabled {
+                        release,
+                        has_compatible_package,
+                    }) => Some(ReleaseDiagnostic::BetaDisabled(
+                        release,
+                        has_compatible_package,
+                    )),
+                    Ok(NoCompatiblePackage { release }) => {
+                        Some(ReleaseDiagnostic::NoCompatiblePackage(release))
                     }
                     Err(err) => {
-                        self.remote = None;
-                        self.radar = None;
                         self.report_stage = reports::Stage::Check;
-                        self.message = format!("Não consegui verificar as releases: {err:#}");
+                        Some(ReleaseDiagnostic::CheckFailed(format!("{err:#}")))
                     }
+                };
+                if let Some(d) = &diagnostic {
+                    self.message = d.detail(self.platform);
                 }
+                self.release_diagnostic = diagnostic;
             }
             Notification::Prepared(result) => match result {
                 Ok(prepared) => {
@@ -752,6 +825,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                     m.install_retry_at = Instant::now();
                     m.remote = None;
                     m.radar = None;
+                    m.release_diagnostic = None;
                     m.check(tx.clone());
                 }
                 m.paint(&ui);
@@ -830,7 +904,13 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let w = ui.as_weak();
         let m = Rc::clone(state);
         ui.on_releases(move || {
-            let url = format!("https://github.com/{}/releases", release::REPO);
+            let url = m
+                .borrow()
+                .release_diagnostic
+                .as_ref()
+                .and_then(ReleaseDiagnostic::release_url)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("https://github.com/{}/releases", release::REPO));
             let result = open_browser(&url);
             if let Err(e) = result {
                 let mut m = m.borrow_mut();
@@ -882,6 +962,8 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 a.push(("Cancelar download", Launcher::invoke_cancel_transfer));
             } else if ui.get_recovery_message() != "" && ui.get_can_rollback() {
                 a.push(("Recuperar instalação", |w| w.set_page(3)));
+            } else if !ui.get_busy() && ui.get_has_release_link() {
+                a.push(("Ver release", Launcher::invoke_releases));
             } else if !ui.get_busy() {
                 a.push(("Buscar update", Launcher::invoke_refresh));
             }
@@ -1070,7 +1152,7 @@ fn main() -> Result<()> {
         cancel: Arc::new(AtomicBool::new(false)),
         prefs,
         next_check: Instant::now(),
-        no_release: false,
+        release_diagnostic: None,
         auto_declined: None,
         install_retry_at: Instant::now(),
         install_retry_count: 0,

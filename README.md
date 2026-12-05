@@ -62,9 +62,9 @@ O workflow **Build launcher Linux** gera um TAR.GZ portátil x64. Extraia-o e ex
 ## Publicar a primeira build jogável no launcher
 
 1. Abra [mibel10/CostaLivre2-Downloads → Releases](https://github.com/mibel10/CostaLivre2-Downloads/releases).
-2. Anexe **um** ZIP de Windows x64 à release, por exemplo `CostaLivre2-Windows-x64.zip`. Ele precisa conter `Costa Livre 2.exe` (ou `CostaLivre2.exe`), `UnityPlayer.dll` e a pasta `_Data` correspondente; uma pasta externa no ZIP é aceita. Inclua também as demais DLLs e arquivos que a Unity gerou.
+2. Anexe **um** ZIP de Windows x64 à release, por exemplo `CostaLivre2-Windows-x64.zip`. Ele precisa conter `Costa Livre 2.exe` (ou `CostaLivre2.exe`), `UnityPlayer.dll` e a pasta `_Data` correspondente; uma pasta externa no ZIP é aceita. Inclua também as demais DLLs e arquivos que a Unity gerou. A primeira beta também é reconhecida com o nome legado `CostaLivre2Windows.zip`.
 3. Para Linux, anexe `CostaLivre2-Linux.tar.gz`, com `CostaLivre2.x86_64`, `UnityPlayer.so` e `CostaLivre2_Data`. O arquivo Linux que o Actions do jogo já empacota segue esse padrão. Pode colocar Windows e Linux na mesma release: cada launcher escolhe seu próprio pacote.
-4. Publique a release. **Rascunho não aparece para jogadores**. Se marcada como pré-release, habilite **Incluir versões beta já publicadas** no launcher.
+4. Publique a release. **Rascunho não aparece para jogadores**. Se marcada como pré-release, habilite **Incluir versões beta já publicadas** no launcher. Se faltarem pacotes para sua plataforma, o Radar do Patch explica e oferece o link direto da release.
 5. Atualize a consulta no launcher. Sem pacote compatível, o app informa que não há release para o sistema atual e não substitui uma versão instalada.
 
 O launcher só instala arquivos do repositório oficial de downloads e exige o digest SHA-256 fornecido pela API do GitHub. Não guarda token do GitHub nem consulta o repositório privado do jogo. A publicação no repositório de downloads continua separada deste workflow.

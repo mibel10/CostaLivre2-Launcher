@@ -106,6 +106,16 @@ fn native_views_render_and_route_actions() {
     click(&ui, 135.0, 30.0);
     assert_eq!(ui.get_page(), 0);
     render(&window, 784, 630, "05-inicio-compacto");
+    let opened = launched.clone();
+    ui.on_releases(move || opened.set(opened.get() + 100));
+    ui.set_has_release_link(true);
+    ui.set_release_diagnostic("Beta encontrada, mas nenhum pacote foi reconhecido.".into());
+    click(&ui, 685.0, 451.0);
+    assert_eq!(
+        launched.get(),
+        111,
+        "the home release button opens the release"
+    );
     ui.set_recovery_message("Falha ao iniciar o jogo.".into());
     ui.set_can_rollback(true);
     click(&ui, 685.0, 451.0);

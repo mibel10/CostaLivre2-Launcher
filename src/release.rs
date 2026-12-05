@@ -74,6 +74,26 @@ pub struct ReleaseWithRadar {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseHint {
+    pub tag: String,
+    pub url: Url,
+    pub prerelease: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum ReleaseAvailability {
+    Available(ReleaseWithRadar),
+    NoPublishedRelease,
+    BetaDisabled {
+        release: ReleaseHint,
+        has_compatible_package: bool,
+    },
+    NoCompatiblePackage {
+        release: ReleaseHint,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PatchRadar {
     pub notes: Option<String>,
     pub city_changes: Vec<String>,
@@ -225,6 +245,36 @@ struct Release {
     assets: Vec<Asset>,
 }
 
+impl Release {
+    fn hint(&self) -> ReleaseHint {
+        // Use the official repository, never an untrusted URL from response metadata.
+        let mut url = Url::parse(&format!("https://github.com/{REPO}/releases"))
+            .expect("official release URL is valid");
+        let raw_tag = &self.tag_name;
+        if !raw_tag.is_empty()
+            && raw_tag.len() <= 250
+            && !matches!(raw_tag.as_str(), "." | "..")
+            && !raw_tag.chars().any(char::is_control)
+        {
+            url.path_segments_mut()
+                .expect("HTTPS URL has path segments")
+                .extend(["tag", raw_tag]);
+        }
+        let clean_tag: String = raw_tag.chars().filter(|c| !c.is_control()).collect();
+        ReleaseHint {
+            tag: bounded_text(&clean_tag, 120),
+            url,
+            prerelease: self.prerelease,
+        }
+    }
+
+    fn has_package(&self, platform: Platform) -> bool {
+        self.assets
+            .iter()
+            .any(|asset| asset.state == "uploaded" && archive_for(&asset.name, platform).is_some())
+    }
+}
+
 #[derive(Deserialize)]
 struct Asset {
     id: u64,
@@ -309,6 +359,10 @@ fn allowed_asset_url(asset: &Asset) -> Result<Url> {
 
 fn windows_zip(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
+    // This exact legacy basename lacks the separator used by newer releases.
+    if n == "costalivre2windows.zip" {
+        return true;
+    }
     let Some(stem) = n.strip_suffix(".zip") else {
         return false;
     };
@@ -399,6 +453,13 @@ pub fn check(client: &Client, allow_beta: bool) -> Result<Option<Candidate>> {
 }
 
 pub fn check_with_radar(client: &Client, allow_beta: bool) -> Result<Option<ReleaseWithRadar>> {
+    Ok(match check_availability(client, allow_beta)? {
+        ReleaseAvailability::Available(release) => Some(release),
+        _ => None,
+    })
+}
+
+pub fn check_availability(client: &Client, allow_beta: bool) -> Result<ReleaseAvailability> {
     let response =
         read_small(client, API, 2_000_000).context("não consegui consultar o GitHub Releases")?;
     let mut releases: Vec<Release> = serde_json::from_slice(&response)?;
@@ -412,11 +473,22 @@ fn select(
     allow_beta: bool,
     client: &Client,
     platform: Platform,
-) -> Result<Option<ReleaseWithRadar>> {
+) -> Result<ReleaseAvailability> {
+    let mut newest_allowed = None;
+    let mut newest_hidden_beta = None;
+    let mut hidden_beta_with_package = None;
     for r in releases {
-        if r.draft || (!allow_beta && r.prerelease) || r.published_at.is_none() {
+        if r.draft || r.published_at.is_none() {
             continue;
         }
+        if r.prerelease && !allow_beta {
+            newest_hidden_beta.get_or_insert(r);
+            if hidden_beta_with_package.is_none() && r.has_package(platform) {
+                hidden_beta_with_package = Some(r);
+            }
+            continue;
+        }
+        newest_allowed.get_or_insert(r);
         let mut packages = r
             .assets
             .iter()
@@ -464,12 +536,27 @@ fn select(
             let sig = read_small(client, companion(signature)?.as_str(), 512)?;
             verify_manifest(&raw, std::str::from_utf8(&sig)?, key, &c, &a.name)?;
         }
-        return Ok(Some(ReleaseWithRadar {
+        return Ok(ReleaseAvailability::Available(ReleaseWithRadar {
             radar: PatchRadar::from_release_notes(r.body.as_deref(), c.size),
             candidate: c,
         }));
     }
-    Ok(None)
+    if let Some(beta) = hidden_beta_with_package {
+        return Ok(ReleaseAvailability::BetaDisabled {
+            release: beta.hint(),
+            has_compatible_package: true,
+        });
+    }
+    Ok(match (newest_allowed, newest_hidden_beta) {
+        (Some(release), _) => ReleaseAvailability::NoCompatiblePackage {
+            release: release.hint(),
+        },
+        (None, Some(beta)) => ReleaseAvailability::BetaDisabled {
+            release: beta.hint(),
+            has_compatible_package: false,
+        },
+        (None, None) => ReleaseAvailability::NoPublishedRelease,
+    })
 }
 
 #[cfg(test)]
@@ -541,6 +628,11 @@ Descrição geral: novo HUD e um passeio por Santa Luz.
     fn platform_filter() {
         assert!(windows_zip("CostaLivre2-Windows-x64.zip"));
         assert!(windows_zip("CostaLivre2-win64.zip"));
+        assert!(windows_zip("CostaLivre2Windows.zip"));
+        assert!(windows_zip("COSTALIVRE2WINDOWS.ZIP"));
+        assert!(!windows_zip("CostaLivre2Windows-Symbols.zip"));
+        assert!(!windows_zip("CostaLivre2Windows-ARM64.zip"));
+        assert!(!windows_zip("prefixCostaLivre2Windows.zip"));
         for n in [
             "CostaLivre2-Android.zip",
             "CostaLivre2-Xbox-UWP.zip",
@@ -579,6 +671,90 @@ Descrição geral: novo HUD e um passeio por Santa Luz.
             assert!(archive_for(name, Platform::Linux).is_none(), "{name}");
         }
         assert!(archive_for("CostaLivre2-Linux.tar.gz", Platform::Windows).is_none());
+        assert!(archive_for("CostaLivre2Windows.zip", Platform::Linux).is_none());
+    }
+
+    fn availability_release(tag: &str, prerelease: bool, draft: bool, assets: &[&str]) -> Release {
+        Release {
+            tag_name: tag.into(),
+            draft,
+            prerelease,
+            published_at: Some("2026-12-04T16:00:00Z".into()),
+            body: None,
+            assets: assets
+                .iter()
+                .map(|name| Asset {
+                    id: 1,
+                    name: (*name).into(),
+                    size: 2048,
+                    state: "uploaded".into(),
+                    digest: Some(format!("sha256:{}", "ab".repeat(32))),
+                    browser_download_url: format!(
+                        "https://github.com/{REPO}/releases/download/{tag}/{name}"
+                    ),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn availability_distinguishes_draft_beta_and_wrong_platform() {
+        let client = client().unwrap();
+        let draft = availability_release("v0.1-draft", true, true, &["CostaLivre2Windows.zip"]);
+        assert!(matches!(
+            select(&[draft], false, &client, Platform::Windows).unwrap(),
+            ReleaseAvailability::NoPublishedRelease
+        ));
+
+        let beta = availability_release("beta/first", true, false, &["CostaLivre2Windows.zip"]);
+        let stable = availability_release("v0.0", false, false, &["CostaLivre2-Linux.tar.gz"]);
+        let status = select(&[beta, stable], false, &client, Platform::Windows).unwrap();
+        let ReleaseAvailability::BetaDisabled {
+            release,
+            has_compatible_package: true,
+        } = status
+        else {
+            panic!("expected hidden compatible beta, got {status:?}");
+        };
+        assert_eq!(release.tag, "beta/first");
+        assert_eq!(
+            release.url.as_str(),
+            format!("https://github.com/{REPO}/releases/tag/beta%2Ffirst")
+        );
+
+        let beta_without_linux =
+            availability_release("beta1", true, false, &["CostaLivre2Windows.zip"]);
+        assert!(matches!(
+            select(&[beta_without_linux], false, &client, Platform::Linux).unwrap(),
+            ReleaseAvailability::BetaDisabled {
+                has_compatible_package: false,
+                ..
+            }
+        ));
+
+        let beta_without_linux =
+            availability_release("beta1", true, false, &["CostaLivre2Windows.zip"]);
+        assert!(matches!(
+            select(&[beta_without_linux], true, &client, Platform::Linux).unwrap(),
+            ReleaseAvailability::NoCompatiblePackage { release } if release.tag == "beta1" && release.prerelease
+        ));
+    }
+
+    #[test]
+    fn release_hint_never_uses_external_url_or_dot_segment() {
+        let release =
+            availability_release("https://outside.invalid/?redirect#target", true, false, &[]);
+        let url = release.hint().url;
+        assert_eq!(url.host_str(), Some("github.com"));
+        assert!(url.path().starts_with(&format!("/{REPO}/releases/tag/")));
+        assert!(url.query().is_none());
+        assert!(url.fragment().is_none());
+
+        let release = availability_release("..", false, false, &[]);
+        assert_eq!(
+            release.hint().url.as_str(),
+            format!("https://github.com/{REPO}/releases")
+        );
     }
 
     fn example_url(host: &str) -> String {

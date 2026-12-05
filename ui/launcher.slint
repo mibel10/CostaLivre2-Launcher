@@ -141,6 +141,8 @@ export component Launcher inherits Window {
     in-out property <bool> low-profile: false;
     in-out property <bool> background-downloads: false;
     in-out property <int> download-rate: 0;
+    in property <string> release-diagnostic;
+    in property <bool> has-release-link;
     in property <string> radar-size: "Não disponível";
     in property <string> radar-cities;
     in property <string> radar-missions;
@@ -237,9 +239,10 @@ export component Launcher inherits Window {
             Tag { x: 16px; y: 12px; text: "ESTADO DA INSTALAÇÃO"; width: parent.width - 173px; }
             Text { x: 16px; y: 32px; width: parent.width - 178px; overflow: elide; text: root.status-text; color: Colors.text; font-size: 15px; }
             ProgressRail { x: 16px; y: 69px; width: parent.width - 178px; amount: root.progress; }
-            Action { x: parent.width - 145px; y: 26px; width: 128px; label: root.download-running ? "Cancelar" : root.recovery-message != "" && root.can-rollback ? "Recuperar" : "Buscar update"; available: !root.busy || root.download-running; activated => {
+            Action { x: parent.width - 145px; y: 26px; width: 128px; label: root.download-running ? "Cancelar" : root.recovery-message != "" && root.can-rollback ? "Recuperar" : root.has-release-link ? "Ver release" : "Buscar update"; available: !root.busy || root.download-running; activated => {
                 if root.download-running { root.cancel-transfer(); }
                 else if root.recovery-message != "" && root.can-rollback { root.page = 3; }
+                else if root.has-release-link { root.releases(); }
                 else { root.refresh(); }
             } }
         }
@@ -271,6 +274,9 @@ export component Launcher inherits Window {
                 ScrollView { x: 21px; y: 76px; width: parent.width - 42px; height: parent.height - 94px;
                     VerticalLayout {
                         padding-right: 10px; spacing: 8px; alignment: start;
+                        if root.release-diagnostic != "": Note {
+                            color: Colors.accent; text: root.release-diagnostic;
+                        }
                         Tag { text: "PACOTE " + root.platform-label + " · " + root.radar-size; }
                         HorizontalLayout { spacing: 12px;
                             Panel {
