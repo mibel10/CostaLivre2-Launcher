@@ -103,6 +103,7 @@ struct Model {
     report_stage: reports::Stage,
     invite_test_pending: bool,
     invite_test_status: String,
+    report_browser_message: Option<String>,
 }
 
 enum Notification {
@@ -114,6 +115,7 @@ enum Notification {
     InviteTest(Result<()>),
     Restored(Result<(Installed, Option<PathBuf>)>),
     Friends(u64, Result<costa_livre_launcher::social::Snapshot>),
+    BrowserOpened { report: bool, result: Result<()> },
 }
 
 enum ReleaseDiagnostic {
@@ -554,6 +556,14 @@ impl Model {
 
     fn handle(&mut self, event: Notification) {
         match event {
+            Notification::BrowserOpened { report, result } => match (report, result) {
+                (true, result) => self.report_browser_message = Some(match result {
+                    Ok(()) => "Link entregue ao navegador. Nada foi enviado.".into(),
+                    Err(e) => format!("Não consegui abrir o GitHub: {e:#}."),
+                }),
+                (false, Err(e)) => self.message = format!("Não consegui abrir o navegador: {e:#}."),
+                (false, Ok(())) => {},
+            },
             Notification::Friends(epoch, result) => {
                 if epoch != self.friends_epoch {
                     return;
@@ -1089,57 +1099,40 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
     }
     {
         let w = ui.as_weak();
+        let tx = tx.clone();
         ui.on_open_issues(move || {
             if let Some(ui) = w.upgrade() {
-                let message = match open_browser(
-                    "https://github.com/mibel10/CostaLivre2-Launcher/issues/new",
-                ) {
-                    Ok(_) => {
-                        "Link solicitado. Revise e envie manualmente se quiser. Nada foi enviado."
-                            .into()
-                    }
-                    Err(e) => format!("Não consegui abrir o GitHub: {e}."),
-                };
-                ui.set_report_status(message.into());
+                ui.set_report_status("Solicitando ao navegador…".into());
             }
+            open_browser("https://github.com/mibel10/CostaLivre2-Launcher/issues/new".into(), true, tx.clone());
         });
     }
     {
-        let w = ui.as_weak();
         let m = Rc::clone(state);
+        let tx = tx.clone();
         ui.on_releases(move || {
-            let url = m
-                .borrow()
-                .release_diagnostic
-                .as_ref()
+            let url = m.borrow().release_diagnostic.as_ref()
                 .and_then(ReleaseDiagnostic::release_url)
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("https://github.com/{}/releases", release::REPO));
-            let result = open_browser(&url);
-            if let Err(e) = result {
-                let mut m = m.borrow_mut();
-                m.message = format!("Não consegui abrir o navegador: {e}.");
-                if let Some(w) = w.upgrade() {
-                    w.set_page(0);
-                    m.paint(&w);
-                }
-            }
+            open_browser(url, false, tx.clone());
         });
     }
 }
 
-fn open_browser(url: &str) -> std::io::Result<Child> {
-    #[cfg(windows)]
-    {
-        Command::new("rundll32.exe")
-            .arg("url.dll,FileProtocolHandler")
-            .arg(url)
-            .spawn()
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("xdg-open").arg(url).spawn()
-    }
+fn open_browser(url: String, report: bool, events: mpsc::Sender<Notification>) {
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        let status = Command::new("rundll32.exe")
+            .arg("url.dll,FileProtocolHandler").arg(url).status();
+        #[cfg(not(windows))]
+        let status = Command::new("xdg-open").arg(url).status();
+        let result = status.context("comando indisponível").and_then(|status| {
+            anyhow::ensure!(status.success(), "o sistema não aceitou a abertura ({status})");
+            Ok(())
+        });
+        let _ = events.send(Notification::BrowserOpened { report, result });
+    });
 }
 
 type UiAction = (&'static str, fn(&Launcher));
@@ -1469,6 +1462,7 @@ fn main() -> Result<()> {
         report_stage: reports::Stage::default(),
         invite_test_pending: false,
         invite_test_status: String::new(),
+        report_browser_message: None,
     }));
     let (tx, rx) = mpsc::channel();
     bind(&ui, &state, &tx);
@@ -1496,6 +1490,9 @@ fn main() -> Result<()> {
                     changed = true;
                 }
                 model.handle(event);
+                if let Some(message) = model.report_browser_message.take() {
+                    ui.set_report_status(message.into());
+                }
             }
             if progress_dirty && (changed || now >= model.next_progress_paint) {
                 model.next_progress_paint = now + Duration::from_millis(140);
