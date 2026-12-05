@@ -506,6 +506,29 @@ pub fn check_availability(client: &Client, allow_beta: bool) -> Result<ReleaseAv
     select(&releases, allow_beta, client, Platform::current()?)
 }
 
+/// Looks up the exact installed asset regardless of channel or recency; public only.
+pub fn check_installed_asset(client: &Client, tag: &str, asset_id: u64) -> Result<Candidate> {
+    ensure!(!tag.is_empty() && !matches!(tag, "." | "..") && tag.len() <= 250
+        && !tag.chars().any(char::is_control), "tag instalada inválida");
+    let mut url = Url::parse(&format!("{API}/tags"))?;
+    url.path_segments_mut().expect("API has path segments").push(tag);
+    let raw = read_small(client, url.as_str(), 2_000_000).context("não consegui consultar a release instalada")?;
+    let release: Release = serde_json::from_slice(&raw)?;
+    let platform = Platform::current()?;
+    let (asset, archive) = installed_asset(&release, tag, asset_id, platform)?;
+    checked_candidate(&release, asset, archive, client, platform)
+}
+
+fn installed_asset<'a>(release: &'a Release, tag: &str, asset_id: u64, platform: Platform) -> Result<(&'a Asset, Archive)> {
+    ensure!(release.tag_name == tag && !release.draft && release.published_at.is_some(),
+        "a release instalada não está publicada");
+    let asset = release.assets.iter().find(|asset| asset.id == asset_id && asset.state == "uploaded")
+        .context("o pacote exato da versão instalada não está mais publicado")?;
+    let archive = archive_for(&asset.name, platform)
+        .context("o pacote exato não corresponde a esta plataforma")?;
+    Ok((asset, archive))
+}
+
 fn read_release_pages(
     mut fetch: impl FnMut(usize) -> Result<Vec<Release>>,
 ) -> Result<Vec<Release>> {
@@ -899,6 +922,15 @@ Descrição geral: novo HUD e um passeio por Santa Luz.
             select(&[beta_without_linux], true, &client, Platform::Linux).unwrap(),
             ReleaseAvailability::NoCompatiblePackage { release } if release.tag == "beta1" && release.prerelease
         ));
+    }
+
+    #[test]
+    fn repair_selects_exact_installed_beta_even_in_an_ambiguous_release() {
+        let mut release = availability_release("old-beta", true, false, &["CostaLivre2Windows.zip", "Other-Windows.zip"]);
+        release.assets[1].id = 2;
+        assert_eq!(installed_asset(&release, "old-beta", 1, Platform::Windows).unwrap().0.name, "CostaLivre2Windows.zip");
+        assert!(installed_asset(&release, "old-beta", 3, Platform::Windows).is_err());
+        assert!(installed_asset(&release, "old-beta", 1, Platform::Linux).is_err());
     }
 
     #[test]

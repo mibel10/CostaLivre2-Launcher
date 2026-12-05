@@ -188,11 +188,7 @@ impl Model {
     }
 
     fn repairable(&self) -> bool {
-        self.active.as_ref().is_some_and(|v| {
-            self.remote
-                .as_ref()
-                .is_some_and(|r| r.asset_id == v.asset_id || self.newer())
-        })
+        self.active.is_some()
     }
 
     fn game_running(&self) -> bool {
@@ -275,7 +271,7 @@ impl Model {
                 && (!running || can_background_update)
                 && !downloading
                 && !self.friends_helper
-                && (has_game || self.remote.is_some() && self.busy == Busy::Idle),
+                && (has_game || (self.remote.is_some() || self.repairable()) && self.busy == Busy::Idle),
         );
         ui.set_has_game(has_game && !running && !self.friends_helper);
         ui.set_can_play_installed(
@@ -539,9 +535,20 @@ impl Model {
     }
 
     fn start_install(&mut self, events: mpsc::Sender<Notification>) {
-        let may_download_while_playing =
-            self.prefs.background_downloads && self.active_complete() && self.newer();
+        self.start_install_job(events, false);
+    }
+
+    fn start_install_job(&mut self, events: mpsc::Sender<Notification>, repair: bool) {
+        let may_download_while_playing = !repair
+            && self.prefs.background_downloads && self.active_complete() && self.newer();
         if self.busy != Busy::Idle || self.friends_helper {
+            return;
+        }
+        let stale = matches!(self.release_diagnostic, Some(ReleaseDiagnostic::CheckFailed(_)));
+        if (repair || stale) && let Some(until) = self.rate_limited_until
+            && until > Instant::now() {
+            self.message = format!("GitHub limitou as consultas. Tente novamente em {} s.",
+                until.saturating_duration_since(Instant::now()).as_secs().saturating_add(1));
             return;
         }
         match self.profile_in_use() {
@@ -552,31 +559,39 @@ impl Model {
                 return;
             }
         }
-        let Some(candidate) = self.remote.clone() else {
-            return;
-        };
+        let repair_target = if repair { self.active.clone() } else { None };
+        let candidate = if repair { None } else { self.remote.clone() };
+        let Some(target) = repair_target.as_ref().map(|v| v.tag.as_str())
+            .or_else(|| candidate.as_ref().map(|v| v.tag.as_str())) else { return; };
+        let target = target.to_owned();
         if self.friends_loading {
             self.cancel_pending_friends();
             self.friends_status = "Sincronização pausada para iniciar a instalação.".into();
         }
         self.busy = Busy::Downloading;
         self.progress = 0.0;
-        self.message = format!("Baixando {}…", candidate.tag);
+        self.message = if repair { format!("Verificando a versão {target} para reparar…") }
+            else { format!("Baixando {target}…") };
         self.cancel.store(false, Ordering::Relaxed);
         self.transfer_phase.store(TRANSFER_OPEN, Ordering::Release);
         let cancel = Arc::clone(&self.cancel);
         let folder = self.folder.clone();
         let rate = self.prefs.download_rate.min(10240);
-        let stale = matches!(self.release_diagnostic, Some(ReleaseDiagnostic::CheckFailed(_)));
-        let beta = self.prefs.beta;
         std::thread::spawn(move || {
             let result = (|| -> Result<_> {
-                if stale {
-                    let checked = release::check(&release::client()?, beta)?
-                        .context("não consegui revalidar o pacote do catálogo anterior")?;
-                    anyhow::ensure!(checked.asset_id == candidate.asset_id && checked.sha256 == candidate.sha256,
-                        "o catálogo mudou; consulte as releases antes de instalar");
-                }
+                let candidate = if let Some(installed) = repair_target {
+                    release::check_installed_asset(&release::client()?, &installed.tag, installed.asset_id)?
+                } else {
+                    let candidate = candidate.context("pacote não selecionado")?;
+                    if stale {
+                        let checked = release::check_installed_asset(&release::client()?, &candidate.tag, candidate.asset_id)?;
+                        anyhow::ensure!(checked.sha256 == candidate.sha256,
+                            "o catálogo mudou; consulte as releases antes de instalar");
+                        checked
+                    } else {
+                        candidate
+                    }
+                };
                 let c = release::download_client()?;
                 install::prepare(&folder, &c, &candidate, &cancel, rate, |p, s| {
                     let _ = events.send(Notification::Progress(p, s));
@@ -968,8 +983,10 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let tx = tx.clone();
         ui.on_primary(move || {
             let mut m = m.borrow_mut();
-            if (m.newer() || !m.active_complete() && m.repairable()) && m.busy == Busy::Idle {
+            if m.newer() && m.busy == Busy::Idle {
                 m.start_install(tx.clone());
+            } else if !m.active_complete() && m.repairable() && m.busy == Busy::Idle {
+                m.start_install_job(tx.clone(), true);
             } else {
                 m.play();
             }
@@ -1011,7 +1028,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         ui.on_repair(move || {
             let mut m = m.borrow_mut();
             if m.repairable() {
-                m.start_install(tx.clone());
+                m.start_install_job(tx.clone(), true);
             }
             if let Some(w) = w.upgrade() {
                 m.paint(&w);
