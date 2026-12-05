@@ -37,6 +37,9 @@ fn is_save(name: &str) -> bool {
             | "CostaBank-solo-3.json"
             | "CostaLanBank-v1.json"
             | "CostaPreferencias-v1"
+            | "CostaBank-v1.json.contratos-pendentes"
+            | "CostaBank-solo-2.json.contratos-pendentes"
+            | "CostaBank-solo-3.json.contratos-pendentes"
             | "CostaPrevia-v2-solo-1"
             | "CostaPrevia-v2-solo-2"
             | "CostaPrevia-v2-solo-3"
@@ -118,6 +121,18 @@ mod tests {
         fs::write(profile.path().join("CostaBank-v1.json.0"), b"transaction").unwrap();
         fs::write(profile.path().join("CostaBank-v1.json.1"), b"older").unwrap();
         fs::write(profile.path().join("prefs"), b"authentication material").unwrap();
+        fs::write(
+            profile.path().join("CostaPreferencias-v1.0"),
+            b"migrated progress",
+        )
+        .unwrap();
+        fs::write(
+            profile
+                .path()
+                .join("CostaBank-v1.json.contratos-pendentes.1"),
+            b"durable reward intent",
+        )
+        .unwrap();
         let saved = backup(root.path(), profile.path()).unwrap().unwrap();
         assert_eq!(
             fs::read(saved.join("CostaBank-v1.json.0")).unwrap(),
@@ -128,5 +143,13 @@ mod tests {
             b"older"
         );
         assert!(!saved.join("prefs").exists());
+        assert_eq!(
+            fs::read(saved.join("CostaPreferencias-v1.0")).unwrap(),
+            b"migrated progress"
+        );
+        assert_eq!(
+            fs::read(saved.join("CostaBank-v1.json.contratos-pendentes.1")).unwrap(),
+            b"durable reward intent"
+        );
     }
 }

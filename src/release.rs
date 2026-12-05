@@ -6,7 +6,9 @@ use std::{io::Read, time::Duration};
 
 pub const REPO: &str = "mibel10/CostaLivre2-Downloads";
 pub const MAX_ARCHIVE: u64 = 2 * 1024 * 1024 * 1024;
-const API: &str = "https://api.github.com/repos/mibel10/CostaLivre2-Downloads/releases?per_page=30";
+const API: &str = "https://api.github.com/repos/mibel10/CostaLivre2-Downloads/releases";
+const RELEASES_PER_PAGE: usize = 30;
+const RELEASE_PAGE_LIMIT: usize = 10;
 pub const SIGNING_KEY: Option<&str> = match option_env!("CL2_RELEASE_PUBLIC_KEY") {
     Some(s) if !s.is_empty() => Some(s),
     _ => None,
@@ -372,9 +374,9 @@ fn windows_zip(name: &str) -> bool {
     parts
         .iter()
         .any(|s| matches!(*s, "win" | "win64" | "windows" | "windows64"))
-        && !parts.iter().any(|s| {
+        && !parts.iter().enumerate().any(|(index, token)| {
             matches!(
-                *s,
+                *token,
                 "symbols"
                     | "debug"
                     | "pdb"
@@ -383,9 +385,14 @@ fn windows_zip(name: &str) -> bool {
                     | "android"
                     | "linux"
                     | "arm64"
-                    | "x86"
+                    | "aarch64"
+                    | "arm"
+                    | "armv7"
+                    | "i686"
                     | "win32"
-            )
+                    | "launcher"
+                    | "server"
+            ) || (*token == "x86" && parts.get(index + 1) != Some(&"64"))
         })
 }
 
@@ -460,12 +467,61 @@ pub fn check_with_radar(client: &Client, allow_beta: bool) -> Result<Option<Rele
 }
 
 pub fn check_availability(client: &Client, allow_beta: bool) -> Result<ReleaseAvailability> {
-    let response =
-        read_small(client, API, 2_000_000).context("não consegui consultar o GitHub Releases")?;
-    let mut releases: Vec<Release> = serde_json::from_slice(&response)?;
-    // GitHub returns a mix of version tags and beta labels; publication date is authoritative.
-    releases.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    let releases = read_release_pages(|page| {
+        let url = format!("{API}?per_page={RELEASES_PER_PAGE}&page={page}");
+        let response = read_small(client, &url, 2_000_000)
+            .context("não consegui consultar o GitHub Releases")?;
+        Ok(serde_json::from_slice(&response)?)
+    })?;
     select(&releases, allow_beta, client, Platform::current()?)
+}
+
+fn read_release_pages(
+    mut fetch: impl FnMut(usize) -> Result<Vec<Release>>,
+) -> Result<Vec<Release>> {
+    let mut releases = Vec::new();
+    for page in 1..=RELEASE_PAGE_LIMIT {
+        let batch = fetch(page)?;
+        let last = batch.len() < RELEASES_PER_PAGE;
+        releases.extend(batch);
+        if last {
+            break;
+        }
+    }
+    // GitHub pages can mix release channels; compare publication dates across pages.
+    releases.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    Ok(releases)
+}
+
+fn desktop_asset(release: &Release, platform: Platform) -> Result<Option<(&Asset, Archive)>> {
+    let matches = release
+        .assets
+        .iter()
+        .filter(|asset| asset.state == "uploaded")
+        .filter_map(|asset| archive_for(&asset.name, platform).map(|archive| (asset, archive)))
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(*only)),
+        _ => {
+            let canonical = match platform {
+                Platform::Windows => "CostaLivre2-Windows-x64.zip",
+                Platform::Linux => "CostaLivre2-Linux-x64.tar.gz",
+            };
+            let mut exact = matches
+                .iter()
+                .filter(|(asset, _)| asset.name.eq_ignore_ascii_case(canonical));
+            let preferred = exact.next().copied();
+            if preferred.is_some() && exact.next().is_none() {
+                return Ok(preferred);
+            }
+            bail!(
+                "há mais de um pacote {} x64 na release {}; indique um único pacote canônico",
+                platform.name(),
+                release.tag_name
+            )
+        }
+    }
 }
 
 fn select(
@@ -489,21 +545,9 @@ fn select(
             continue;
         }
         newest_allowed.get_or_insert(r);
-        let mut packages = r
-            .assets
-            .iter()
-            .filter(|a| a.state == "uploaded")
-            .filter_map(|a| archive_for(&a.name, platform).map(|format| (a, format)));
-        let Some((a, archive)) = packages.next() else {
+        let Some((a, archive)) = desktop_asset(r, platform)? else {
             continue;
         };
-        if packages.next().is_some() {
-            bail!(
-                "há mais de um pacote {} x64 na release {}; publique apenas um por plataforma",
-                platform.name(),
-                r.tag_name
-            );
-        }
         ensure!(
             a.size > 0 && a.size <= MAX_ARCHIVE && a.id > 0,
             "tamanho de pacote inválido"
@@ -695,6 +739,77 @@ Descrição geral: novo HUD e um passeio por Santa Luz.
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn sees_compatible_release_on_second_page() {
+        let mut fetched = Vec::new();
+        let releases = read_release_pages(|page| {
+            fetched.push(page);
+            Ok(if page == 1 {
+                (0..RELEASES_PER_PAGE)
+                    .map(|i| {
+                        availability_release(
+                            &format!("daily-{i}"),
+                            true,
+                            false,
+                            &["CostaLivre2Windows.zip"],
+                        )
+                    })
+                    .collect()
+            } else {
+                vec![availability_release(
+                    "older-stable",
+                    false,
+                    false,
+                    &["CostaLivre2-Windows-x64.zip"],
+                )]
+            })
+        })
+        .unwrap();
+        assert_eq!(fetched, [1, 2]);
+        assert_eq!(releases.len(), RELEASES_PER_PAGE + 1);
+        assert!(
+            desktop_asset(
+                releases
+                    .iter()
+                    .find(|r| r.tag_name == "older-stable")
+                    .unwrap(),
+                Platform::Windows
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn canonical_package_wins_over_legacy_but_duplicates_of_canonical_fail() {
+        assert!(windows_zip("CostaLivre2-Windows-x86_64.zip"));
+        assert!(!windows_zip("CostaLivre2-Windows-x86.zip"));
+        assert!(!windows_zip("CostaLivre2-Windows-aarch64.zip"));
+        assert!(!windows_zip("CostaLivre2-Launcher-Windows-x64.zip"));
+        let canonical = "CostaLivre2-Windows-x64.zip";
+        let release = availability_release(
+            "public-beta",
+            true,
+            false,
+            &["CostaLivre2Windows.zip", canonical],
+        );
+        assert_eq!(
+            desktop_asset(&release, Platform::Windows)
+                .unwrap()
+                .unwrap()
+                .0
+                .name,
+            canonical
+        );
+        let duplicate = availability_release(
+            "public-beta",
+            true,
+            false,
+            &[canonical, "costalivre2-windows-X64.zip"],
+        );
+        assert!(desktop_asset(&duplicate, Platform::Windows).is_err());
     }
 
     #[test]

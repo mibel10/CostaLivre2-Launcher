@@ -85,16 +85,31 @@ fn clean_staging(root: &Path) {
 }
 
 /// The Unity desktop player holds this lock while it can access the profile.
-pub fn game_in_use(root: &Path) -> bool {
+pub fn probe_game_profile(root: &Path) -> Result<bool> {
     let file = match OpenOptions::new()
         .read(true)
         .write(true)
         .open(root.join("game.lock"))
     {
         Ok(f) => f,
-        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).context("não consegui abrir a trava do perfil"),
     };
-    FileExt::try_lock_exclusive(&file).is_err()
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(false),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || (e.raw_os_error().is_some()
+                    && e.raw_os_error() == fs2::lock_contended_error().raw_os_error()) =>
+        {
+            Ok(true)
+        }
+        Err(e) => Err(e).context("não consegui verificar a trava do perfil"),
+    }
+}
+
+pub fn game_in_use(root: &Path) -> bool {
+    probe_game_profile(root).unwrap_or(true)
 }
 
 pub fn lease_profile(root: &Path) -> Result<File> {
@@ -230,13 +245,13 @@ pub(crate) fn valid_unity_player(exe: &Path) -> bool {
         Platform::Windows => "UnityPlayer.dll",
         Platform::Linux => "UnityPlayer.so",
     };
+    // Fast health check: reject missing, empty or nonregular core files.
+    // Full file verification remains a separate repair operation.
+    let non_empty_file = |path: &Path| fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0);
     let shape = canonical == "costalivre2"
-        && exe.is_file()
-        && dir.join(player).is_file()
-        && dir
-            .join(format!("{stem}_Data"))
-            .join("globalgamemanagers")
-            .is_file();
+        && non_empty_file(exe)
+        && non_empty_file(&dir.join(player))
+        && non_empty_file(&dir.join(format!("{stem}_Data")).join("globalgamemanagers"));
     #[cfg(unix)]
     if shape && platform == Platform::Linux {
         use std::os::unix::fs::PermissionsExt;
@@ -436,12 +451,16 @@ async fn transfer(
     Ok(())
 }
 
-fn copy_cancel(mut from: impl Read, mut to: impl Write, cancel: &AtomicBool) -> Result<u64> {
-    let mut buf = vec![0u8; 128 * 1024];
+fn copy_cancel(
+    mut from: impl Read,
+    mut to: impl Write,
+    cancel: &AtomicBool,
+    buf: &mut [u8],
+) -> Result<u64> {
     let mut written = 0;
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
-        let count = from.read(&mut buf)?;
+        let count = from.read(buf)?;
         if count == 0 {
             return Ok(written);
         }
@@ -473,6 +492,7 @@ fn extract(
     let mut player = None;
     let mut exe_candidates = Vec::new();
     let total_files = zip.len();
+    let mut buffer = vec![0u8; 128 * 1024];
     for i in 0..total_files {
         ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
         let mut entry = zip.by_index(i)?;
@@ -496,7 +516,12 @@ fn extract(
             }
             let mut dest = OpenOptions::new().write(true).create_new(true).open(&to)?;
             let size = entry.size();
-            let count = copy_cancel(entry.by_ref().take(size + 1), &mut dest, cancel)?;
+            let count = copy_cancel(
+                entry.by_ref().take(size + 1),
+                &mut dest,
+                cancel,
+                &mut buffer,
+            )?;
             ensure!(count == size, "arquivo com tamanho diferente do declarado");
             dest.sync_all()?;
             if path
@@ -536,6 +561,7 @@ fn extract_linux(
     let mut remaining = free.min(MAX_EXPANDED);
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
     let mut candidates = Vec::new();
+    let mut buffer = vec![0u8; 128 * 1024];
     for (i, entry) in archive.entries()?.enumerate() {
         ensure!(i < MAX_FILES, "quantidade de arquivos fora do limite");
         ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
@@ -575,7 +601,12 @@ fn extract_linux(
         let mut dest = OpenOptions::new().write(true).create_new(true).open(&to)?;
         let executable = relative.extension().and_then(|s| s.to_str()) == Some("x86_64");
         let had_execute = entry.header().mode().unwrap_or(0) & 0o111 != 0;
-        let count = copy_cancel(entry.by_ref().take(size + 1), &mut dest, cancel)?;
+        let count = copy_cancel(
+            entry.by_ref().take(size + 1),
+            &mut dest,
+            cancel,
+            &mut buffer,
+        )?;
         ensure!(
             count == size,
             "arquivo TAR com tamanho diferente do declarado"
@@ -997,7 +1028,15 @@ mod tests {
         }
         let flag = AtomicBool::new(false);
         let source = vec![1; 300_000];
-        assert!(copy_cancel(&source[..], CancelOnWrite(&flag), &flag).is_err());
+        assert!(
+            copy_cancel(
+                &source[..],
+                CancelOnWrite(&flag),
+                &flag,
+                &mut vec![0; 128 * 1024]
+            )
+            .is_err()
+        );
     }
     #[test]
     fn waiting_for_download_can_be_cancelled_without_waiting_for_network() {
@@ -1096,6 +1135,32 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn empty_core_file_is_not_a_healthy_installation() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("CostaLivre2.exe");
+        fs::create_dir(root.path().join("CostaLivre2_Data")).unwrap();
+        fs::write(
+            root.path().join("CostaLivre2_Data/globalgamemanagers"),
+            b"save",
+        )
+        .unwrap();
+        fs::write(&exe, b"player").unwrap();
+        let dll = root.path().join("UnityPlayer.dll");
+        fs::write(&dll, b"runtime").unwrap();
+        assert!(valid_unity_player(&exe));
+        fs::write(&dll, b"").unwrap();
+        assert!(!valid_unity_player(&exe));
+    }
+
+    #[test]
+    fn profile_probe_distinguishes_absence_and_real_io_error() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!probe_game_profile(root.path()).unwrap());
+        fs::create_dir(root.path().join("game.lock")).unwrap();
+        assert!(probe_game_profile(root.path()).is_err());
     }
 
     #[test]

@@ -1,0 +1,156 @@
+//! Re-adopt the launcher-managed child after restarting the launcher.
+//! New players also hold the shared game.lock, including externally started games.
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+const MARKER: &str = "game-process.json";
+#[derive(Serialize, Deserialize)]
+struct ManagedGame {
+    pid: u32,
+    executable: PathBuf,
+}
+
+pub fn record(root: &Path, pid: u32, executable: &Path) -> Result<()> {
+    let executable = fs::canonicalize(executable)?;
+    anyhow::ensure!(
+        executable.starts_with(fs::canonicalize(root.join("versions"))?),
+        "executável fora da instalação"
+    );
+    let temp = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer(temp.as_file(), &ManagedGame { pid, executable })?;
+    temp.persist(root.join(MARKER))?;
+    Ok(())
+}
+
+fn marker(root: &Path) -> Result<Option<ManagedGame>> {
+    let path = root.join(MARKER);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    anyhow::ensure!(
+        meta.is_file() && meta.len() <= 8192,
+        "registro de execução inválido"
+    );
+    let game: ManagedGame = serde_json::from_slice(&fs::read(path)?)?;
+    anyhow::ensure!(
+        game.pid > 0
+            && game
+                .executable
+                .starts_with(fs::canonicalize(root.join("versions"))?),
+        "registro de execução fora da instalação"
+    );
+    Ok(Some(game))
+}
+
+pub fn running(root: &Path) -> Result<bool> {
+    let Some(game) = marker(root)? else {
+        return Ok(false);
+    };
+    match executable_for(game.pid)? {
+        Some(actual) => Ok(same_path(&actual, &game.executable)),
+        None => Ok(false),
+    }
+}
+
+pub fn clear(root: &Path, child: u32) {
+    if marker(root).ok().flatten().is_some_and(|m| m.pid == child) {
+        let _ = fs::remove_file(root.join(MARKER));
+    }
+}
+
+#[cfg(not(windows))]
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b
+}
+#[cfg(windows)]
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .eq_ignore_ascii_case(b.to_string_lossy().trim_start_matches(r"\\?\"))
+}
+
+#[cfg(target_os = "linux")]
+fn executable_for(pid: u32) -> Result<Option<PathBuf>> {
+    match fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(exe) => Ok(Some(exe)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("não consegui consultar a instância anterior"),
+    }
+}
+
+#[cfg(windows)]
+fn executable_for(pid: u32) -> Result<Option<PathBuf>> {
+    use std::{
+        ffi::{OsString, c_void},
+        os::windows::ffi::OsStringExt,
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, id: u32) -> *mut c_void;
+        fn QueryFullProcessImageNameW(
+            handle: *mut c_void,
+            flags: u32,
+            text: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    let process = unsafe { OpenProcess(0x1000, 0, pid) }; // PROCESS_QUERY_LIMITED_INFORMATION
+    if process.is_null() {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(87) {
+            Ok(None)
+        } else {
+            Err(error).context("não consegui consultar a instância anterior")
+        };
+    }
+    let mut data = vec![0u16; 32768];
+    let mut length = data.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(process, 0, data.as_mut_ptr(), &mut length) };
+    let error = if ok == 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe { CloseHandle(process) };
+    if let Some(e) = error {
+        if matches!(e.raw_os_error(), Some(6 | 87 | 1168)) {
+            return Ok(None);
+        }
+        return Err(e).context("não consegui identificar o executável aberto");
+    }
+    Ok(Some(PathBuf::from(OsString::from_wide(
+        &data[..length as usize],
+    ))))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn identifies_the_same_process_without_trusting_pid_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let versions = root.path().join("versions");
+        fs::create_dir(&versions).unwrap();
+        let exe = versions.join("sample");
+        fs::copy("/usr/bin/sleep", &exe).unwrap();
+        let mut child = std::process::Command::new(&exe).arg("15").spawn().unwrap();
+        record(root.path(), child.id(), &exe).unwrap();
+        assert!(running(root.path()).unwrap());
+        let unrelated = versions.join("not-the-same");
+        fs::copy(&exe, &unrelated).unwrap();
+        record(root.path(), child.id(), &unrelated).unwrap();
+        assert!(!running(root.path()).unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!running(root.path()).unwrap());
+        clear(root.path(), child.id());
+        assert!(!root.path().join(MARKER).exists());
+    }
+}

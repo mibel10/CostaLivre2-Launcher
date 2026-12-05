@@ -158,6 +158,7 @@ export component Launcher inherits Window {
     in property <string> action-text: "Aguarde";
     in property <bool> action-enabled;
     in property <bool> busy;
+    in property <bool> restoring;
     in property <bool> download-running;
     in property <bool> can-repair;
     in property <bool> can-rollback;
@@ -331,7 +332,7 @@ export component Launcher inherits Window {
                 }
                 Tag { x: 21px; y: 216px; width: parent.width - 42px; text: root.recovery-message != "" ? "RECUPERAÇÃO" : "PASTA DO JOGO"; }
                 Note { x: 21px; y: 236px; width: parent.width - 42px; height: 72px;
-                    text: root.recovery-message == "" ? root.location-text : root.recovery-message + (root.can-rollback ? " Você pode voltar à versão anterior. Os saves locais conhecidos são copiados antes de trocar; a versão antiga pode não conseguir abri-los." : " Não há versão anterior disponível para restaurar.");
+                    text: root.recovery-message == "" ? root.location-text : root.recovery-message + (root.can-rollback ? " Você pode voltar à versão anterior. Os saves transacionais conhecidos são copiados antes de trocar; preferências legadas do sistema e dados em nuvem ficam de fora." : " Não há versão anterior disponível para restaurar.");
                 }
             }
             if root.page == 4: ScrollView {
@@ -345,12 +346,12 @@ export component Launcher inherits Window {
                     CheckBox { text: "Modo leve · abrir numa janela de 960 × 540"; checked <=> root.low-profile; toggled => { root.preferences-changed(); } }
                     Note { text: "Vale na próxima vez que o jogo abrir. Não altera seu save."; }
                     Tag { text: "DOWNLOADS"; }
-                    CheckBox { text: "Baixar atualizações enquanto jogo a versão instalada"; checked <=> root.background-downloads; enabled: !root.download-running; toggled => { root.preferences-changed(); } }
+                    CheckBox { text: "Baixar atualizações enquanto jogo a versão instalada"; checked <=> root.background-downloads; enabled: !root.download-running && !root.restoring; toggled => { root.preferences-changed(); } }
                     Note { text: "A nova versão só é aplicada depois que o jogo fecha."; }
                     HorizontalLayout { spacing: 8px; height: 42px;
                         for rate[idx] in [0, 2048, 5120, 10240]: Action {
                             horizontal-stretch: 1; label: idx == 0 ? "Sem limite" : idx == 1 ? "2 MiB/s" : idx == 2 ? "5 MiB/s" : "10 MiB/s";
-                            active: root.download-rate == rate; available: !root.download-running;
+                            active: root.download-rate == rate; available: !root.download-running && !root.restoring;
                             activated => { root.download-rate = rate; root.preferences-changed(); }
                         }
                     }

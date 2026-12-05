@@ -137,11 +137,8 @@ fn decode(data: &[u8], nonce: &str, utc: u64) -> Result<Snapshot> {
             .take(90)
             .collect();
     }
-    snap.friends.sort_by(|a, b| {
-        b.online
-            .cmp(&a.online)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    snap.friends
+        .sort_by_cached_key(|friend| (!friend.online, friend.name.to_lowercase()));
     Ok(snap)
 }
 

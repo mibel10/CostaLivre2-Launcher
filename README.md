@@ -15,7 +15,7 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 
 - Em **Novidades**, o Radar do Patch mostra o tamanho do pacote para seu sistema e as notas da release oficial. Para categorizar as mudanças, use cabeçalhos Markdown `## Cidades` e `## Missões` com listas. Quando elas não aparecem nas notas, o Radar informa que não há detalhes, sem presumir que nada mudou.
 - Em **Configurações**, o **Modo leve** solicita uma janela de 960 × 540 ao abrir o jogo, sem escrever nos saves. Ajustes internos de gráficos dependem de uma build do jogo compatível com a opção do launcher.
-- Após uma falha detectada ao abrir (ou um encerramento com código de erro), **Recuperar** abre Downloads se houver versão anterior. A restauração exige confirmação, copia os saves locais conhecidos e pausa o auto-update. A versão anterior pode não ler saves mais novos; não há restauração automática.
+- Após uma falha detectada ao abrir (ou um encerramento com código de erro), **Recuperar** abre Downloads se houver versão anterior. A restauração exige confirmação, copia o progresso transacional conhecido (incluindo o diário de contratos) e pausa o auto-update. Estado legado que só existe no registro/PlayerPrefs do sistema, credenciais e dados em nuvem não são copiados. A versão anterior pode não ler saves mais novos; não há restauração automática.
 - Opcionalmente, baixe a atualização em segundo plano enquanto joga a versão instalada. O pacote é validado e preparado em uma pasta separada; a troca só ocorre quando o jogo fecha. Fechar o launcher cancela a transferência. Escolha entre sem limite, 2, 5 ou 10 MiB/s antes de iniciar o download.
 
 ## Temas, controle, alertas e suporte
