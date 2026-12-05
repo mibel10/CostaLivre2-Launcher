@@ -88,6 +88,7 @@ struct Model {
     profile_error: Option<String>,
     next_progress_paint: Instant,
     release_diagnostic: Option<ReleaseDiagnostic>,
+    blocked_newer: Option<String>,
     auto_declined: Option<u64>,
     install_retry_at: Instant,
     install_retry_count: u8,
@@ -633,6 +634,7 @@ impl Model {
                     self.release_failures = 0;
                     self.rate_limited_until = None;
                     self.last_catalog = Some(Instant::now());
+                    self.blocked_newer = None;
                     self.remote = None;
                     self.radar = None;
                 }
@@ -647,7 +649,10 @@ impl Model {
                         }
                         self.radar = Some(data.radar);
                         self.remote = Some(candidate);
-                        self.message = if self.newer() {
+                        self.blocked_newer = data.blocked_newer;
+                        self.message = if let Some(problem) = &self.blocked_newer {
+                            format!("{problem}. O pacote estável anterior pode ser selecionado manualmente.")
+                        } else if self.newer() {
                             format!("{} está disponível.", self.remote.as_ref().unwrap().tag)
                         } else {
                             "A versão instalada já é a mais recente deste canal.".into()
@@ -678,6 +683,7 @@ impl Model {
                         if !retained {
                             self.remote = None;
                             self.radar = None;
+                            self.blocked_newer = None;
                         }
                         Some(ReleaseDiagnostic::CheckFailed(if retained {
                             format!("catálogo anterior desatualizado; confirme online antes de instalar. {err:#}")
@@ -881,6 +887,7 @@ impl Model {
         if self.prefs.auto
             && self.active.is_some()
             && !matches!(self.release_diagnostic, Some(ReleaseDiagnostic::CheckFailed(_)))
+            && self.blocked_newer.is_none()
             && self.newer()
             && self.busy == Busy::Idle
             && self.profile_error.is_none()
@@ -1075,6 +1082,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                     m.remote = None;
                     m.radar = None;
                     m.release_diagnostic = None;
+                    m.blocked_newer = None;
                     m.check(tx.clone());
                 }
                 m.paint(&ui);
@@ -1481,6 +1489,7 @@ fn main() -> Result<()> {
         next_progress_paint: Instant::now(),
         profile_error: None,
         release_diagnostic: None,
+        blocked_newer: None,
         auto_declined: None,
         install_retry_at: Instant::now(),
         install_retry_count: 0,

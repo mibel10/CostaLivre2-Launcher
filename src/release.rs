@@ -73,6 +73,7 @@ pub struct Candidate {
 pub struct ReleaseWithRadar {
     pub candidate: Candidate,
     pub radar: PatchRadar,
+    pub blocked_newer: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -553,30 +554,7 @@ fn desktop_asset(release: &Release, platform: Platform) -> Result<Option<(&Asset
     }
 }
 
-fn select(
-    releases: &[Release],
-    allow_beta: bool,
-    client: &Client,
-    platform: Platform,
-) -> Result<ReleaseAvailability> {
-    let mut newest_allowed = None;
-    let mut newest_hidden_beta = None;
-    let mut hidden_beta_with_package = None;
-    for r in releases {
-        if r.draft || r.published_at.is_none() {
-            continue;
-        }
-        if r.prerelease && !allow_beta {
-            newest_hidden_beta.get_or_insert(r);
-            if hidden_beta_with_package.is_none() && r.has_package(platform) {
-                hidden_beta_with_package = Some(r);
-            }
-            continue;
-        }
-        newest_allowed.get_or_insert(r);
-        let Some((a, archive)) = desktop_asset(r, platform)? else {
-            continue;
-        };
+fn checked_candidate(r: &Release, a: &Asset, archive: Archive, client: &Client, platform: Platform) -> Result<Candidate> {
         ensure!(
             a.size > 0 && a.size <= MAX_ARCHIVE && a.id > 0,
             "tamanho de pacote inválido"
@@ -609,11 +587,50 @@ fn select(
             let sig = read_small(client, companion(signature)?.as_str(), 512)?;
             verify_manifest(&raw, std::str::from_utf8(&sig)?, key, &c, &a.name)?;
         }
-        return Ok(ReleaseAvailability::Available(ReleaseWithRadar {
-            radar: PatchRadar::from_release_notes(r.body.as_deref(), c.size),
-            candidate: c,
-        }));
+    Ok(c)
+}
+
+fn select(
+    releases: &[Release],
+    allow_beta: bool,
+    client: &Client,
+    platform: Platform,
+) -> Result<ReleaseAvailability> {
+    let mut blocked_newer = None;
+    let mut newest_allowed = None;
+    let mut newest_hidden_beta = None;
+    let mut hidden_beta_with_package = None;
+    for r in releases {
+        if r.draft || r.published_at.is_none() {
+            continue;
+        }
+        if r.prerelease && !allow_beta {
+            newest_hidden_beta.get_or_insert(r);
+            if hidden_beta_with_package.is_none() && r.has_package(platform) {
+                hidden_beta_with_package = Some(r);
+            }
+            continue;
+        }
+        newest_allowed.get_or_insert(r);
+        if blocked_newer.is_some() && r.prerelease { continue; }
+        let checked = desktop_asset(r, platform).and_then(|asset| asset.map(|(a, archive)| {
+            checked_candidate(r, a, archive, client, platform)
+        }).transpose());
+        match checked {
+            Ok(Some(candidate)) => return Ok(ReleaseAvailability::Available(ReleaseWithRadar {
+                radar: PatchRadar::from_release_notes(r.body.as_deref(), candidate.size),
+                candidate,
+                blocked_newer,
+            })),
+            Ok(None) => {},
+            Err(err) if rate_limit_wait(&err).is_some() => return Err(err),
+            Err(err) if blocked_newer.is_none() => {
+                blocked_newer = Some(format!("Publicação {} não utilizável: {err:#}", r.hint().tag));
+            },
+            Err(_) => {},
+        }
     }
+    if let Some(message) = blocked_newer { bail!("{message}"); }
     if let Some(beta) = hidden_beta_with_package {
         return Ok(ReleaseAvailability::BetaDisabled {
             release: beta.hint(),
@@ -882,6 +899,19 @@ Descrição geral: novo HUD e um passeio por Santa Luz.
             select(&[beta_without_linux], true, &client, Platform::Linux).unwrap(),
             ReleaseAvailability::NoCompatiblePackage { release } if release.tag == "beta1" && release.prerelease
         ));
+    }
+
+    #[test]
+    fn broken_newer_release_offers_only_valid_prior_stable_as_explicit_fallback() {
+        if SIGNING_KEY.is_some() { return; }
+        let client = client().unwrap();
+        let broken = availability_release("broken", false, false, &["CostaLivre2Windows.zip", "Other-Windows.zip"]);
+        let beta = availability_release("prior-beta", true, false, &["CostaLivre2Windows.zip"]);
+        let older_stable = availability_release("prior-stable", false, false, &["CostaLivre2-Windows-x64.zip"]);
+        let status = select(&[broken, beta, older_stable], true, &client, Platform::Windows).unwrap();
+        let ReleaseAvailability::Available(found) = status else { panic!("expected safe fallback") };
+        assert_eq!(found.candidate.tag, "prior-stable");
+        assert!(found.blocked_newer.unwrap().contains("broken"));
     }
 
     #[test]
