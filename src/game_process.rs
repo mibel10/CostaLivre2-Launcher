@@ -33,18 +33,23 @@ fn marker(root: &Path) -> Result<Option<ManagedGame>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    anyhow::ensure!(
-        meta.is_file() && meta.len() <= 8192,
-        "registro de execução inválido"
-    );
-    let game: ManagedGame = serde_json::from_slice(&fs::read(path)?)?;
-    anyhow::ensure!(
-        game.pid > 0
-            && game
-                .executable
-                .starts_with(fs::canonicalize(root.join("versions"))?),
-        "registro de execução fora da instalação"
-    );
+    if !meta.is_file() || meta.len() > 8192 {
+        return Ok(None);
+    }
+    let contents = match fs::read(&path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("não consegui ler o registro de execução"),
+    };
+    let Ok(game) = serde_json::from_slice::<ManagedGame>(&contents) else {
+        // The profile lease remains authoritative for current Unity builds.
+        // This auxiliary marker is only a restart hint for legacy builds.
+        return Ok(None);
+    };
+    let versions = fs::canonicalize(root.join("versions"))?;
+    if game.pid == 0 || !game.executable.starts_with(versions) {
+        return Ok(None);
+    }
     Ok(Some(game))
 }
 
@@ -133,6 +138,21 @@ fn executable_for(pid: u32) -> Result<Option<PathBuf>> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_restart_hint_does_not_lock_the_profile() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("versions")).unwrap();
+        let path = root.path().join(MARKER);
+        fs::write(&path, b"{partial write").unwrap();
+        assert!(!running(root.path()).unwrap());
+        fs::write(&path, vec![b' '; 8193]).unwrap();
+        assert!(!running(root.path()).unwrap());
+        fs::write(&path, br#"{"pid":0,"executable":"elsewhere"}"#).unwrap();
+        assert!(!running(root.path()).unwrap());
+        let _lease = crate::install::lease_profile(root.path()).unwrap();
+        assert!(crate::install::probe_game_profile(root.path()).unwrap());
+    }
+
     #[test]
     fn identifies_the_same_process_without_trusting_pid_alone() {
         let root = tempfile::tempdir().unwrap();
