@@ -111,7 +111,7 @@ struct Model {
 }
 
 enum Notification {
-    Checked(Result<ReleaseAvailability>),
+    Checked { beta: bool, result: Result<ReleaseAvailability> },
     Progress(f32, String),
     Prepared(Result<install::PreparedInstall>),
     Activated(Result<Installed>),
@@ -520,7 +520,7 @@ impl Model {
         let beta = self.prefs.beta;
         std::thread::spawn(move || {
             let result = release::client().and_then(|c| release::check_availability(&c, beta));
-            let _ = events.send(Notification::Checked(result));
+            let _ = events.send(Notification::Checked { beta, result });
         });
     }
 
@@ -627,8 +627,18 @@ impl Model {
                     self.message = s;
                 }
             }
-            Notification::Checked(result) => {
+            Notification::Checked { beta, result } => {
                 self.busy = Busy::Idle;
+                if beta != self.prefs.beta {
+                    let now = Instant::now();
+                    if let Err(error) = result
+                        && let Some(wait) = release::rate_limit_wait(&error)
+                    {
+                        self.rate_limited_until = Some(now + wait);
+                    }
+                    self.next_check = self.rate_limited_until.filter(|until| *until > now).unwrap_or(now);
+                    return;
+                }
                 self.release_diagnostic = None;
                 if result.is_ok() {
                     self.release_failures = 0;
@@ -922,6 +932,15 @@ fn write_preferences(path: &Path, prefs: &Preferences) -> Result<()> {
     Ok(())
 }
 
+fn sync_preferences_controls(ui: &Launcher, persisted: &Preferences) {
+    ui.set_beta(persisted.beta);
+    ui.set_auto_update(persisted.auto);
+    ui.set_invite_notifications(persisted.invite_notifications);
+    ui.set_low_profile(persisted.low_profile);
+    ui.set_background_downloads(persisted.background_downloads);
+    ui.set_download_rate(persisted.download_rate.min(10240) as i32);
+}
+
 fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notification>) {
     {
         let w = ui.as_weak();
@@ -1065,24 +1084,35 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         ui.on_preferences_changed(move || {
             if let Some(ui) = w.upgrade() {
                 let mut m = m.borrow_mut();
-                let update_changed =
-                    m.prefs.beta != ui.get_beta() || m.prefs.auto != ui.get_auto_update();
-                m.prefs.invite_notifications = ui.get_invite_notifications();
-                m.prefs.beta = ui.get_beta();
-                m.prefs.auto = ui.get_auto_update();
-                m.prefs.low_profile = ui.get_low_profile();
-                m.prefs.background_downloads = ui.get_background_downloads();
-                m.prefs.download_rate = ui.get_download_rate().clamp(0, 10240) as u64;
-                if let Err(e) = write_preferences(&m.folder, &m.prefs) {
-                    m.message = format!("Não consegui salvar as preferências: {e}.");
-                } else if update_changed && m.busy == Busy::Idle {
+                let mut proposed = m.prefs.clone();
+                proposed.invite_notifications = ui.get_invite_notifications();
+                proposed.beta = ui.get_beta();
+                proposed.auto = ui.get_auto_update();
+                proposed.low_profile = ui.get_low_profile();
+                proposed.background_downloads = ui.get_background_downloads();
+                proposed.download_rate = ui.get_download_rate().clamp(0, 10240) as u64;
+                let beta_changed = m.prefs.beta != proposed.beta;
+                let update_changed = beta_changed || m.prefs.auto != proposed.auto;
+                if let Err(e) = write_preferences(&m.folder, &proposed) {
+                    sync_preferences_controls(&ui, &m.prefs);
+                    ui.set_preferences_status(format!("Preferências não alteradas: {e:#}").into());
+                    return;
+                }
+                m.prefs = proposed;
+                ui.set_preferences_status("".into());
+                if update_changed {
                     m.auto_declined = None;
                     m.install_retry_count = 0;
                     m.install_retry_at = Instant::now();
+                }
+                if beta_changed {
                     m.remote = None;
                     m.radar = None;
                     m.release_diagnostic = None;
                     m.blocked_newer = None;
+                    m.last_catalog = None;
+                    let now = Instant::now();
+                    m.next_check = m.rate_limited_until.filter(|until| *until > now).unwrap_or(now);
                     m.check(tx.clone());
                 }
                 m.paint(&ui);
@@ -1107,10 +1137,18 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         ui.on_city_changed(move || {
             if let Some(ui) = w.upgrade() {
                 let mut m = m.borrow_mut();
-                m.prefs.city = ui.get_city().clamp(0, 2) as u8;
-                if let Err(e) = write_preferences(&m.folder, &m.prefs) {
-                    m.message = format!("Não consegui salvar a cidade: {e}.");
-                    m.paint(&ui);
+                let desired = ui.get_city().clamp(0, 2) as u8;
+                if desired == m.prefs.city { return; }
+                let mut proposed = m.prefs.clone();
+                proposed.city = desired;
+                if let Err(e) = write_preferences(&m.folder, &proposed) {
+                    let original = m.prefs.city;
+                    drop(m);
+                    ui.set_city(i32::from(original));
+                    ui.set_preferences_status(format!("Cidade não alterada: {e:#}").into());
+                } else {
+                    m.prefs = proposed;
+                    ui.set_preferences_status("".into());
                 }
             }
         });
