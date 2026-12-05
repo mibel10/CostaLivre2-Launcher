@@ -335,6 +335,54 @@ fn activate(root: &Path, v: &Installed, id: u128) -> Result<()> {
     Ok(())
 }
 
+/// Retain the active installation and one usable rollback. Only collected paths
+/// in the launcher's generated namespace are eligible for deletion.
+fn prune_completed(root: &Path) {
+    if !matches!(crate::game_process::running(root), Ok(false)) {
+        return;
+    }
+    let Some(active) = selected(root) else { return };
+    let rollback = previous(root);
+    let keep = |directory: &str| {
+        directory == active.directory || rollback.as_ref().is_some_and(|v| v.directory == directory)
+    };
+    let mut represented = std::collections::HashSet::new();
+    for marker in ordered_markers(root) {
+        let Some(version) = read_marker(root, &marker) else {
+            continue;
+        };
+        if !generated_version_name(&version.directory) {
+            continue;
+        }
+        if keep(&version.directory) && represented.insert(version.directory.clone()) {
+            continue;
+        }
+        // If marker removal fails, preserve the payload too.
+        if fs::remove_file(&marker).is_err() {
+            represented.insert(version.directory);
+        }
+    }
+    let Ok(entries) = fs::read_dir(root.join("versions")) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if generated_version_name(name) && !keep(name) && !represented.contains(name)
+            && entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn generated_version_name(name: &str) -> bool {
+    name.split_once('-').is_some_and(|(asset, id)| {
+        asset.parse::<u64>().is_ok_and(|value| value > 0)
+            && id.len() == 39
+            && id.bytes().all(|byte| byte.is_ascii_digit())
+            && id.parse::<u128>().is_ok()
+    })
+}
+
 pub fn activate_previous(root: &Path) -> Result<Installed> {
     let old = previous(root).context("não há versão anterior disponível")?;
     activate(root, &old, next_id(root)?)?;
@@ -676,6 +724,7 @@ impl PreparedInstall {
             let _ = fs::remove_dir_all(destination);
             return Err(err);
         }
+        prune_completed(root);
         Ok(installed)
     }
 }
@@ -759,6 +808,33 @@ pub fn install(
 mod tests {
     use super::*;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn retention_keeps_active_rollback_and_foreign_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        paths_for(root).unwrap();
+        for (id, asset) in [(1, 1), (2, 2), (3, 3), (4, 3)] {
+            let name = format!("{asset}-{id:039}");
+            let base = root.join("versions").join(&name);
+            fs::create_dir_all(base.join("Costa Livre 2_Data")).unwrap();
+            fs::write(base.join("Costa Livre 2.exe"), b"data").unwrap();
+            fs::write(base.join("UnityPlayer.dll"), b"data").unwrap();
+            fs::write(base.join("Costa Livre 2_Data/globalgamemanagers"), b"data").unwrap();
+            activate(root, &Installed {
+                directory: name, asset_id: asset, tag: id.to_string(),
+                executable: "Costa Livre 2.exe".into(), published: String::new(),
+            }, id).unwrap();
+        }
+        let versions = root.join("versions");
+        fs::create_dir(versions.join("manually-installed")).unwrap();
+        prune_completed(root);
+        assert_eq!(selected(root).unwrap().tag, "4");
+        assert_eq!(previous(root).unwrap().tag, "2");
+        assert_eq!(ordered_markers(root).len(), 2);
+        assert_eq!(fs::read_dir(&versions).unwrap().count(), 3);
+        assert!(versions.join("manually-installed").is_dir());
+    }
 
     #[test]
     fn unsafe_archive_paths_are_rejected() {

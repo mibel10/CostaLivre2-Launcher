@@ -1,3 +1,4 @@
+pub mod game_process;
 #[cfg(feature = "desktop")]
 pub mod gamepad;
 pub mod install;
