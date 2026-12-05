@@ -123,41 +123,48 @@ impl PatchRadar {
             mission_changes: Vec::new(),
             download_bytes,
         };
-        let mut fence = None;
+        // Official notes use ATX headings (e.g. "## Cidades") or bold labels
+        // ("**Missões:**") followed by a flat Markdown list. Raw notes stay visible
+        // regardless of whether the structured radar recognises an entry.
+        let mut fence: Option<(u8, usize)> = None;
         let mut section = None;
-        for line in notes.unwrap_or("").lines() {
-            let line = line.trim();
-            if let Some(marker) = fence {
-                if line.starts_with(marker) {
+        for raw in notes.unwrap_or("").lines() {
+            if raw.starts_with('\t') || raw.bytes().take_while(|b| *b == b' ').count() > 3 {
+                continue; // Indented code/nested lists are not part of the radar.
+            }
+            let line = raw.trim();
+            let runs = |marker| line.bytes().take_while(|b| *b == marker).count();
+            if let Some((marker, opening)) = fence {
+                let length = runs(marker);
+                if length >= opening && line[length..].trim().is_empty() {
                     fence = None;
                 }
                 continue;
             }
-            if line.starts_with("```") || line.starts_with("~~~") {
-                fence = Some(if line.starts_with("```") {
-                    "```"
-                } else {
-                    "~~~"
-                });
+            if let Some((marker, length)) = [b'`', b'~'].into_iter()
+                .map(|marker| (marker, runs(marker)))
+                .find(|(marker, length)| *length >= 3
+                    && (*marker == b'~' || !line[*length..].contains('`')))
+            {
+                fence = Some((marker, length));
                 continue;
             }
 
-            let heading = line.starts_with('#');
-            let bullet = ["- ", "* ", "+ "]
-                .iter()
-                .find_map(|prefix| line.strip_prefix(prefix));
-            let numbered = line
-                .split_once(". ")
-                .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            let hash = runs(b'#');
+            let heading = (1..=6).contains(&hash)
+                && line[hash..].starts_with(char::is_whitespace);
+            let bullet = ["- ", "* ", "+ "].iter().find_map(|prefix| line.strip_prefix(prefix));
+            let numbered = line.split_once(". ").or_else(|| line.split_once(") "))
+                .filter(|(n, _)| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
                 .map(|(_, body)| body);
-            let content = bullet
-                .or(numbered)
-                .unwrap_or(line)
-                .trim_start_matches('#')
-                .trim()
-                .trim_matches('*')
-                .trim_matches('_')
-                .trim();
+            let heading_text = if heading {
+                let text = line[hash..].trim();
+                let end = text.trim_end_matches('#');
+                if end.len() < text.len() && end.ends_with(char::is_whitespace) { end.trim_end() }
+                else { text }
+            } else { line };
+            let content = bullet.or(numbered).unwrap_or(heading_text).trim()
+                .trim_matches('*').trim_matches('_').trim();
             let (label, value) = content.split_once(':').map_or((content, ""), |(k, v)| {
                 (k, v.trim().trim_start_matches("**").trim())
             });
@@ -172,7 +179,7 @@ impl PatchRadar {
             if heading
                 || (bullet.is_none()
                     && numbered.is_none()
-                    && (line.ends_with(':') || line.ends_with(":**")))
+                    && (line.starts_with("**") && line.ends_with(":**")))
             {
                 section = None;
             } else if let Some(group) = section
@@ -676,6 +683,15 @@ fn select(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn radar_keeps_hash_labels_and_ignores_code_and_nested_bullets() {
+        let notes = "## Cidades ##\n- #1: Orla\n    - código de exemplo\n````md\n```\n## Missões\n- exemplo\n````\n- Porto\n## Missões\n1) Rota do Farol";
+        let radar = PatchRadar::from_release_notes(Some(notes), 10);
+        assert_eq!(radar.city_changes, ["#1: Orla", "Porto"]);
+        assert_eq!(radar.mission_changes, ["Rota do Farol"]);
+        assert_eq!(radar.notes.as_deref(), Some(notes));
+    }
 
     #[test]
     fn patch_radar_only_groups_explicit_notes() {
