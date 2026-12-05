@@ -81,6 +81,9 @@ struct Model {
     launcher_lock: Arc<install::LauncherLock>,
     prefs: Preferences,
     next_check: Instant,
+    release_failures: u32,
+    last_catalog: Option<Instant>,
+    rate_limited_until: Option<Instant>,
     next_activation_probe: Instant,
     profile_error: Option<String>,
     next_progress_paint: Instant,
@@ -506,7 +509,8 @@ impl Model {
     }
 
     fn check(&mut self, events: mpsc::Sender<Notification>) {
-        if self.busy != Busy::Idle {
+        if self.busy != Busy::Idle
+            || self.rate_limited_until.is_some_and(|until| Instant::now() < until) {
             return;
         }
         self.busy = Busy::Checking;
@@ -544,12 +548,21 @@ impl Model {
         let cancel = Arc::clone(&self.cancel);
         let folder = self.folder.clone();
         let rate = self.prefs.download_rate.min(10240);
+        let stale = matches!(self.release_diagnostic, Some(ReleaseDiagnostic::CheckFailed(_)));
+        let beta = self.prefs.beta;
         std::thread::spawn(move || {
-            let result = release::download_client().and_then(|c| {
+            let result = (|| -> Result<_> {
+                if stale {
+                    let checked = release::check(&release::client()?, beta)?
+                        .context("não consegui revalidar o pacote do catálogo anterior")?;
+                    anyhow::ensure!(checked.asset_id == candidate.asset_id && checked.sha256 == candidate.sha256,
+                        "o catálogo mudou; consulte as releases antes de instalar");
+                }
+                let c = release::download_client()?;
                 install::prepare(&folder, &c, &candidate, &cancel, rate, |p, s| {
                     let _ = events.send(Notification::Progress(p, s));
                 })
-            });
+            })();
             let _ = events.send(Notification::Prepared(result));
         });
     }
@@ -616,8 +629,13 @@ impl Model {
             Notification::Checked(result) => {
                 self.busy = Busy::Idle;
                 self.release_diagnostic = None;
-                self.remote = None;
-                self.radar = None;
+                if result.is_ok() {
+                    self.release_failures = 0;
+                    self.rate_limited_until = None;
+                    self.last_catalog = Some(Instant::now());
+                    self.remote = None;
+                    self.radar = None;
+                }
                 use ReleaseAvailability::*;
                 let diagnostic = match result {
                     Ok(Available(data)) => {
@@ -649,7 +667,23 @@ impl Model {
                     }
                     Err(err) => {
                         self.report_stage = reports::Stage::Check;
-                        Some(ReleaseDiagnostic::CheckFailed(format!("{err:#}")))
+                        self.release_failures = self.release_failures.saturating_add(1);
+                        let now = Instant::now();
+                        let retry = Duration::from_secs((15u64 << (self.release_failures - 1).min(6)).min(600));
+                        let limited = release::rate_limit_wait(&err);
+                        self.rate_limited_until = limited.map(|wait| now + wait);
+                        self.next_check = now + limited.unwrap_or(retry);
+                        let retained = self.last_catalog.is_some_and(|at| at.elapsed() <= Duration::from_secs(30 * 60))
+                            && self.remote.is_some();
+                        if !retained {
+                            self.remote = None;
+                            self.radar = None;
+                        }
+                        Some(ReleaseDiagnostic::CheckFailed(if retained {
+                            format!("catálogo anterior desatualizado; confirme online antes de instalar. {err:#}")
+                        } else {
+                            format!("{err:#}")
+                        }))
                     }
                 };
                 if let Some(d) = &diagnostic {
@@ -846,6 +880,7 @@ impl Model {
         }
         if self.prefs.auto
             && self.active.is_some()
+            && !matches!(self.release_diagnostic, Some(ReleaseDiagnostic::CheckFailed(_)))
             && self.newer()
             && self.busy == Busy::Idle
             && self.profile_error.is_none()
@@ -1439,6 +1474,9 @@ fn main() -> Result<()> {
         launcher_lock,
         prefs,
         next_check: Instant::now(),
+        release_failures: 0,
+        last_catalog: None,
+        rate_limited_until: None,
         next_activation_probe: Instant::now(),
         next_progress_paint: Instant::now(),
         profile_error: None,

@@ -428,8 +428,37 @@ fn archive_for(name: &str, platform: Platform) -> Option<Archive> {
     linux.then_some(Archive::LinuxTarGz)
 }
 
+#[derive(Debug)]
+struct ReleaseRateLimit(Duration);
+
+impl std::fmt::Display for ReleaseRateLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "limite de consultas do GitHub; nova tentativa em {} s", self.0.as_secs())
+    }
+}
+
+impl std::error::Error for ReleaseRateLimit {}
+
+pub fn rate_limit_wait(error: &anyhow::Error) -> Option<Duration> {
+    error.downcast_ref::<ReleaseRateLimit>().map(|limited| limited.0)
+}
+
 fn read_small(client: &Client, url: &str, limit: usize) -> Result<Vec<u8>> {
-    let response = client.get(url).send()?.error_for_status()?;
+    let response = client.get(url).send()?;
+    let headers = response.headers();
+    let seconds = |name: &str| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
+    if response.status().as_u16() == 429
+        || (response.status().as_u16() == 403
+            && (seconds("x-ratelimit-remaining") == Some(0) || seconds("retry-after").is_some()))
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let wait = seconds("retry-after")
+            .or_else(|| seconds("x-ratelimit-reset").map(|reset| reset.saturating_sub(now)))
+            .unwrap_or(600).saturating_add(1).clamp(30, 86_400);
+        return Err(ReleaseRateLimit(Duration::from_secs(wait)).into());
+    }
+    let response = response.error_for_status()?;
     let mut output = Vec::new();
     response.take((limit + 1) as u64).read_to_end(&mut output)?;
     ensure!(output.len() <= limit, "resposta acima do limite");
