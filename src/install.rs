@@ -30,10 +30,35 @@ pub struct Installed {
 fn paths_for(root: &Path) -> Result<()> {
     fs::create_dir_all(root.join("versions"))?;
     fs::create_dir_all(root.join("active"))?;
+    sync_dir(root)?;
     Ok(())
 }
 
-pub fn lock(root: &Path) -> Result<File> {
+pub struct LauncherLock {
+    root: PathBuf,
+    _file: File,
+}
+
+pub struct ProfileLease {
+    root: PathBuf,
+    _file: File,
+}
+
+impl Drop for LauncherLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self._file);
+    }
+}
+
+impl Drop for ProfileLease {
+    fn drop(&mut self) {
+        // On Unix a fork briefly shares the open file description before exec.
+        // Release explicitly rather than waiting for the last inherited fd.
+        let _ = FileExt::unlock(&self._file);
+    }
+}
+
+pub fn lock(root: &Path) -> Result<LauncherLock> {
     paths_for(root)?;
     let f = OpenOptions::new()
         .read(true)
@@ -43,7 +68,10 @@ pub fn lock(root: &Path) -> Result<File> {
         .open(root.join("launcher.lock"))?;
     FileExt::try_lock_exclusive(&f).context("já existe outro launcher usando essa instalação")?;
     clean_staging(root);
-    Ok(f)
+    Ok(LauncherLock {
+        root: root.to_owned(),
+        _file: f,
+    })
 }
 
 /// Only scan our interrupted staging directories, under the process lock.
@@ -112,7 +140,7 @@ pub fn game_in_use(root: &Path) -> bool {
     probe_game_profile(root).unwrap_or(true)
 }
 
-pub fn lease_profile(root: &Path) -> Result<File> {
+pub fn lease_profile(root: &Path) -> Result<ProfileLease> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -120,7 +148,10 @@ pub fn lease_profile(root: &Path) -> Result<File> {
         .truncate(false)
         .open(root.join("game.lock"))?;
     FileExt::try_lock_exclusive(&file).context("o perfil está em uso")?;
-    Ok(file)
+    Ok(ProfileLease {
+        root: root.to_owned(),
+        _file: file,
+    })
 }
 
 pub fn default_root() -> PathBuf {
@@ -322,7 +353,77 @@ fn next_id(root: &Path) -> Result<u128> {
     ))
 }
 
-fn activate(root: &Path, v: &Installed, id: u128) -> Result<()> {
+#[cfg(unix)]
+fn sync_dir(path: &Path) -> Result<()> {
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn sync_dir(_path: &Path) -> Result<()> {
+    // Directory handles have no portable FlushFileBuffers contract. Windows
+    // uses write-through publication for both the payload and active marker.
+    Ok(())
+}
+
+fn sync_tree_dirs(root: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                sync_tree_dirs(&entry.path())?;
+            }
+        }
+        sync_dir(root)?;
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn rename_write_through(from: &Path, to: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    // Canonicalize the existing parent, not the not-yet-published name, so
+    // standard-library verbatim paths preserve long Windows install paths.
+    let from = fs::canonicalize(from)?;
+    let parent = fs::canonicalize(to.parent().context("pasta de destino inválida")?)?;
+    let to = parent.join(to.file_name().context("nome de destino inválido")?);
+    let src = wide(&from);
+    let dst = wide(&to);
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    // Neither replace nor cross-volume copy is allowed.
+    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+fn publish_marker(tmp: NamedTempFile, target: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        // Close the data handle and keep the temporary filename until rename.
+        let path = tmp.into_temp_path();
+        rename_write_through(&path, target)?;
+    }
+    #[cfg(not(windows))]
+    tmp.persist_noclobber(target)?;
+    Ok(())
+}
+
+fn activate(root: &Path, v: &Installed, id: u128) -> Result<bool> {
     ensure!(
         valid_unity_player(&executable_path(root, v)?),
         "instalação incompleta"
@@ -331,8 +432,9 @@ fn activate(root: &Path, v: &Installed, id: u128) -> Result<()> {
     let mut tmp = NamedTempFile::new_in(&active)?;
     serde_json::to_writer(&mut tmp, v)?;
     tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(active.join(format!("{id:039}.json")))?;
-    Ok(())
+    publish_marker(tmp, &active.join(format!("{id:039}.json")))?;
+    // Publication is irreversible, but cleanup must wait for durable publication.
+    Ok(sync_dir(&active).is_ok())
 }
 
 /// Retain the active installation and one usable rollback. Only collected paths
@@ -704,6 +806,42 @@ impl PreparedInstall {
     /// Switch the active marker while the caller holds the profile lease.
     /// Callers must also check for launcher-managed children from older builds.
     pub fn activate(self, root: &Path, cancel: &AtomicBool) -> Result<Installed> {
+        self.activate_with_commit(root, cancel, || !cancel.load(Ordering::Relaxed))
+    }
+
+    /// The UI may coordinate a cancellation/commit transition atomically.
+    pub fn activate_with_commit(
+        self,
+        root: &Path,
+        cancel: &AtomicBool,
+        begin_commit: impl FnOnce() -> bool,
+    ) -> Result<Installed> {
+        self.activate_inner(root, cancel, begin_commit, false)
+    }
+
+    /// Apply a verified update and prune only while both desktop locks are held.
+    pub fn activate_with_commit_and_retention(
+        self,
+        root: &Path,
+        cancel: &AtomicBool,
+        begin_commit: impl FnOnce() -> bool,
+        launcher: &LauncherLock,
+        profile: &ProfileLease,
+    ) -> Result<Installed> {
+        ensure!(
+            launcher.root == root && profile.root == root,
+            "travas de outra instalação"
+        );
+        self.activate_inner(root, cancel, begin_commit, true)
+    }
+
+    fn activate_inner(
+        self,
+        root: &Path,
+        cancel: &AtomicBool,
+        begin_commit: impl FnOnce() -> bool,
+        retain_only_active_and_rollback: bool,
+    ) -> Result<Installed> {
         ensure!(
             self.root == root,
             "a atualização pertence a outra instalação"
@@ -712,7 +850,16 @@ impl PreparedInstall {
         let id = next_id(root)?;
         let directory = format!("{}-{id:039}", self.asset_id);
         let destination = root.join("versions").join(&directory);
-        fs::rename(self.stage.path().join("payload"), &destination)?;
+        let payload = self.stage.path().join("payload");
+        sync_tree_dirs(&payload)?;
+        ensure!(begin_commit(), "instalação cancelada");
+        #[cfg(windows)]
+        rename_write_through(&payload, &destination)?;
+        #[cfg(not(windows))]
+        fs::rename(&payload, &destination)?;
+        // A visible pointer is never written before the payload's directory entry.
+        sync_dir(&root.join("versions"))?;
+        sync_dir(self.stage.path())?;
         let installed = Installed {
             tag: self.tag,
             asset_id: self.asset_id,
@@ -720,11 +867,20 @@ impl PreparedInstall {
             executable: self.executable,
             published: self.published,
         };
-        if let Err(err) = activate(root, &installed, id) {
-            let _ = fs::remove_dir_all(destination);
-            return Err(err);
+        match activate(root, &installed, id) {
+            Ok(true) if retain_only_active_and_rollback => prune_completed(root),
+            Ok(_) => {
+                // Preserve previous payloads if permission to prune was not
+                // proven, or sync failed after the active pointer became visible.
+            }
+            Err(err) => {
+                // A failed publication cannot remove the active payload.
+                if !root.join("active").join(format!("{id:039}.json")).exists() {
+                    let _ = fs::remove_dir_all(destination);
+                }
+                return Err(err);
+            }
         }
-        prune_completed(root);
         Ok(installed)
     }
 }
@@ -810,10 +966,22 @@ mod tests {
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     #[test]
+    fn marker_publication_preserves_existing_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("active.json");
+        fs::write(&target, b"previous").unwrap();
+        let mut tmp = NamedTempFile::new_in(root.path()).unwrap();
+        tmp.write_all(b"replacement").unwrap();
+        assert!(publish_marker(tmp, &target).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"previous");
+    }
+
+    #[test]
     fn retention_keeps_active_rollback_and_foreign_dirs() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
-        paths_for(root).unwrap();
+        let _launcher = lock(root).unwrap();
+        let _profile = lease_profile(root).unwrap();
         for (id, asset) in [(1, 1), (2, 2), (3, 3), (4, 3)] {
             let name = format!("{asset}-{id:039}");
             let base = root.join("versions").join(&name);
