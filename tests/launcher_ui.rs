@@ -110,7 +110,12 @@ fn native_views_render_and_route_actions() {
         assert_eq!(ui.get_page(), page);
         render(&window, 1120, 740, &format!("04-aba-{page}"));
         if page == 3 {
-            click(&ui, 310.0, 306.0);
+            // A pad-selected action also becomes the real Slint keyboard focus.
+            ui.set_pad_focus("update-refresh".into());
+            slint::platform::update_timers_and_animations();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+            ui.set_pad_focus("".into());
             assert_eq!(launched.get(), 13);
         }
     }
@@ -129,6 +134,21 @@ fn native_views_render_and_route_actions() {
         113,
         "the home release button opens the release"
     );
+    let cancel_count = Rc::new(Cell::new(0));
+    let cancel = cancel_count.clone();
+    ui.on_cancel_transfer(move || cancel.set(cancel.get() + 1));
+    ui.set_busy(true);
+    ui.set_download_running(true);
+    ui.set_can_cancel_transfer(true);
+    click(&ui, 685.0, 535.0);
+    assert_eq!(cancel_count.get(), 1);
+    ui.set_can_cancel_transfer(false);
+    ui.set_committing_transfer(true);
+    click(&ui, 685.0, 535.0);
+    assert_eq!(cancel_count.get(), 1, "commit cannot be cancelled");
+    ui.set_committing_transfer(false);
+    ui.set_download_running(false);
+    ui.set_busy(false);
     ui.set_recovery_message("Falha ao iniciar o jogo.".into());
     ui.set_can_rollback(true);
     click(&ui, 685.0, 535.0);
@@ -137,4 +157,15 @@ fn native_views_render_and_route_actions() {
         3,
         "recovery opens Downloads, not a destructive action"
     );
+    ui.set_status_text("Uma mensagem de diagnóstico muito longa que precisa quebrar linhas. ".repeat(12).into());
+    for (width, height, scale) in [(930, 795, 1.5), (1180, 1040, 2.0)] {
+        ui.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
+        window.set_size(PhysicalSize::new(width, height));
+        render(&window, width as usize, height as usize, &format!("07-update-{}dpi", (scale * 100.0) as u32));
+        // Scroll detached panels without activating an unrelated action.
+        ui.set_pad_scroll_direction(1);
+        ui.set_pad_scroll_sequence(ui.get_pad_scroll_sequence().wrapping_add(1));
+        ui.set_pad_focus("update-rollback".into());
+        slint::platform::update_timers_and_animations();
+    }
 }
