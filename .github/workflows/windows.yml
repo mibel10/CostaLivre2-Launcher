@@ -32,7 +32,10 @@ jobs:
         run: cargo test --release --locked --lib gamepad::tests -- --test-threads=1 --nocapture
       - name: Compilar launcher nativo
         run: cargo build --release --locked
-      - name: Testar consulta ao repo de downloads
+      - name: Testar interface Slint sem janela
+        run: cargo test --release --locked --test launcher_ui
+      - name: Testar consulta ao repo de downloads (sonda externa)
+        continue-on-error: true
         shell: pwsh
         run: |
           cargo run --release --locked -- --check-release

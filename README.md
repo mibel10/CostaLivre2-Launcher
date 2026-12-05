@@ -1,20 +1,27 @@
 # Costa Livre 2 Launcher
 
-Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher não precisa de navegador embutido, WebView2 ou Unity para iniciar. A interface usa ilustração vetorial própria inspirada na orla de Santa Luz.
+Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher não precisa de navegador embutido, WebView2 ou Unity para iniciar. A interface nativa usa arte conceitual ilustrativa de Santa Luz, Calado e Antutu City, incorporada ao executável; as imagens não são capturas do jogo.
 
 ## O que já faz
 
-- Abas **Início**, **Novidades**, **Amigos**, **Downloads** e **Configurações**.
+- Abas **Início**, **Novidades**, **Amigos**, **Downloads**, **Configurações** e **Reportar bug**.
 - Consulta automaticamente ao abrir e a cada 10 minutos enquanto está aberto. O botão **Buscar update** faz uma consulta manual.
 - Instala, atualiza e abre a build da plataforma atual. Atualização automática é opcional; a primeira instalação sempre exige clicar em **Instalar**. Uma versão mais antiga só entra por ação explícita de voltar.
 - Mostra progresso, cancela transferências, pode reinstalar a release disponível e volta para a instalação anterior. Baixa o pacote completo, não usa atualizações diferenciais e não retoma um download interrompido.
 - Instala em `%LOCALAPPDATA%\CostaLivre2Launcher` no Windows e `$XDG_DATA_HOME/costa-livre-2-launcher` no Linux (normalmente `~/.local/share/costa-livre-2-launcher`). Cada instalação usa uma pasta diferente e só se torna ativa depois da verificação e extração. Não move nem altera os saves do Unity, nem apaga as versões anteriores automaticamente.
 - **Amigos** mostra a lista e a presença reais do Unity Friends usando uma build compatível do jogo. A V1 atualiza o jogo, não o próprio launcher.
 
+## Radar, modo leve e recuperação
+
+- Em **Novidades**, o Radar do Patch mostra o tamanho do pacote para seu sistema e as notas da release oficial. Para categorizar as mudanças, use cabeçalhos Markdown `## Cidades` e `## Missões` com listas. Quando elas não aparecem nas notas, o Radar informa que não há detalhes, sem presumir que nada mudou.
+- Em **Configurações**, o **Modo leve** solicita uma janela de 960 × 540 ao abrir o jogo, sem escrever nos saves. Ajustes internos de gráficos dependem de uma build do jogo compatível com a opção do launcher.
+- Após uma falha detectada ao abrir (ou um encerramento com código de erro), **Recuperar** abre Downloads se houver versão anterior. A restauração exige confirmação, copia os saves locais conhecidos e pausa o auto-update. A versão anterior pode não ler saves mais novos; não há restauração automática.
+- Opcionalmente, baixe a atualização em segundo plano enquanto joga a versão instalada. O pacote é validado e preparado em uma pasta separada; a troca só ocorre quando o jogo fecha. Fechar o launcher cancela a transferência. Escolha entre sem limite, 2, 5 ou 10 MiB/s antes de iniciar o download.
+
 ## Temas, controle, alertas e suporte
 
 - Em **Configurações**, escolha o fundo **Santa Luz**, **Calado** ou **Antutu City**. O launcher salva a escolha.
-- Controle: **LB/RB** trocam de aba; **direcional** escolhe uma ação; **A** executa; **B** volta ao início. As dicas aparecem no painel esquerdo. Teclado e mouse continuam disponíveis; o launcher ignora o controle enquanto está fora de foco.
+- Controle: **LB/RB** trocam de aba; **direcional** escolhe uma ação; **A** executa; **B** volta ao início. As dicas aparecem na barra inferior. Teclado e mouse continuam disponíveis; o launcher ignora o controle enquanto está fora de foco.
 - Ative **Avisar na área de trabalho sobre novos convites** se quiser pop-ups. O launcher só recebe convites reais quando o jogo e o launcher estão abertos e conectados a Amigos. O contador interno continua funcionando se as notificações do sistema estiverem desabilitadas. A primeira sincronização é usada como referência, não como convite novo.
 - **Reportar bug** gera um rascunho editável com a versão do launcher, versão do jogo, sistema e última etapa com erro. O modelo não inclui logs, caminhos, nomes de usuário, áudio, chaves nem tokens. Você pode copiar, salvar localmente e, se tiver acesso ao repositório, abrir o formulário do GitHub e postar manualmente. O launcher não envia o texto.
 

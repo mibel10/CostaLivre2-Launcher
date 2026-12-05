@@ -26,6 +26,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod low_profile;
+
 slint::include_modules!();
 
 #[derive(Default, Deserialize, Serialize)]
@@ -36,6 +38,12 @@ struct Preferences {
     invite_notifications: bool,
     #[serde(default)]
     city: u8,
+    #[serde(default)]
+    low_profile: bool,
+    #[serde(default)]
+    background_downloads: bool,
+    #[serde(default)]
+    download_rate: u64,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Busy {
@@ -49,10 +57,14 @@ struct Model {
     platform: Platform,
     active: Option<Installed>,
     remote: Option<Candidate>,
+    radar: Option<release::PatchRadar>,
+    prepared: Option<install::PreparedInstall>,
+    recovery: Option<String>,
     busy: Busy,
     message: String,
     progress: f32,
     child: Option<Child>,
+    launched_at: Option<Instant>,
     cancel: Arc<AtomicBool>,
     prefs: Preferences,
     next_check: Instant,
@@ -73,9 +85,9 @@ struct Model {
 }
 
 enum Notification {
-    Checked(Result<Option<Candidate>>),
+    Checked(Result<Option<release::ReleaseWithRadar>>),
     Progress(f32, String),
-    Installed(Result<Installed>),
+    Prepared(Result<install::PreparedInstall>),
     Friends(Result<costa_livre_launcher::social::Snapshot>),
 }
 
@@ -114,7 +126,9 @@ impl Model {
         let has_game = self.active_complete();
         let downloading = self.busy == Busy::Downloading;
         let running = self.game_running();
-        let action = if running {
+        let can_background_update =
+            running && has_game && self.newer() && self.prefs.background_downloads;
+        let action = if running && !can_background_update {
             "Jogo aberto"
         } else if downloading {
             "Instalando…"
@@ -133,12 +147,23 @@ impl Model {
         };
         ui.set_action_text(action.into());
         ui.set_action_enabled(
-            !running
+            (!running || can_background_update)
                 && !downloading
                 && !self.friends_loading
                 && (has_game || self.remote.is_some() && self.busy == Busy::Idle),
         );
         ui.set_has_game(has_game && !running && !self.friends_loading);
+        ui.set_can_play_installed(
+            has_game
+                && !running
+                && !self.friends_loading
+                && (!downloading || self.prefs.background_downloads),
+        );
+        ui.set_recovery_message(self.recovery.as_deref().unwrap_or_default().into());
+        ui.set_confirm_recovery(
+            self.rollback_until
+                .is_some_and(|(_, until)| Instant::now() < until),
+        );
         ui.set_busy(self.busy != Busy::Idle);
         ui.set_download_running(downloading);
         ui.set_can_repair(
@@ -182,16 +207,53 @@ impl Model {
                 "Não verificado"
             });
         ui.set_available_text(visible.into());
-        let info = match &self.remote {
-            Some(r) => format!("{} · Pacote {} de {:.0} MB. As notas completas ficam na página de releases.", r.tag, self.platform.name(), r.size as f64 / 1e6),
-            None if self.no_release => "Não há pacote para este sistema no canal escolhido. As notas oficiais ficam no GitHub.".into(),
-            None => "Veja as notícias e notas dos lançamentos oficiais do Costa Livre 2.".into(),
+        let info = self
+            .radar
+            .as_ref()
+            .and_then(|r| r.notes.as_deref())
+            .unwrap_or(if self.no_release {
+                "Não há pacote para este sistema no canal escolhido."
+            } else if self.remote.is_some() {
+                "A release não publicou notas."
+            } else {
+                "Assim que uma release compatível for encontrada, as notas aparecem aqui."
+            });
+        let grouped = |rows: Option<&Vec<String>>, fallback: &str| -> String {
+            rows.filter(|rows| !rows.is_empty())
+                .map(|rows| {
+                    rows.iter()
+                        .map(|row| format!("• {row}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_else(|| fallback.to_owned())
         };
         ui.set_release_notes(info.into());
+        ui.set_radar_size(
+            self.radar
+                .as_ref()
+                .map(|r| r.download_size_label())
+                .unwrap_or_else(|| "Não disponível".into())
+                .into(),
+        );
+        ui.set_radar_cities(
+            grouped(
+                self.radar.as_ref().map(|r| &r.city_changes),
+                "Nenhuma cidade detalhada nas notas.",
+            )
+            .into(),
+        );
+        ui.set_radar_missions(
+            grouped(
+                self.radar.as_ref().map(|r| &r.mission_changes),
+                "Nenhuma missão detalhada nas notas.",
+            )
+            .into(),
+        );
     }
 
     fn refresh_friends(&mut self, sender: mpsc::Sender<Notification>, allow_helper: bool) {
-        if self.friends_loading || self.busy == Busy::Downloading {
+        if self.friends_loading || (self.busy == Busy::Downloading && !self.game_running()) {
             return;
         }
         self.friends_loading = true;
@@ -239,11 +301,16 @@ impl Model {
             .into(),
         );
         ui.set_social_loading(self.friends_loading);
-        ui.set_social_sync_enabled(!self.friends_loading && self.busy != Busy::Downloading);
+        ui.set_social_sync_enabled(
+            !self.friends_loading && (self.busy != Busy::Downloading || self.game_running()),
+        );
     }
 
     fn play(&mut self) {
-        if self.game_running() || self.busy == Busy::Downloading || self.friends_loading {
+        if self.game_running()
+            || (self.busy == Busy::Downloading && !self.prefs.background_downloads)
+            || self.friends_loading
+        {
             return;
         }
         if install::game_in_use(&self.folder) {
@@ -251,14 +318,22 @@ impl Model {
             return;
         }
         if let Some(v) = &self.active {
-            match install::launch(&self.folder, v) {
+            let args = low_profile::LowProfile::from_enabled(self.prefs.low_profile).command_args();
+            match install::launch_with_args(&self.folder, v, args) {
                 Ok(child) => {
                     self.child = Some(child);
-                    self.message = "Jogo aberto.".into();
+                    self.launched_at = Some(Instant::now());
+                    self.recovery = None;
+                    if self.busy != Busy::Downloading {
+                        self.message = "Jogo aberto.".into();
+                    }
                 }
                 Err(err) => {
                     self.report_stage = reports::Stage::Start;
-                    self.message = format!("Não consegui abrir: {err}");
+                    self.recovery = Some(format!("Não consegui abrir {}: {err:#}", v.tag));
+                    if self.busy != Busy::Downloading {
+                        self.message = self.recovery.clone().unwrap_or_default();
+                    }
                 }
             }
         }
@@ -273,16 +348,18 @@ impl Model {
         self.message = "Consultando releases oficiais…".into();
         let beta = self.prefs.beta;
         std::thread::spawn(move || {
-            let result = release::client().and_then(|c| release::check(&c, beta));
+            let result = release::client().and_then(|c| release::check_with_radar(&c, beta));
             let _ = events.send(Notification::Checked(result));
         });
     }
 
     fn start_install(&mut self, events: mpsc::Sender<Notification>) {
+        let may_download_while_playing =
+            self.prefs.background_downloads && self.active_complete() && self.newer();
         if self.busy != Busy::Idle
-            || self.game_running()
             || self.friends_loading
-            || install::game_in_use(&self.folder)
+            || (!may_download_while_playing
+                && (self.game_running() || install::game_in_use(&self.folder)))
         {
             return;
         }
@@ -295,13 +372,14 @@ impl Model {
         self.cancel.store(false, Ordering::Relaxed);
         let cancel = Arc::clone(&self.cancel);
         let folder = self.folder.clone();
+        let rate = self.prefs.download_rate.min(10240);
         std::thread::spawn(move || {
             let result = release::download_client().and_then(|c| {
-                install::install(&folder, &c, &candidate, &cancel, |p, s| {
+                install::prepare(&folder, &c, &candidate, &cancel, rate, |p, s| {
                     let _ = events.send(Notification::Progress(p, s));
                 })
             });
-            let _ = events.send(Notification::Installed(result));
+            let _ = events.send(Notification::Prepared(result));
         });
     }
 
@@ -357,14 +435,16 @@ impl Model {
                 self.no_release = false;
                 match result {
                     Ok(remote) => {
-                        if let Some(id) = remote.as_ref().map(|r| r.asset_id) {
+                        let (candidate, radar) = remote.map(|r| (r.candidate, r.radar)).unzip();
+                        self.radar = radar;
+                        if let Some(id) = candidate.as_ref().map(|r| r.asset_id) {
                             if self.install_retry_asset != Some(id) {
                                 self.install_retry_count = 0;
                                 self.install_retry_at = Instant::now();
                                 self.install_retry_asset = Some(id);
                             }
                         }
-                        self.remote = remote;
+                        self.remote = candidate;
                         self.no_release = self.remote.is_none();
                         self.message = if self.no_release {
                             format!(
@@ -379,60 +459,118 @@ impl Model {
                     }
                     Err(err) => {
                         self.remote = None;
+                        self.radar = None;
                         self.report_stage = reports::Stage::Check;
                         self.message = format!("Não consegui verificar as releases: {err:#}");
                     }
                 }
             }
-            Notification::Installed(result) => {
-                self.busy = Busy::Idle;
-                match result {
-                    Ok(active) => {
-                        self.message = format!("{} instalada. Bora jogar.", active.tag);
-                        self.active = Some(active);
-                        self.install_retry_count = 0;
-                        self.progress = 1.0;
-                    }
-                    Err(err) => {
-                        if !self.cancel.load(Ordering::Relaxed) {
-                            self.report_stage = reports::Stage::Install;
-                        }
-                        self.message = if self.cancel.load(Ordering::Relaxed) {
-                            "Download cancelado.".into()
-                        } else {
-                            format!("Instalação não aplicada: {err:#}")
-                        };
-                        if self.active.is_some() {
-                            self.message.push_str(" A versão instalada foi preservada.");
-                        }
-                        self.progress = 0.0;
-                        if self.cancel.load(Ordering::Relaxed) {
-                            self.auto_declined = self.remote.as_ref().map(|r| r.asset_id);
-                        } else {
-                            self.install_retry_count = self.install_retry_count.saturating_add(1);
-                            self.install_retry_at = Instant::now()
-                                + Duration::from_secs(
-                                    120 * u64::from(self.install_retry_count.min(5)),
-                                );
-                        }
-                    }
+            Notification::Prepared(result) => match result {
+                Ok(prepared) => {
+                    self.prepared = Some(prepared);
+                    self.message = if self.game_running() {
+                        "Pacote verificado. Feche o jogo para aplicar a atualização.".into()
+                    } else {
+                        "Pacote verificado. Preparando ativação…".into()
+                    };
+                }
+                Err(err) => self.finish_install(Err(err)),
+            },
+        }
+    }
+
+    fn finish_install(&mut self, result: Result<Installed>) {
+        self.busy = Busy::Idle;
+        match result {
+            Ok(active) => {
+                self.message = format!("{} instalada. Bora jogar.", active.tag);
+                self.active = Some(active);
+                self.recovery = None;
+                self.install_retry_count = 0;
+                self.progress = 1.0;
+            }
+            Err(err) => {
+                let cancelled = self.cancel.load(Ordering::Relaxed);
+                if !cancelled {
+                    self.report_stage = reports::Stage::Install;
+                }
+                self.message = if cancelled {
+                    "Download cancelado.".into()
+                } else {
+                    format!("Instalação não aplicada: {err:#}")
+                };
+                if self.active.is_some() {
+                    self.message.push_str(" A versão instalada foi preservada.");
+                }
+                self.progress = 0.0;
+                if cancelled {
+                    self.auto_declined = self.remote.as_ref().map(|r| r.asset_id);
+                } else {
+                    self.install_retry_count = self.install_retry_count.saturating_add(1);
+                    self.install_retry_at = Instant::now()
+                        + Duration::from_secs(120 * u64::from(self.install_retry_count.min(5)));
                 }
             }
         }
     }
 
     fn tick(&mut self, tx: &mpsc::Sender<Notification>) -> bool {
-        let game_closed = self
+        let exit_status = self
             .child
             .as_mut()
-            .is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_some()));
-        if game_closed {
+            .and_then(|child| child.try_wait().ok().flatten());
+        let game_closed = exit_status.is_some();
+        if let Some(status) = exit_status {
+            let shortly_after_start = self
+                .launched_at
+                .take()
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
             self.child = None;
             self.invite_tracker = invites::InviteTracker::default();
             self.friends = None;
             self.friends_status =
                 "Jogo fechado. Clique em Sincronizar para consultar a lista.".into();
-            self.message = "Jogo fechado.".into();
+            if !status.success() {
+                self.report_stage = reports::Stage::Start;
+                let stage = if shortly_after_start {
+                    "Falha ao iniciar o jogo"
+                } else {
+                    "O jogo fechou com erro"
+                };
+                self.recovery = Some(format!("{stage} ({status})."));
+            }
+            if self.busy != Busy::Downloading {
+                self.message = self
+                    .recovery
+                    .clone()
+                    .unwrap_or_else(|| "Jogo fechado.".into());
+            }
+        }
+        if self.prepared.is_some() {
+            if self.cancel.load(Ordering::Relaxed) {
+                self.prepared.take();
+                self.finish_install(Err(anyhow::anyhow!("cancelado antes da ativação")));
+                return true;
+            }
+            if !self.game_running()
+                && !self.friends_loading
+                && let Ok(_profile) = install::lease_profile(&self.folder)
+            {
+                let prepared = self.prepared.take().expect("verificado acima");
+                let result = prepared.activate(&self.folder, &self.cancel);
+                self.finish_install(result);
+                return true;
+            }
+        }
+        if self
+            .rollback_until
+            .is_some_and(|(_, until)| Instant::now() >= until)
+        {
+            self.rollback_until = None;
+            if self.busy == Busy::Idle {
+                self.message = "A confirmação expirou. Nenhuma versão foi trocada.".into();
+            }
+            return true;
         }
         if self.busy == Busy::Idle && Instant::now() >= self.next_check {
             self.check(tx.clone());
@@ -442,7 +580,7 @@ impl Model {
             && self.active.is_some()
             && self.newer()
             && self.busy == Busy::Idle
-            && !self.game_running()
+            && (!self.game_running() || self.prefs.background_downloads)
             && !self.friends_loading
             && self.install_retry_count < 3
             && Instant::now() >= self.install_retry_at
@@ -559,6 +697,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                         m.message.push_str(&format!(" Backup dos saves locais: {}.", path.display()));
                     }
                     m.active = Some(v);
+                    m.recovery = None;
                     m.prefs.auto = false;
                     if let Some(ui) = w.upgrade() {
                         ui.set_auto_update(false);
@@ -602,6 +741,9 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                 m.prefs.invite_notifications = ui.get_invite_notifications();
                 m.prefs.beta = ui.get_beta();
                 m.prefs.auto = ui.get_auto_update();
+                m.prefs.low_profile = ui.get_low_profile();
+                m.prefs.background_downloads = ui.get_background_downloads();
+                m.prefs.download_rate = ui.get_download_rate().clamp(0, 10240) as u64;
                 if let Err(e) = write_preferences(&m.folder, &m.prefs) {
                     m.message = format!("Não consegui salvar as preferências: {e}.");
                 } else if update_changed && m.busy == Busy::Idle {
@@ -609,6 +751,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                     m.install_retry_count = 0;
                     m.install_retry_at = Instant::now();
                     m.remote = None;
+                    m.radar = None;
                     m.check(tx.clone());
                 }
                 m.paint(&ui);
@@ -674,7 +817,8 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                     "https://github.com/mibel10/CostaLivre2-Launcher/issues/new",
                 ) {
                     Ok(_) => {
-                        "Link solicitado. Só colaboradores têm acesso ao GitHub privado. Nada foi enviado.".into()
+                        "Link solicitado. Revise e envie manualmente se quiser. Nada foi enviado."
+                            .into()
                     }
                     Err(e) => format!("Não consegui abrir o GitHub: {e}."),
                 };
@@ -731,20 +875,26 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             if ui.get_action_enabled() {
                 a.push((primary_action_id(ui), Launcher::invoke_primary));
             }
-            if ui.get_has_game() && ui.get_action_text() != "Jogar" && !ui.get_download_running() {
+            if ui.get_can_play_installed() && ui.get_action_text() != "Jogar" {
                 a.push(("Jogar instalada", Launcher::invoke_play_installed));
             }
             if ui.get_download_running() {
                 a.push(("Cancelar download", Launcher::invoke_cancel_transfer));
+            } else if ui.get_recovery_message() != "" && ui.get_can_rollback() {
+                a.push(("Recuperar instalação", |w| w.set_page(3)));
             } else if !ui.get_busy() {
                 a.push(("Buscar update", Launcher::invoke_refresh));
             }
+            a.push(("Trocar cidade", |w| w.set_city((w.get_city() + 1) % 3)));
         }
         1 => a.push(("Abrir releases", Launcher::invoke_releases)),
         2 if ui.get_social_sync_enabled() => {
             a.push(("Sincronizar amigos", Launcher::invoke_social_refresh))
         }
         3 => {
+            if !ui.get_busy() {
+                a.push(("Buscar atualização", Launcher::invoke_refresh));
+            }
             if ui.get_can_repair() {
                 a.push(("Reparar", Launcher::invoke_repair));
             }
@@ -770,13 +920,31 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 w.set_invite_notifications(!w.get_invite_notifications());
                 w.invoke_preferences_changed();
             }));
+            a.push(("Alternar modo leve", |w| {
+                w.set_low_profile(!w.get_low_profile());
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Alternar downloads em segundo plano", |w| {
+                w.set_background_downloads(!w.get_background_downloads());
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Alternar limite de download", |w| {
+                let next = match w.get_download_rate() {
+                    0 => 2048,
+                    2048 => 5120,
+                    5120 => 10240,
+                    _ => 0,
+                };
+                w.set_download_rate(next);
+                w.invoke_preferences_changed();
+            }));
             a.push(("Trocar cidade do fundo", |w| {
                 w.set_city((w.get_city() + 1) % 3)
             }));
         }
         5 => {
             a.push(("Salvar rascunho", Launcher::invoke_save_report));
-            a.push(("Abrir GitHub privado", Launcher::invoke_open_issues));
+            a.push(("Abrir no GitHub", Launcher::invoke_open_issues));
         }
         _ => {}
     }
@@ -836,7 +1004,7 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             nav.focus = actions.first().map(|a| a.0);
         }
         match actions.iter().find(|a| Some(a.0) == nav.focus) {
-            Some((label, _)) => format!("LB/RB  Abas · ↑↓  Ações\nA  {label}"),
+            Some((label, _)) => format!("LB/RB  Abas · ↑↓  Ações · A  {label}"),
             None => "LB/RB  Abas · ↑↓  Escolher ação · B  Início".into(),
         }
     } else {
@@ -873,6 +1041,9 @@ fn main() -> Result<()> {
     ui.set_beta(prefs.beta);
     ui.set_auto_update(prefs.auto);
     ui.set_invite_notifications(prefs.invite_notifications);
+    ui.set_low_profile(prefs.low_profile);
+    ui.set_background_downloads(prefs.background_downloads);
+    ui.set_download_rate(prefs.download_rate.min(10240) as i32);
     ui.set_city(i32::from(prefs.city.min(2)));
     ui.set_trust_text(
         if release::SIGNING_KEY.is_some() {
@@ -888,10 +1059,14 @@ fn main() -> Result<()> {
         platform,
         active,
         remote: None,
+        radar: None,
+        prepared: None,
+        recovery: None,
         busy: Busy::Idle,
         message: String::new(),
         progress: 0.0,
         child: None,
+        launched_at: None,
         cancel: Arc::new(AtomicBool::new(false)),
         prefs,
         next_check: Instant::now(),
@@ -942,7 +1117,7 @@ fn main() -> Result<()> {
                 && (model.game_running() || model.friends.as_ref().is_some_and(|v| v.live))
                 && Instant::now() >= model.next_friends_refresh
                 && !model.friends_loading
-                && model.busy != Busy::Downloading
+                && (model.busy != Busy::Downloading || model.game_running())
             {
                 model.refresh_friends(tx.clone(), false);
                 changed = true;

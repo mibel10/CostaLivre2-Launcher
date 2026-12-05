@@ -10,9 +10,9 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Child, Command},
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tempfile::{Builder, NamedTempFile};
+use tempfile::{Builder, NamedTempFile, TempDir};
 use zip::ZipArchive;
 
 const MAX_EXPANDED: u64 = 18 * 1024 * 1024 * 1024;
@@ -327,13 +327,17 @@ pub fn activate_previous(root: &Path) -> Result<Installed> {
 }
 
 pub fn launch(root: &Path, version: &Installed) -> Result<Child> {
+    launch_with_args(root, version, &[])
+}
+
+pub fn launch_with_args(root: &Path, version: &Installed, args: &[&str]) -> Result<Child> {
     let exe = executable_path(root, version)?;
     ensure!(
         valid_local_unity_player(&exe),
         "a instalação não corresponde a este sistema ou perdeu arquivos; use Reparar"
     );
     let work = exe.parent().context("pasta do jogo inválida")?;
-    Ok(Command::new(&exe).current_dir(work).spawn()?)
+    Ok(Command::new(&exe).args(args).current_dir(work).spawn()?)
 }
 
 async fn until_cancel<F: std::future::Future>(future: F, cancel: &AtomicBool) -> Result<F::Output> {
@@ -347,11 +351,43 @@ async fn until_cancel<F: std::future::Future>(future: F, cancel: &AtomicBool) ->
     }
 }
 
+struct DownloadPacer {
+    bytes_per_second: u64,
+    released: Instant,
+}
+
+impl DownloadPacer {
+    fn new(kib_per_second: u64) -> Self {
+        Self {
+            bytes_per_second: kib_per_second.saturating_mul(1024),
+            released: Instant::now(),
+        }
+    }
+
+    async fn pace(&mut self, bytes: usize, cancel: &AtomicBool) -> Result<()> {
+        if self.bytes_per_second == 0 || bytes == 0 {
+            return Ok(());
+        }
+        let budget = Duration::from_secs_f64(bytes as f64 / self.bytes_per_second as f64);
+        let delay = budget.saturating_sub(self.released.elapsed());
+        // Do not request another response chunk until this one has paid its byte
+        // budget. Network time counts, but a stall does not bank future credit.
+        ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
+        if !delay.is_zero() {
+            until_cancel(tokio::time::sleep(delay), cancel).await?;
+        }
+        ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
+        self.released = Instant::now();
+        Ok(())
+    }
+}
+
 async fn transfer(
     client: &Client,
     c: &Candidate,
     archive: &Path,
     cancel: &AtomicBool,
+    download_kib_per_second: u64,
     notify: &mut impl FnMut(f32, String),
 ) -> Result<()> {
     let free = fs2::available_space(archive.parent().unwrap())?;
@@ -368,7 +404,8 @@ async fn transfer(
     let mut out = File::create(archive)?;
     let mut sha = Sha256::new();
     let mut written = 0u64;
-    let mut last = std::time::Instant::now();
+    let mut last = Instant::now();
+    let mut pacer = DownloadPacer::new(download_kib_per_second);
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
         let Some(chunk) = until_cancel(resp.chunk(), cancel).await?? else {
@@ -376,6 +413,7 @@ async fn transfer(
         };
         written += chunk.len() as u64;
         ensure!(written <= c.size, "pacote maior que o anunciado");
+        pacer.pace(chunk.len(), cancel).await?;
         out.write_all(&chunk)?;
         sha.update(&chunk);
         if last.elapsed().as_millis() >= 150 {
@@ -570,13 +608,55 @@ fn extract_linux(
     Ok(player)
 }
 
-pub fn install(
+/// A verified, extracted update that has not replaced the active marker.
+pub struct PreparedInstall {
+    // Fields drop in declaration order. Close the lease before deleting the
+    // staging directory so cancellation also cleans up on Windows.
+    _lease: File,
+    stage: TempDir,
+    root: PathBuf,
+    tag: String,
+    asset_id: u64,
+    executable: PathBuf,
+    published: String,
+}
+
+impl PreparedInstall {
+    /// Switch the active marker while the caller holds the profile lease.
+    /// Callers must also check for launcher-managed children from older builds.
+    pub fn activate(self, root: &Path, cancel: &AtomicBool) -> Result<Installed> {
+        ensure!(
+            self.root == root,
+            "a atualização pertence a outra instalação"
+        );
+        ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
+        let id = next_id(root)?;
+        let directory = format!("{}-{id:039}", self.asset_id);
+        let destination = root.join("versions").join(&directory);
+        fs::rename(self.stage.path().join("payload"), &destination)?;
+        let installed = Installed {
+            tag: self.tag,
+            asset_id: self.asset_id,
+            directory,
+            executable: self.executable,
+            published: self.published,
+        };
+        if let Err(err) = activate(root, &installed, id) {
+            let _ = fs::remove_dir_all(destination);
+            return Err(err);
+        }
+        Ok(installed)
+    }
+}
+
+pub fn prepare(
     root: &Path,
     client: &Client,
     c: &Candidate,
     cancel: &AtomicBool,
+    download_kib_per_second: u64,
     mut notify: impl FnMut(f32, String),
-) -> Result<Installed> {
+) -> Result<PreparedInstall> {
     paths_for(root)?;
     let stage = Builder::new()
         .prefix(".download-")
@@ -589,9 +669,16 @@ pub fn install(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(transfer(client, c, &archive, cancel, &mut notify))?;
+    runtime.block_on(transfer(
+        client,
+        c,
+        &archive,
+        cancel,
+        download_kib_per_second,
+        &mut notify,
+    ))?;
     drop(runtime);
-    notify(0.73, "Integridade verificada. Instalando…".into());
+    notify(0.73, "Integridade verificada. Preparando arquivos…".into());
     let executable = match c.archive {
         Archive::WindowsZip => extract(
             &mut ZipArchive::new(File::open(&archive)?)?,
@@ -602,20 +689,37 @@ pub fn install(
         Archive::LinuxTarGz => extract_linux(File::open(&archive)?, &payload, cancel, &mut notify)?,
     };
     ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
-    let id = next_id(root)?;
-    let directory = format!("{}-{id:039}", c.asset_id);
-    fs::rename(&payload, root.join("versions").join(&directory))?;
-    let installed = Installed {
+    let _ = fs::remove_file(&archive);
+    notify(0.98, "Arquivos verificados e preparados.".into());
+    Ok(PreparedInstall {
+        _lease: lease,
+        stage,
+        root: root.to_owned(),
         tag: c.tag.clone(),
         asset_id: c.asset_id,
-        directory,
         executable,
         published: c.published.clone(),
-    };
-    if let Err(err) = activate(root, &installed, id) {
-        let _ = fs::remove_dir_all(root.join("versions").join(&installed.directory));
-        return Err(err);
-    }
+    })
+}
+
+pub fn install(
+    root: &Path,
+    client: &Client,
+    c: &Candidate,
+    cancel: &AtomicBool,
+    download_kib_per_second: u64,
+    mut notify: impl FnMut(f32, String),
+) -> Result<Installed> {
+    let prepared = prepare(
+        root,
+        client,
+        c,
+        cancel,
+        download_kib_per_second,
+        &mut notify,
+    )?;
+    let _profile = lease_profile(root)?;
+    let installed = prepared.activate(root, cancel)?;
     notify(1.0, "Versão instalada e pronta.".into());
     Ok(installed)
 }
@@ -690,21 +794,21 @@ mod tests {
             .unwrap();
         let flag = AtomicBool::new(false);
         let (first, server) = serve_zip(archive.clone(), 11, "v1");
-        let v1 = install(root.path(), &client, &first, &flag, |_, _| {}).unwrap();
+        let v1 = install(root.path(), &client, &first, &flag, 0, |_, _| {}).unwrap();
         server.join().unwrap();
         let (mut second, server) = serve_zip(archive.clone(), 12, "v2");
         second.sha256 = "00".repeat(32);
-        assert!(install(root.path(), &client, &second, &flag, |_, _| {}).is_err());
+        assert!(install(root.path(), &client, &second, &flag, 0, |_, _| {}).is_err());
         server.join().unwrap();
         assert_eq!(installed(root.path()).unwrap().tag, "v1");
         let (third, server) = serve_zip(archive.clone(), 13, "v3");
         flag.store(true, Ordering::Relaxed);
-        assert!(install(root.path(), &client, &third, &flag, |_, _| {}).is_err());
+        assert!(install(root.path(), &client, &third, &flag, 0, |_, _| {}).is_err());
         server.join().unwrap();
         assert_eq!(installed(root.path()).unwrap().directory, v1.directory);
         let (fourth, server) = serve_zip(archive, 14, "v4");
         flag.store(false, Ordering::Relaxed);
-        assert!(install(root.path(), &client, &fourth, &flag, |_, _| {}).is_ok());
+        assert!(install(root.path(), &client, &fourth, &flag, 0, |_, _| {}).is_ok());
         server.join().unwrap();
         assert_eq!(installed(root.path()).unwrap().tag, "v4");
         assert!(root.path().join("versions").join(v1.directory).is_dir());
@@ -721,7 +825,7 @@ mod tests {
             .unwrap();
         let (mut good, server) = serve_zip(build_linux(false), 20, "linux-v1");
         good.archive = Archive::LinuxTarGz;
-        let active = install(root.path(), &client, &good, &flag, |_, _| {}).unwrap();
+        let active = install(root.path(), &client, &good, &flag, 0, |_, _| {}).unwrap();
         server.join().unwrap();
         let mut p = launch(root.path(), &active).unwrap();
         assert!(p.wait().unwrap().success());
@@ -736,7 +840,7 @@ mod tests {
         );
         let (mut bad, server) = serve_zip(build_linux(true), 21, "linux-v2");
         bad.archive = Archive::LinuxTarGz;
-        assert!(install(root.path(), &client, &bad, &flag, |_, _| {}).is_err());
+        assert!(install(root.path(), &client, &bad, &flag, 0, |_, _| {}).is_err());
         server.join().unwrap();
         assert_eq!(installed(root.path()).unwrap().tag, "linux-v1");
     }
@@ -864,6 +968,7 @@ mod tests {
                 &client,
                 &candidate,
                 &AtomicBool::new(false),
+                0,
                 |_, _| {},
             )
             .unwrap();
@@ -907,6 +1012,90 @@ mod tests {
         ));
         assert!(result.is_err());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn limited_download_respects_byte_budget_and_verifies_package() {
+        let root = tempfile::tempdir().unwrap();
+        let (candidate, server) = serve_zip(build_zip(), 22, "limited");
+        let client = Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let installed = install(
+            root.path(),
+            &client,
+            &candidate,
+            &AtomicBool::new(false),
+            1,
+            |_, _| {},
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert!(started.elapsed() >= Duration::from_secs_f64(candidate.size as f64 / 1024.0));
+        assert_eq!(installed.tag, "limited");
+    }
+
+    #[test]
+    fn staged_update_preserves_current_install_until_activation() {
+        let root = tempfile::tempdir().unwrap();
+        let client = Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let (first, server) = serve_zip(build_zip(), 101, "current");
+        let current = install(root.path(), &client, &first, &cancel, 0, |_, _| {}).unwrap();
+        server.join().unwrap();
+
+        let (next, server) = serve_zip(build_zip(), 102, "next");
+        let profile = lease_profile(root.path()).unwrap();
+        let update = prepare(root.path(), &client, &next, &cancel, 0, |_, _| {}).unwrap();
+        let staging = update.stage.path().to_owned();
+        server.join().unwrap();
+        assert_eq!(installed(root.path()).unwrap().tag, "current");
+        assert!(complete(root.path(), &current));
+        assert!(staging.is_dir());
+        assert!(lease_profile(root.path()).is_err());
+        drop(profile);
+        let profile = lease_profile(root.path()).unwrap();
+        let installed_update = update.activate(root.path(), &cancel).unwrap();
+        drop(profile);
+        assert!(!staging.exists());
+        assert_eq!(installed_update.tag, "next");
+        assert_eq!(previous(root.path()).unwrap().tag, "current");
+
+        let (discard, server) = serve_zip(build_zip(), 103, "discard");
+        let update = prepare(root.path(), &client, &discard, &cancel, 0, |_, _| {}).unwrap();
+        let staging = update.stage.path().to_owned();
+        server.join().unwrap();
+        let profile = lease_profile(root.path()).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(update.activate(root.path(), &cancel).is_err());
+        drop(profile);
+        assert!(!staging.exists());
+        assert_eq!(installed(root.path()).unwrap().tag, "next");
+    }
+
+    #[test]
+    fn rate_wait_can_be_cancelled_before_a_long_budget_expires() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            let mut pace = DownloadPacer::new(1);
+            runtime.block_on(pace.pace(1024 * 60, &cancel))
+        });
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

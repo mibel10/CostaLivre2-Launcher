@@ -32,7 +32,10 @@ jobs:
         run: cargo build --release --locked
       - name: Testar navegação por controle
         run: cargo test --release --locked --lib gamepad::tests
-      - name: Consultar pacotes Linux
+      - name: Testar interface Slint sem janela
+        run: cargo test --release --locked --test launcher_ui
+      - name: Consultar pacotes Linux (sonda externa)
+        continue-on-error: true
         run: target/release/costa-livre-launcher --check-release
       - name: Empacotar
         run: |

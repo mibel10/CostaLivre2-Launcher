@@ -66,12 +66,162 @@ pub struct Candidate {
     pub published: String,
 }
 
+/// Metadata for the same verified package that the launcher would install.
+#[derive(Clone, Debug)]
+pub struct ReleaseWithRadar {
+    pub candidate: Candidate,
+    pub radar: PatchRadar,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchRadar {
+    pub notes: Option<String>,
+    pub city_changes: Vec<String>,
+    pub mission_changes: Vec<String>,
+    pub download_bytes: u64,
+}
+
+const MAX_NOTES_CHARS: usize = 12_000;
+const MAX_GROUP_ENTRIES: usize = 16;
+const MAX_ENTRY_CHARS: usize = 280;
+
+#[derive(Clone, Copy)]
+enum RadarGroup {
+    Cities,
+    Missions,
+}
+
+impl PatchRadar {
+    pub fn from_release_notes(notes: Option<&str>, download_bytes: u64) -> Self {
+        let notes = notes.map(str::trim).filter(|body| !body.is_empty());
+        let mut radar = Self {
+            notes: notes.map(|body| bounded_text(body, MAX_NOTES_CHARS)),
+            city_changes: Vec::new(),
+            mission_changes: Vec::new(),
+            download_bytes,
+        };
+        let mut fence = None;
+        let mut section = None;
+        for line in notes.unwrap_or("").lines() {
+            let line = line.trim();
+            if let Some(marker) = fence {
+                if line.starts_with(marker) {
+                    fence = None;
+                }
+                continue;
+            }
+            if line.starts_with("```") || line.starts_with("~~~") {
+                fence = Some(if line.starts_with("```") {
+                    "```"
+                } else {
+                    "~~~"
+                });
+                continue;
+            }
+
+            let heading = line.starts_with('#');
+            let bullet = ["- ", "* ", "+ "]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix));
+            let numbered = line
+                .split_once(". ")
+                .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .map(|(_, body)| body);
+            let content = bullet
+                .or(numbered)
+                .unwrap_or(line)
+                .trim_start_matches('#')
+                .trim()
+                .trim_matches('*')
+                .trim_matches('_')
+                .trim();
+            let (label, value) = content.split_once(':').map_or((content, ""), |(k, v)| {
+                (k, v.trim().trim_start_matches("**").trim())
+            });
+            if let Some(group) = radar_group(label) {
+                if !value.is_empty() {
+                    radar.add_change(group, value);
+                } else if bullet.is_none() && numbered.is_none() {
+                    section = Some(group);
+                }
+                continue;
+            }
+            if heading
+                || (bullet.is_none()
+                    && numbered.is_none()
+                    && (line.ends_with(':') || line.ends_with(":**")))
+            {
+                section = None;
+            } else if let Some(group) = section
+                && (bullet.is_some() || numbered.is_some())
+            {
+                radar.add_change(group, content);
+            }
+        }
+        radar
+    }
+
+    fn add_change(&mut self, group: RadarGroup, content: &str) {
+        let entries = match group {
+            RadarGroup::Cities => &mut self.city_changes,
+            RadarGroup::Missions => &mut self.mission_changes,
+        };
+        if entries.len() >= MAX_GROUP_ENTRIES || content.is_empty() {
+            return;
+        }
+        let entry = bounded_text(content, MAX_ENTRY_CHARS);
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
+
+    pub fn download_size_label(&self) -> String {
+        for (unit, scale) in [("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)] {
+            if self.download_bytes >= scale {
+                let whole = self.download_bytes / scale;
+                let fraction = (self.download_bytes % scale * 10 + scale / 2) / scale;
+                return format!("{},{:01} {unit}", whole + fraction / 10, fraction % 10);
+            }
+        }
+        if self.download_bytes > 0 {
+            format!("{} B", self.download_bytes)
+        } else {
+            "Tamanho não informado".into()
+        }
+    }
+}
+
+fn radar_group(label: &str) -> Option<RadarGroup> {
+    match label.trim().to_lowercase().as_str() {
+        "cidade" | "cidades" | "mudanças nas cidades" | "city" | "cities" | "city changes" => {
+            Some(RadarGroup::Cities)
+        }
+        "missão"
+        | "missões"
+        | "mudanças nas missões"
+        | "mission"
+        | "missions"
+        | "mission changes" => Some(RadarGroup::Missions),
+        _ => None,
+    }
+}
+
+fn bounded_text(value: &str, limit: usize) -> String {
+    let mut chars = value.chars();
+    let mut text: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
+}
+
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
     published_at: Option<String>,
+    body: Option<String>,
     assets: Vec<Asset>,
 }
 
@@ -245,6 +395,10 @@ fn verify_manifest(raw: &[u8], sig: &str, key: &str, c: &Candidate, name: &str) 
 }
 
 pub fn check(client: &Client, allow_beta: bool) -> Result<Option<Candidate>> {
+    Ok(check_with_radar(client, allow_beta)?.map(|release| release.candidate))
+}
+
+pub fn check_with_radar(client: &Client, allow_beta: bool) -> Result<Option<ReleaseWithRadar>> {
     let response =
         read_small(client, API, 2_000_000).context("não consegui consultar o GitHub Releases")?;
     let mut releases: Vec<Release> = serde_json::from_slice(&response)?;
@@ -258,7 +412,7 @@ fn select(
     allow_beta: bool,
     client: &Client,
     platform: Platform,
-) -> Result<Option<Candidate>> {
+) -> Result<Option<ReleaseWithRadar>> {
     for r in releases {
         if r.draft || (!allow_beta && r.prerelease) || r.published_at.is_none() {
             continue;
@@ -310,7 +464,10 @@ fn select(
             let sig = read_small(client, companion(signature)?.as_str(), 512)?;
             verify_manifest(&raw, std::str::from_utf8(&sig)?, key, &c, &a.name)?;
         }
-        return Ok(Some(c));
+        return Ok(Some(ReleaseWithRadar {
+            radar: PatchRadar::from_release_notes(r.body.as_deref(), c.size),
+            candidate: c,
+        }));
     }
     Ok(None)
 }
@@ -319,6 +476,66 @@ fn select(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn patch_radar_only_groups_explicit_notes() {
+        let body = "\
+Descrição geral: novo HUD e um passeio por Santa Luz.
+
+## Cidades
+- Calado: colisão no mercado corrigida.
+- Calado: colisão no mercado corrigida.
+### Interface
+- Ajuste de contraste, sem vínculo com cidade.
+**Missões:**
+1. Conserto no início de Pose ou Perde.
+- **Missão:** corrigido encerramento de Último Refrão.
+
+```markdown
+## Cidades
+- Exemplo, não uma alteração.
+```";
+        let radar = PatchRadar::from_release_notes(Some(body), 3 * 1024 * 1024 / 2);
+        assert_eq!(radar.notes.as_deref(), Some(body));
+        assert_eq!(
+            radar.city_changes,
+            ["Calado: colisão no mercado corrigida."]
+        );
+        assert_eq!(
+            radar.mission_changes,
+            [
+                "Conserto no início de Pose ou Perde.",
+                "corrigido encerramento de Último Refrão."
+            ]
+        );
+        assert_eq!(radar.download_size_label(), "1,5 MiB");
+    }
+
+    #[test]
+    fn patch_radar_missing_notes_does_not_invent_changes() {
+        let radar = PatchRadar::from_release_notes(Some("  \n"), 2048);
+        assert_eq!(radar.notes, None);
+        assert!(radar.city_changes.is_empty());
+        assert!(radar.mission_changes.is_empty());
+        assert_eq!(radar.download_size_label(), "2,0 KiB");
+        assert_eq!(
+            PatchRadar::from_release_notes(None, 0).download_size_label(),
+            "Tamanho não informado"
+        );
+    }
+
+    #[test]
+    fn patch_radar_has_unicode_safe_preview_limits() {
+        let body = format!("Cidade: {}", "á".repeat(MAX_NOTES_CHARS + 5));
+        let radar = PatchRadar::from_release_notes(Some(&body), 12);
+        assert_eq!(
+            radar.notes.as_deref().unwrap().chars().count(),
+            MAX_NOTES_CHARS + 1
+        );
+        assert_eq!(radar.city_changes[0].chars().count(), MAX_ENTRY_CHARS + 1);
+        assert!(radar.city_changes[0].ends_with('…'));
+        assert_eq!(radar.download_size_label(), "12 B");
+    }
 
     #[test]
     fn platform_filter() {
