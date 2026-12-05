@@ -101,6 +101,8 @@ struct Model {
     next_friends_refresh: Instant,
     invite_tracker: invites::InviteTracker,
     report_stage: reports::Stage,
+    invite_test_pending: bool,
+    invite_test_status: String,
 }
 
 enum Notification {
@@ -109,6 +111,7 @@ enum Notification {
     Prepared(Result<install::PreparedInstall>),
     Activated(Result<Installed>),
     InstallCommitting,
+    InviteTest(Result<()>),
     Restored(Result<(Installed, Option<PathBuf>)>),
     Friends(u64, Result<costa_livre_launcher::social::Snapshot>),
 }
@@ -215,6 +218,8 @@ impl Model {
 
     fn paint(&self, ui: &Launcher) {
         self.paint_friends(ui);
+        ui.set_invite_test_pending(self.invite_test_pending);
+        ui.set_invite_test_status(self.invite_test_status.as_str().into());
         let has_game = self.active_complete();
         let downloading = self.busy == Busy::Downloading;
         let phase = self.transfer_phase.load(Ordering::Acquire);
@@ -654,6 +659,13 @@ impl Model {
                 }
                 Err(err) => self.finish_install(Err(err)),
             },
+            Notification::InviteTest(result) => {
+                self.invite_test_pending = false;
+                self.invite_test_status = match result {
+                    Ok(()) => "O sistema aceitou o teste. Confira a central de notificações.".into(),
+                    Err(e) => format!("Não consegui enviar o teste de convite: {e:#}"),
+                };
+            }
             Notification::Activated(result) => self.finish_install(result),
             Notification::InstallCommitting => self.message =
                 "Consolidando a instalação verificada. Esta etapa não pode ser cancelada.".into(),
@@ -958,6 +970,24 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
             if let Some(w) = w.upgrade() {
                 m.paint(&w);
             }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
+        let tx = tx.clone();
+        ui.on_test_invite(move || {
+            let mut model = m.borrow_mut();
+            if model.invite_test_pending {
+                return;
+            }
+            model.invite_test_pending = true;
+            model.invite_test_status = "Enviando um aviso local de teste…".into();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(Notification::InviteTest(invites::test_notification()));
+            });
+            if let Some(w) = w.upgrade() { model.paint(&w); }
         });
     }
     {
@@ -1328,6 +1358,8 @@ fn main() -> Result<()> {
     }
     let root = install::default_root();
     let launcher_lock = Arc::new(install::lock(&root)?);
+    #[cfg(target_os = "windows")]
+    let _ = invites::set_desktop_identity();
     let ui = Launcher::new().context("abrir interface Slint")?;
     ui.set_platform_label(platform.name().into());
     let prefs = read_preferences(&root);
@@ -1386,6 +1418,8 @@ fn main() -> Result<()> {
         next_friends_refresh: Instant::now(),
         invite_tracker: invites::InviteTracker::default(),
         report_stage: reports::Stage::default(),
+        invite_test_pending: false,
+        invite_test_status: String::new(),
     }));
     let (tx, rx) = mpsc::channel();
     bind(&ui, &state, &tx);

@@ -123,6 +123,9 @@ export component Launcher inherits Window {
     in-out property <string> report-draft;
     in property <string> report-status: "Copie ou salve o texto revisado. Nada é enviado automaticamente.";
     in property <string> invite-count;
+    in property <bool> invite-test-pending;
+    in property <string> invite-test-status;
+    callback test-invite();
     in property <string> controller-hint;
     callback city-changed();
     callback generate-report();
@@ -362,6 +365,13 @@ export component Launcher inherits Window {
                     CheckBox { text: "Instalar atualizações automaticamente"; checked <=> root.auto-update; enabled: !root.busy; toggled => { root.preferences-changed(); } }
                     CheckBox { text: "Incluir versões beta já publicadas"; checked <=> root.beta; enabled: !root.busy; toggled => { root.preferences-changed(); } }
                     CheckBox { text: "Avisar na área de trabalho sobre novos convites"; checked <=> root.invite-notifications; toggled => { root.preferences-changed(); } }
+                    Action {
+                        label: root.invite-test-pending ? "Enviando aviso…" : "Testar aviso de convite";
+                        available: !root.invite-test-pending;
+                        width: 230px;
+                        activated => { root.test-invite(); }
+                    }
+                    if root.invite-test-status != "": Note { text: root.invite-test-status; }
                     Tag { text: "DESEMPENHO"; }
                     CheckBox { text: "Modo leve · abrir numa janela de 960 × 540"; checked <=> root.low-profile; toggled => { root.preferences-changed(); } }
                     Note { text: "Vale na próxima vez que o jogo abrir. Não altera seu save."; }
