@@ -95,6 +95,8 @@ struct Model {
     install_retry_asset: Option<u64>,
     rollback_until: Option<(u64, Instant)>,
     friends_loading: bool,
+    friends_helper: bool,
+    friends_cancel: Option<Arc<AtomicBool>>,
     friends_stale: bool,
     game_external: bool,
     friends_status: String,
@@ -202,9 +204,8 @@ impl Model {
     }
 
     fn advance_social_session(&mut self) {
-        self.friends_epoch = self.friends_epoch.wrapping_add(1);
         self.friends_revision = self.friends_revision.wrapping_add(1);
-        self.friends_loading = false;
+        self.cancel_pending_friends();
         self.friends = None;
         self.invite_tracker = invites::InviteTracker::default();
         self.friends_status = if self.game_running() {
@@ -213,6 +214,15 @@ impl Model {
             "Jogo fechado. Clique em Sincronizar para consultar a lista.".into()
         };
         self.next_friends_refresh = Instant::now();
+    }
+
+    fn cancel_pending_friends(&mut self) {
+        if let Some(cancel) = self.friends_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.friends_epoch = self.friends_epoch.wrapping_add(1);
+        self.friends_loading = false;
+        self.friends_helper = false;
     }
 
     fn active_complete(&self) -> bool {
@@ -243,7 +253,7 @@ impl Model {
             "Consolidando…"
         } else if downloading {
             "Instalando…"
-        } else if self.friends_loading {
+        } else if self.friends_helper {
             "Sincronizando…"
         } else if self.busy == Busy::Checking && !has_game {
             "Consultando…"
@@ -264,16 +274,16 @@ impl Model {
                 && self.profile_error.is_none()
                 && (!running || can_background_update)
                 && !downloading
-                && !self.friends_loading
+                && !self.friends_helper
                 && (has_game || self.remote.is_some() && self.busy == Busy::Idle),
         );
-        ui.set_has_game(has_game && !running && !self.friends_loading);
+        ui.set_has_game(has_game && !running && !self.friends_helper);
         ui.set_can_play_installed(
             has_game
                 && self.profile_error.is_none()
                 && self.busy != Busy::Restoring
                 && !running
-                && !self.friends_loading
+                && !self.friends_helper
                 && !committing
                 && (!downloading || self.prefs.background_downloads),
         );
@@ -291,14 +301,14 @@ impl Model {
             self.busy == Busy::Idle
                 && self.profile_error.is_none()
                 && !running
-                && !self.friends_loading
+                && !self.friends_helper
                 && self.repairable(),
         );
         ui.set_can_rollback(
             self.busy == Busy::Idle
                 && self.profile_error.is_none()
                 && !running
-                && !self.friends_loading
+                && !self.friends_helper
                 && install::previous(&self.folder).is_some(),
         );
         ui.set_progress(self.progress);
@@ -403,6 +413,9 @@ impl Model {
             return;
         }
         self.friends_loading = true;
+        self.friends_helper = allow_helper && !self.game_running();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.friends_cancel = Some(Arc::clone(&cancel));
         self.friends_status = "Consultando a lista do mesmo jogador da Unity…".into();
         self.next_friends_refresh = Instant::now() + Duration::from_secs(25);
         let root = self.folder.clone();
@@ -415,6 +428,7 @@ impl Model {
                 installed.as_ref(),
                 game_open,
                 allow_helper,
+                &cancel,
             );
             let _ = sender.send(Notification::Friends(epoch, reply));
         });
@@ -464,7 +478,7 @@ impl Model {
         if self.game_running()
             || self.busy == Busy::Restoring
             || (self.busy == Busy::Downloading && !self.prefs.background_downloads)
-            || self.friends_loading
+            || self.friends_helper
         {
             return;
         }
@@ -527,7 +541,7 @@ impl Model {
     fn start_install(&mut self, events: mpsc::Sender<Notification>) {
         let may_download_while_playing =
             self.prefs.background_downloads && self.active_complete() && self.newer();
-        if self.busy != Busy::Idle || self.friends_loading {
+        if self.busy != Busy::Idle || self.friends_helper {
             return;
         }
         match self.profile_in_use() {
@@ -541,6 +555,10 @@ impl Model {
         let Some(candidate) = self.remote.clone() else {
             return;
         };
+        if self.friends_loading {
+            self.cancel_pending_friends();
+            self.friends_status = "Sincronização pausada para iniciar a instalação.".into();
+        }
         self.busy = Busy::Downloading;
         self.progress = 0.0;
         self.message = format!("Baixando {}…", candidate.tag);
@@ -584,6 +602,8 @@ impl Model {
                 }
                 self.friends_revision = self.friends_revision.wrapping_add(1);
                 self.friends_loading = false;
+                self.friends_helper = false;
+                self.friends_cancel = None;
                 match result {
                     Ok(snapshot) => {
                         self.friends_stale = false;
@@ -835,7 +855,7 @@ impl Model {
                 });
                 return true;
             }
-            if !self.friends_loading && Instant::now() >= self.next_activation_probe {
+            if !self.friends_helper && Instant::now() >= self.next_activation_probe {
                 self.next_activation_probe = Instant::now() + Duration::from_millis(500);
                 let status = self.profile_in_use();
                 let lease = match status {
@@ -902,7 +922,7 @@ impl Model {
             && self.busy == Busy::Idle
             && self.profile_error.is_none()
             && (!self.game_running() || self.prefs.background_downloads)
-            && !self.friends_loading
+            && !self.friends_helper
             && self.install_retry_count < 3
             && Instant::now() >= self.install_retry_at
             && self
@@ -1534,6 +1554,8 @@ fn main() -> Result<()> {
         install_retry_asset: None,
         rollback_until: None,
         friends_loading: false,
+        friends_helper: false,
+        friends_cancel: None,
         friends_stale: false,
         game_external: false,
         friends_status: "Abra o jogo e conecte ao menu Amigos. Depois clique em Sincronizar."
@@ -1623,10 +1645,11 @@ fn main() -> Result<()> {
         }
     });
     ui.run()?;
-    let state = state.borrow();
+    let mut state = state.borrow_mut();
     if state.busy == Busy::Downloading && claim_transfer(&state.transfer_phase, TRANSFER_CANCELLED) {
         state.cancel.store(true, Ordering::Relaxed);
     }
+    state.cancel_pending_friends();
     Ok(())
 }
 

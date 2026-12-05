@@ -6,6 +6,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread::sleep,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -147,6 +148,7 @@ pub fn refresh(
     installed: Option<&Installed>,
     in_game: bool,
     allow_helper: bool,
+    cancel: &AtomicBool,
 ) -> Result<Snapshot> {
     crate::release::Platform::current()?;
     let folder = root.join("social");
@@ -202,6 +204,7 @@ pub fn refresh(
     let deadline = now + Duration::from_secs(20);
     let mut evaluated_helper = false;
     while Instant::now() < deadline {
+        ensure!(!cancel.load(Ordering::Relaxed), "sincronização cancelada");
         if request.response.is_file() {
             let metadata = fs::symlink_metadata(&request.response)?;
             #[cfg(windows)]
@@ -226,6 +229,12 @@ pub fn refresh(
             );
             let utc = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             return decode(&bytes, &nonce, utc);
+        }
+        if let Some(child) = request.child.as_mut()
+            && let Some(status) = child.try_wait().context("não consegui consultar o leitor de amigos")?
+            && !request.response.is_file()
+        {
+            return Err(anyhow!("o leitor de amigos encerrou sem resposta ({status})"));
         }
         if !evaluated_helper
             && now.elapsed() >= Duration::from_secs(4)
