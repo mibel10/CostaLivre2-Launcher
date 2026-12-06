@@ -59,6 +59,25 @@ fn is_save(name: &str) -> bool {
 }
 
 const BACKUP_LIMIT: u64 = 256 * 1024 * 1024;
+const MAX_BACKUPS: usize = 24;
+
+/// Never delete a user's previous restore points automatically. Stop before
+/// copying another one, with enough detail for the user to archive them.
+fn check_backup_capacity(parent: &Path) -> Result<()> {
+    let mut count = 0;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(|name| name.starts_with("antes-de-voltar-"))
+            && entry.file_type()?.is_dir()
+        {
+            count += 1;
+            ensure!(count < MAX_BACKUPS,
+                "limite de {MAX_BACKUPS} backups de restauração; mova um backup antigo de {} antes de restaurar",
+                parent.display());
+        }
+    }
+    Ok(())
+}
 
 fn redirected(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -118,6 +137,7 @@ pub fn backup(root: &Path, profile: &Path) -> Result<Option<PathBuf>> {
         backup_meta.is_dir() && !redirected(&backup_meta),
         "pasta de backup redirecionada"
     );
+    check_backup_capacity(&parent)?;
     let stage = tempfile::Builder::new()
         .prefix("antes-de-voltar-")
         .tempdir_in(&parent)?;
@@ -151,6 +171,25 @@ pub fn backup(root: &Path, profile: &Path) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_capacity_never_evicts_existing_restore_points() {
+        let fixture = tempfile::tempdir().unwrap();
+        let profile = fixture.path().join("profile");
+        let root = fixture.path().join("launcher");
+        let parent = root.join("save-backups");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&parent).unwrap();
+        fs::write(profile.join("CostaBank-v1.json"), b"progress").unwrap();
+        for i in 0..MAX_BACKUPS {
+            fs::create_dir(parent.join(format!("antes-de-voltar-test-{i}"))).unwrap();
+        }
+        assert!(backup(&root, &profile).unwrap_err().to_string().contains("mova um backup antigo"));
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), MAX_BACKUPS);
+        fs::remove_dir(parent.join("antes-de-voltar-test-0")).unwrap();
+        let written = backup(&root, &profile).unwrap().unwrap();
+        assert_eq!(fs::read(written.join("CostaBank-v1.json")).unwrap(), b"progress");
+    }
 
     #[test]
     fn snapshot_copy_rejects_shrink_and_bounds_growth() {

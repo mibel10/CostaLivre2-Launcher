@@ -11,7 +11,7 @@ use costa_livre_launcher::{
 };
 use serde::{Deserialize, Serialize};
 use slint::winit_030::WinitWindowAccessor;
-use slint::{ComponentHandle, Timer, TimerMode};
+use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
 use std::{
     cell::{Cell, RefCell},
     fs,
@@ -63,6 +63,9 @@ fn claim_transfer(phase: &AtomicU8, next: u8) -> bool {
     phase.compare_exchange(TRANSFER_OPEN, next, Ordering::AcqRel, Ordering::Acquire).is_ok()
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ReportDiscard { Recreate, Close }
+
 struct Model {
     folder: PathBuf,
     platform: Platform,
@@ -73,6 +76,10 @@ struct Model {
     prepared: Option<install::PreparedInstall>,
     recovery: Option<String>,
     busy: Busy,
+    close_pending: bool,
+    launch_pending: bool,
+    report_baseline: String,
+    report_discard_until: Option<(ReportDiscard, String, Instant)>,
     message: String,
     progress: f32,
     child: Option<Child>,
@@ -116,10 +123,12 @@ struct Model {
 enum Notification {
     Checked { beta: bool, result: Result<ReleaseAvailability> },
     Progress(f32, String),
+    Launched(Result<Child>),
     Prepared(Result<install::PreparedInstall>),
     Activated(Result<Installed>),
     InstallCommitting,
     InviteTest(Result<()>),
+    RollbackReady(Result<(Installed, Option<PathBuf>, install::ProfileLease)>),
     Restored(Result<(Installed, Option<PathBuf>)>),
     Friends(u64, Result<costa_livre_launcher::social::Snapshot>),
     BrowserOpened { report: bool, result: Result<()> },
@@ -175,6 +184,23 @@ impl ReleaseDiagnostic {
             _ => None,
         }
     }
+}
+
+fn accept_report_discard(
+    pending: &mut Option<(ReportDiscard, String, Instant)>,
+    baseline: &str,
+    draft: &str,
+    action: ReportDiscard,
+    now: Instant,
+) -> bool {
+    if draft == baseline || pending.take().is_some_and(|(was, text, until)|
+        was == action && text == draft && now < until)
+    {
+        *pending = None;
+        return true;
+    }
+    *pending = Some((action, draft.to_owned(), now + Duration::from_secs(20)));
+    false
 }
 
 impl Model {
@@ -262,6 +288,8 @@ impl Model {
             running && has_game && self.busy == Busy::Idle && self.newer() && self.prefs.background_downloads;
         let action = if self.busy == Busy::Restoring {
             "Restaurando…"
+        } else if self.launch_pending {
+            "Abrindo…"
         } else if self.profile_error.is_some() && !downloading {
             "Perfil inacessível"
         } else if running && !can_background_update {
@@ -288,15 +316,17 @@ impl Model {
         ui.set_action_text(action.into());
         ui.set_action_enabled(
             self.busy != Busy::Restoring
+                && !self.launch_pending
                 && self.profile_error.is_none()
                 && (!running || can_background_update)
                 && !downloading
                 && !self.friends_helper
                 && (has_game || (self.remote.is_some() || self.repairable()) && self.busy == Busy::Idle),
         );
-        ui.set_has_game(has_game && !running && !self.friends_helper);
+        ui.set_has_game(has_game && !running && !self.friends_helper && !self.launch_pending);
         ui.set_can_play_installed(
             has_game
+                && !self.launch_pending
                 && self.profile_error.is_none()
                 && self.busy != Busy::Restoring
                 && !running
@@ -316,6 +346,7 @@ impl Model {
         ui.set_committing_transfer(committing);
         ui.set_can_repair(
             self.busy == Busy::Idle
+                && !self.launch_pending
                 && self.profile_error.is_none()
                 && !running
                 && !self.friends_helper
@@ -323,6 +354,7 @@ impl Model {
         );
         ui.set_can_rollback(
             self.busy == Busy::Idle
+                && !self.launch_pending
                 && self.profile_error.is_none()
                 && !running
                 && !self.friends_helper
@@ -339,13 +371,15 @@ impl Model {
                 .map_or_else(|| "Nenhuma instalação".into(), |p| p.display().to_string())
                 .into(),
         );
-        ui.set_status_text(
+        ui.set_status_text(if self.close_pending {
+            "Aguardando a operação terminar para fechar com segurança…".into()
+        } else {
             self.profile_error
                 .as_ref()
                 .filter(|_| self.busy == Busy::Idle)
                 .map_or(self.message.as_str(), |e| e.as_str())
-                .into(),
-        );
+                .into()
+        });
         ui.set_version_text(
             self.active
                 .as_ref()
@@ -422,7 +456,7 @@ impl Model {
     }
 
     fn refresh_friends(&mut self, sender: mpsc::Sender<Notification>, allow_helper: bool) {
-        if self.friends_loading
+        if self.close_pending || self.launch_pending || self.friends_loading
             || self.profile_error.is_some()
             || self.busy == Busy::Restoring
             || (self.busy == Busy::Downloading && !self.game_running())
@@ -484,15 +518,15 @@ impl Model {
         );
         ui.set_social_loading(self.friends_loading);
         ui.set_social_sync_enabled(
-            !self.friends_loading
+            !self.launch_pending && !self.friends_loading
                 && self.profile_error.is_none()
                 && self.busy != Busy::Restoring
                 && (self.busy != Busy::Downloading || self.game_running()),
         );
     }
 
-    fn play(&mut self) {
-        if self.game_running()
+    fn play(&mut self, tx: &mpsc::Sender<Notification>) {
+        if self.launch_pending || self.close_pending || self.game_running()
             || self.busy == Busy::Restoring
             || (self.busy == Busy::Downloading
                 && (!self.prefs.background_downloads
@@ -512,34 +546,20 @@ impl Model {
                 return;
             }
         }
-        if let Some(v) = &self.active {
-            let args = low_profile::LowProfile::from_enabled(self.prefs.low_profile).command_args();
-            match install::launch_with_args(&self.folder, v, args) {
-                Ok(child) => {
-                    let record = install::executable_path(&self.folder, v)
-                        .and_then(|exe| game_process::record(&self.folder, child.id(), &exe));
-                    self.child = Some(child);
-                    self.launched_at = Some(Instant::now());
-                    self.recovery = None;
-                    self.advance_social_session();
-                    if self.busy != Busy::Downloading {
-                        self.message = match record {
-                            Ok(()) => "Jogo aberto.".into(),
-                            Err(e) => format!(
-                                "Jogo aberto. Mantenha o launcher aberto: não consegui salvar o rastreio ({e:#})."
-                            ),
-                        };
-                    }
-                }
-                Err(err) => {
-                    self.report_stage = reports::Stage::Start;
-                    self.recovery = Some(format!("Não consegui abrir {}: {err:#}", v.tag));
-                    if self.busy != Busy::Downloading {
-                        self.message = self.recovery.clone().unwrap_or_default();
-                    }
-                }
-            }
+        let Some(version) = self.active.clone() else { return; };
+        let folder = self.folder.clone();
+        let args = low_profile::LowProfile::from_enabled(self.prefs.low_profile).command_args();
+        let lock = Arc::clone(&self.launcher_lock);
+        let tx = tx.clone();
+        self.launch_pending = true;
+        if self.busy != Busy::Downloading {
+            self.message = "Verificando os arquivos do jogo…".into();
         }
+        std::thread::spawn(move || {
+            let _lock = lock;
+            let result = install::launch_with_args(&folder, &version, args);
+            let _ = tx.send(Notification::Launched(result));
+        });
     }
 
     fn check(&mut self, events: mpsc::Sender<Notification>) {
@@ -564,11 +584,11 @@ impl Model {
     fn start_install_job(&mut self, events: mpsc::Sender<Notification>, repair: bool) {
         let may_download_while_playing = !repair
             && self.prefs.background_downloads && self.active_complete() && self.newer();
-        if self.busy != Busy::Idle || self.friends_helper {
+        if self.busy != Busy::Idle || self.friends_helper || self.launch_pending || self.close_pending {
             return;
         }
         let stale = matches!(self.release_diagnostic, Some(ReleaseDiagnostic::CheckFailed(_)));
-        if (repair || stale) && let Some(until) = self.rate_limited_until
+        if let Some(until) = self.rate_limited_until
             && until > Instant::now() {
             self.message = format!("GitHub limitou as consultas. Tente novamente em {} s.",
                 until.saturating_duration_since(Instant::now()).as_secs().saturating_add(1));
@@ -603,7 +623,12 @@ impl Model {
         std::thread::spawn(move || {
             let result = (|| -> Result<_> {
                 let candidate = if let Some(installed) = repair_target {
-                    release::check_installed_asset(&release::client()?, &installed.tag, installed.asset_id)?
+                    let candidate = release::check_repair_asset(&release::client()?, &installed.tag, installed.asset_id)?;
+                    if candidate.asset_id != installed.asset_id {
+                        let _ = events.send(Notification::Progress(0.0,
+                            format!("Reparando {} com o pacote oficial republicado.", installed.tag)));
+                    }
+                    candidate
                 } else {
                     let candidate = candidate.context("pacote não selecionado")?;
                     if stale {
@@ -624,7 +649,7 @@ impl Model {
         });
     }
 
-    fn handle(&mut self, event: Notification) {
+    fn handle(&mut self, event: Notification, tx: &mpsc::Sender<Notification>) {
         match event {
             Notification::BrowserOpened { report, result } => match (report, result) {
                 (true, result) => self.report_browser_message = Some(match result {
@@ -676,6 +701,36 @@ impl Model {
                             e.to_string()
                         };
                         self.next_friends_refresh = Instant::now() + Duration::from_secs(45);
+                    }
+                }
+            }
+            Notification::Launched(result) => {
+                self.launch_pending = false;
+                match result {
+                    Ok(child) => {
+                        let record = self.active.as_ref().context("versão não selecionada")
+                            .and_then(|version| install::executable_path(&self.folder, version))
+                            .and_then(|exe| game_process::record(&self.folder, child.id(), &exe));
+                        self.child = Some(child);
+                        self.launched_at = Some(Instant::now());
+                        self.recovery = None;
+                        self.advance_social_session();
+                        if self.busy != Busy::Downloading {
+                            self.message = match record {
+                                Ok(()) => "Jogo aberto.".into(),
+                                Err(e) => format!(
+                                    "Jogo aberto. Mantenha o launcher aberto: não consegui salvar o rastreio ({e:#})."
+                                ),
+                            };
+                        }
+                    }
+                    Err(err) => {
+                        self.report_stage = reports::Stage::Start;
+                        let tag = self.active.as_ref().map_or("o jogo", |v| v.tag.as_str());
+                        self.recovery = Some(format!("Não consegui abrir {tag}: {err:#}"));
+                        if self.busy != Busy::Downloading {
+                            self.message = self.recovery.clone().unwrap_or_default();
+                        }
                     }
                 }
             }
@@ -787,6 +842,35 @@ impl Model {
             Notification::Activated(result) => self.finish_install(result),
             Notification::InstallCommitting => self.message =
                 "Consolidando a instalação verificada. Esta etapa não pode ser cancelada.".into(),
+            Notification::RollbackReady(result) => {
+                let (old, backup, lease) = match result {
+                    Ok(ready) => ready,
+                    Err(e) => {
+                        self.busy = Busy::Idle;
+                        self.report_stage = reports::Stage::Restore;
+                        self.message = format!("Restauração não aplicada: {e:#}.");
+                        return;
+                    }
+                };
+                let mut proposed = self.prefs.clone();
+                proposed.auto = false;
+                if let Err(e) = write_preferences(&self.folder, &proposed) {
+                    self.busy = Busy::Idle;
+                    self.report_stage = reports::Stage::Restore;
+                    self.message = format!("Restauração não aplicada: não consegui pausar o auto-update ({e:#}).");
+                    return;
+                }
+                self.prefs = proposed;
+                self.message = "Aplicando a versão anterior que passou na verificação…".into();
+                let folder = self.folder.clone();
+                let lock = Arc::clone(&self.launcher_lock);
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let (_lease, _lock) = (lease, lock);
+                    let result = install::activate_validated_previous(&folder, &old).map(|()| (old, backup));
+                    let _ = tx.send(Notification::Restored(result));
+                });
+            }
             Notification::Restored(result) => {
                 self.busy = Busy::Idle;
                 match result {
@@ -830,6 +914,11 @@ impl Model {
                 let cancelled = self.transfer_phase.load(Ordering::Acquire) == TRANSFER_CANCELLED;
                 if !cancelled {
                     self.report_stage = reports::Stage::Install;
+                    if let Some(wait) = release::rate_limit_wait(&err) {
+                        let until = Instant::now() + wait;
+                        self.rate_limited_until = Some(self.rate_limited_until.map_or(until, |old| old.max(until)));
+                        self.next_check = self.next_check.max(until);
+                    }
                 }
                 self.message = if cancelled {
                     "Download cancelado.".into()
@@ -895,7 +984,7 @@ impl Model {
                 });
                 return true;
             }
-            if !self.friends_helper && Instant::now() >= self.next_activation_probe {
+            if !self.friends_helper && !self.launch_pending && Instant::now() >= self.next_activation_probe {
                 self.next_activation_probe = Instant::now() + Duration::from_millis(500);
                 let status = self.profile_in_use();
                 let lease = match status {
@@ -1013,7 +1102,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
             } else if !m.active_complete() && m.repairable() && m.busy == Busy::Idle {
                 m.start_install_job(tx.clone(), true);
             } else {
-                m.play();
+                m.play(&tx);
             }
             if let Some(w) = w.upgrade() {
                 m.paint(&w);
@@ -1023,9 +1112,10 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
     {
         let w = ui.as_weak();
         let m = Rc::clone(state);
+        let tx = tx.clone();
         ui.on_play_installed(move || {
             let mut m = m.borrow_mut();
-            m.play();
+            m.play(&tx);
             if let Some(w) = w.upgrade() {
                 m.paint(&w);
             }
@@ -1066,7 +1156,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let tx = tx.clone();
         ui.on_rollback(move || {
             let mut m = m.borrow_mut();
-            if m.busy != Busy::Idle || m.game_running() || m.friends_loading || m.profile_in_use().unwrap_or(true) {
+            if m.busy != Busy::Idle || m.launch_pending || m.close_pending || m.game_running() || m.friends_loading || m.profile_in_use().unwrap_or(true) {
                 return;
             }
             let Some(previous) = install::previous(&m.folder) else { return; };
@@ -1076,29 +1166,22 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                 if let Some(ui) = w.upgrade() { m.paint(&ui); }
                 return;
             }
-            let mut prefs = m.prefs.clone();
-            prefs.auto = false;
-            if let Err(e) = write_preferences(&m.folder, &prefs) {
-                m.message = format!("A restauração não começou: não consegui pausar o auto-update ({e:#}).");
-                if let Some(ui) = w.upgrade() { m.paint(&ui); }
-                return;
-            }
-            m.prefs = prefs;
             m.busy = Busy::Restoring;
-            m.message = "Copiando saves locais conhecidos antes de restaurar…".into();
-            if let Some(ui) = w.upgrade() { ui.set_auto_update(false); }
+            m.message = "Verificando a versão anterior antes de copiar os saves…".into();
             let folder = m.folder.clone();
+            let lock = Arc::clone(&m.launcher_lock);
             let tx = tx.clone();
             std::thread::spawn(move || {
+                let _lock = lock;
                 let rollback = (|| {
-                    let _profile_lock = install::lease_profile(&folder)?;
-                    anyhow::ensure!(install::previous(&folder).is_some_and(|v| v.asset_id == previous.asset_id),
+                    let lease = install::lease_profile(&folder)?;
+                    let old = install::validate_previous(&folder)?;
+                    anyhow::ensure!(old.asset_id == previous.asset_id && old.directory == previous.directory,
                         "a versão anterior mudou; confirme novamente");
                     let backup = saves::backup(&folder, &saves::profile()?)?;
-                    let v = install::activate_previous(&folder)?;
-                    Ok((v, backup))
+                    Ok((old, backup, lease))
                 })();
-                let _ = tx.send(Notification::Restored(rollback));
+                let _ = tx.send(Notification::RollbackReady(rollback));
             });
             if let Some(w) = w.upgrade() {
                 m.paint(&w);
@@ -1220,9 +1303,18 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let m = Rc::clone(state);
         ui.on_generate_report(move || {
             if let Some(ui) = w.upgrade() {
-                let m = m.borrow();
+                let mut m = m.borrow_mut();
+                let baseline = m.report_baseline.clone();
+                if !accept_report_discard(&mut m.report_discard_until, &baseline,
+                    ui.get_report_draft().as_str(), ReportDiscard::Recreate, Instant::now())
+                {
+                    ui.set_report_status("Rascunho editado. Clique em Recriar de novo em até 20 s para descartar, ou salve a cópia.".into());
+                    return;
+                }
                 let tag = m.active.as_ref().map(|a| a.tag.as_str());
-                ui.set_report_draft(reports::draft(m.platform.name(), tag, m.report_stage).into());
+                let draft = reports::draft(m.platform.name(), tag, m.report_stage);
+                ui.set_report_draft(draft.as_str().into());
+                m.report_baseline = draft;
                 ui.set_report_status("Rascunho recriado com a versão e a etapa atuais.".into());
             }
         });
@@ -1232,9 +1324,14 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let m = Rc::clone(state);
         ui.on_save_report(move || {
             if let Some(ui) = w.upgrade() {
-                let m = m.borrow();
-                match reports::save(&m.folder, ui.get_report_draft().as_str()) {
-                    Ok(path) => ui.set_report_status(format!("Salvo em {}", path.display()).into()),
+                let mut m = m.borrow_mut();
+                let draft = ui.get_report_draft();
+                match reports::save(&m.folder, draft.as_str()) {
+                    Ok(path) => {
+                        m.report_baseline = draft.to_string();
+                        m.report_discard_until = None;
+                        ui.set_report_status(format!("Salvo em {}", path.display()).into());
+                    },
                     Err(e) => ui.set_report_status(format!("Não consegui salvar: {e}").into()),
                 }
             }
@@ -1574,6 +1671,10 @@ fn main() -> Result<()> {
         prepared: None,
         recovery: None,
         busy: Busy::Idle,
+        close_pending: false,
+        launch_pending: false,
+        report_baseline: String::new(),
+        report_discard_until: None,
         message: String::new(),
         progress: 0.0,
         child: None,
@@ -1617,6 +1718,35 @@ fn main() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     bind(&ui, &state, &tx);
     let weak = ui.as_weak();
+    let close_state = Rc::clone(&state);
+    let close_view = ui.as_weak();
+    ui.window().on_close_requested(move || {
+        let mut model = close_state.borrow_mut();
+        if let Some(ui) = close_view.upgrade() {
+            let baseline = model.report_baseline.clone();
+            if !model.close_pending && !accept_report_discard(&mut model.report_discard_until,
+                &baseline, ui.get_report_draft().as_str(), ReportDiscard::Close, Instant::now())
+            {
+                drop(model);
+                ui.set_page(5);
+                ui.set_report_status("Rascunho editado. Para descartar, tente fechar novamente em até 20 s. Você também pode salvar a cópia.".into());
+                return CloseRequestResponse::KeepWindowShown;
+            }
+        }
+        if !model.launch_pending && !model.friends_loading && !matches!(model.busy, Busy::Downloading | Busy::Restoring) {
+            return CloseRequestResponse::HideWindow;
+        }
+        model.close_pending = true;
+        if let Some(cancel) = &model.friends_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if model.busy == Busy::Downloading && claim_transfer(&model.transfer_phase, TRANSFER_CANCELLED) {
+            model.cancel.store(true, Ordering::Relaxed);
+        }
+        model.message = "Fechando assim que a instalação ou restauração estiver segura…".into();
+        if let Some(ui) = close_view.upgrade() { model.paint(&ui); }
+        CloseRequestResponse::KeepWindowShown
+    });
     let timer = Timer::default();
     {
         let mut state = state.borrow_mut();
@@ -1639,10 +1769,18 @@ fn main() -> Result<()> {
                 } else {
                     changed = true;
                 }
-                model.handle(event);
+                model.handle(event, &tx);
+                if ui.get_auto_update() != model.prefs.auto {
+                    ui.set_auto_update(model.prefs.auto);
+                }
                 if let Some(message) = model.report_browser_message.take() {
                     ui.set_report_status(message.into());
                 }
+            }
+            if model.close_pending && !model.launch_pending && !model.friends_loading
+                && !matches!(model.busy, Busy::Downloading | Busy::Restoring) {
+                let _ = ui.hide();
+                return;
             }
             if progress_dirty && (changed || now >= model.next_progress_paint) {
                 model.next_progress_paint = now + Duration::from_millis(140);
@@ -1671,7 +1809,7 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            if (ui.get_page() == 2 || model.prefs.invite_notifications)
+            if !model.close_pending && (ui.get_page() == 2 || model.prefs.invite_notifications)
                 && (model.game_running() || model.friends.as_ref().is_some_and(|v| v.live))
                 && Instant::now() >= model.next_friends_refresh
                 && !model.friends_loading
@@ -1699,6 +1837,19 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod transfer_tests {
     use super::*;
+
+    #[test]
+    fn edited_draft_confirmation_is_scoped_to_action_text_and_deadline() {
+        let now = Instant::now();
+        let mut pending = None;
+        assert!(!accept_report_discard(&mut pending, "base", "edit", ReportDiscard::Close, now));
+        assert!(!accept_report_discard(&mut pending, "base", "edit", ReportDiscard::Recreate, now));
+        assert!(!accept_report_discard(&mut pending, "base", "new edit", ReportDiscard::Recreate, now));
+        let expired = now + Duration::from_secs(21);
+        assert!(!accept_report_discard(&mut pending, "base", "new edit", ReportDiscard::Recreate, expired));
+        assert!(accept_report_discard(&mut pending, "base", "new edit", ReportDiscard::Recreate, expired));
+        assert!(pending.is_none());
+    }
 
     #[test]
     fn only_cancellation_or_commit_can_claim_the_boundary() {
