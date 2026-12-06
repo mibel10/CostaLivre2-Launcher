@@ -522,17 +522,31 @@ struct InventoryEntry {
     sha256: String,
 }
 
-fn sha256_file(path: &Path, cancel: &AtomicBool, buffer: &mut [u8]) -> Result<String> {
-    let mut file = File::open(path)?;
+fn sha256_file(path: &Path, size: u64, cancel: &AtomicBool, buffer: &mut [u8]) -> Result<String> {
+    ensure!(size <= MAX_EXPANDED, "tamanho de arquivo fora do limite");
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.len() == size, "arquivo mudou antes da leitura");
+    sha256_exact(file, size, cancel, buffer)
+}
+
+fn sha256_exact(reader: impl Read, size: u64, cancel: &AtomicBool, buffer: &mut [u8]) -> Result<String> {
+    ensure!(!buffer.is_empty(), "buffer de verificação vazio");
+    // A file changing during repair must not make hashing unbounded.
+    let mut reader = reader.take(size.saturating_add(1));
+    let mut hashed = 0u64;
     let mut sha = Sha256::new();
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
-        let read = file.read(buffer)?;
+        let read = reader.read(buffer)?;
         if read == 0 {
             break;
         }
+        hashed += read as u64;
+        ensure!(hashed <= size, "arquivo cresceu durante a verificação");
         sha.update(&buffer[..read]);
     }
+    ensure!(hashed == size, "arquivo incompleto durante a verificação");
     Ok(hex::encode(sha.finalize()))
 }
 
@@ -550,10 +564,12 @@ fn write_inventory(payload: &Path, cancel: &AtomicBool) -> Result<()> {
             } else if ty.is_file() {
                 let relative = path.strip_prefix(payload)?;
                 safe_path(relative)?;
+                let size = entry.metadata()?.len();
                 inventory.push(InventoryEntry {
                     path: relative.to_owned(),
-                    size: entry.metadata()?.len(),
-                    sha256: sha256_file(&path, cancel, &mut buffer)?,
+                    size,
+                    sha256: sha256_file(&path, size, cancel, &mut buffer)
+                        .with_context(|| format!("não consegui verificar {}", relative.display()))?,
                 });
             }
         }
@@ -630,7 +646,9 @@ fn verify_inventory(root: &Path, version: &Installed, full: bool) -> Result<()> 
         );
         if full {
             ensure!(
-                sha256_file(&path, &never_cancel, &mut buffer)? == entry.sha256,
+                sha256_file(&path, entry.size, &never_cancel, &mut buffer)
+                    .with_context(|| format!("arquivo alterado: {}; use Reparar", entry.path.display()))?
+                    == entry.sha256,
                 "arquivo alterado: {}; use Reparar",
                 entry.path.display()
             );
@@ -1186,6 +1204,42 @@ mod tests {
             .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
             .collect::<Vec<_>>();
         assert_eq!(names, [canonical_ten.as_str(), "10.json", "9.json"]);
+    }
+
+    #[test]
+    fn hash_requires_the_exact_snapshot_length() {
+        let mut buffer = [0u8; 2];
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            sha256_exact(&b"abc"[..], 3, &cancel, &mut buffer).unwrap(),
+            hex::encode(Sha256::digest(b"abc"))
+        );
+        assert!(sha256_exact(&b"ab"[..], 3, &cancel, &mut buffer).is_err());
+        // An endless input is stopped after exactly one surplus byte.
+        let mut endless = std::io::repeat(b'x');
+        let mut consumed = 0;
+        let counted = std::io::Read::by_ref(&mut endless);
+        let reader = test_reader(counted, &mut consumed);
+        assert!(sha256_exact(reader, 3, &cancel, &mut buffer).is_err());
+        assert_eq!(consumed, 4);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(sha256_exact(&b""[..], 0, &cancel, &mut buffer).is_err());
+    }
+
+    fn test_reader<'a>(mut source: impl Read + 'a, consumed: &'a mut usize) -> impl Read + 'a {
+        CountingReader(move |buf: &mut [u8]| {
+            let read = source.read(buf)?;
+            *consumed += read;
+            Ok(read)
+        })
+    }
+
+    struct CountingReader<F>(F);
+
+    impl<F: FnMut(&mut [u8]) -> std::io::Result<usize>> Read for CountingReader<F> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            (self.0)(buf)
+        }
     }
 
     #[test]
