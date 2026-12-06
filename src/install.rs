@@ -187,17 +187,27 @@ fn ordered_markers(root: &Path) -> Vec<PathBuf> {
     };
     let mut paths = items
         .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_stem()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.parse::<u128>().ok())
-                .is_some()
-                && p.extension().and_then(|s| s.to_str()) == Some("json")
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension()?.to_str()? != "json" {
+                return None;
+            }
+            let stem = path.file_stem()?.to_str()?;
+            if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let id = stem.parse::<u128>().ok()?;
+            Some((id, path))
         })
         .collect::<Vec<_>>();
-    paths.sort_unstable_by(|a, b| b.cmp(a));
-    paths
+    // Older records may not have fixed-width names. Break numeric ties in favor
+    // of the canonical padded name, without affecting normally generated markers.
+    paths.sort_unstable_by(|(a, a_path), (b, b_path)| {
+        b.cmp(a)
+            .then_with(|| b_path.as_os_str().len().cmp(&a_path.as_os_str().len()))
+            .then_with(|| a_path.cmp(b_path))
+    });
+    paths.into_iter().map(|(_, path)| path).collect()
 }
 
 /// Return the last selected version, even when some of its files need repair.
@@ -1128,6 +1138,28 @@ pub fn install(
 mod tests {
     use super::*;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn activation_markers_sort_by_numeric_sequence_in_mixed_formats() {
+        let root = tempfile::tempdir().unwrap();
+        let active = root.path().join("active");
+        fs::create_dir(&active).unwrap();
+        let canonical_ten = format!("{:039}.json", 10);
+        for name in [
+            "9.json",
+            "10.json",
+            canonical_ten.as_str(),
+            "+11.json",
+            "12.txt",
+        ] {
+            fs::write(active.join(name), []).unwrap();
+        }
+        let names = ordered_markers(root.path())
+            .into_iter()
+            .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(names, [canonical_ten.as_str(), "10.json", "9.json"]);
+    }
 
     #[test]
     fn verification_detects_unity_data_truncation_before_launch() {

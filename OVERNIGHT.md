@@ -12,3 +12,5 @@
 - Uma falha ao sincronizar o pacote atualizado em disco agora aciona a limpeza da versão não publicada, sem remover a versão ativa. Pendente validar com falha real de volume em Windows.
 
 - Verificação desta rodada: 49 testes Linux, incluindo interface; sem teste de falha física de I/O ou execução Windows.
+
+- Ativação/restauração: os registros são ordenados pelo identificador numérico, mesmo se um registro antigo tiver nome sem zeros à esquerda. Empates preferem o nome canônico. Teste de regressão Linux, além da suíte do launcher; execução Windows pendente.
