@@ -8,3 +8,7 @@
 - Segunda rodada: ação principal durante consulta de releases diz Jogar quando o clique abre a versão instalada; atalho não tenta iniciar o jogo durante ativação.
 
 - Terceira rodada: progresso passa a mostrar velocidade medida e previsão aproximada somente com amostras suficientes; instalação e verificação SHA continuam intactas.
+
+- Uma falha ao sincronizar o pacote atualizado em disco agora aciona a limpeza da versão não publicada, sem remover a versão ativa. Pendente validar com falha real de volume em Windows.
+
+- Verificação desta rodada: 49 testes Linux, incluindo interface; sem teste de falha física de I/O ou execução Windows.

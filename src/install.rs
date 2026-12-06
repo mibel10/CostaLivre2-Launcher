@@ -1017,9 +1017,6 @@ impl PreparedInstall {
         rename_write_through(&payload, &destination)?;
         #[cfg(not(windows))]
         fs::rename(&payload, &destination)?;
-        // A visible pointer is never written before the payload's directory entry.
-        sync_dir(&root.join("versions"))?;
-        sync_dir(self.stage.path())?;
         let installed = Installed {
             tag: self.tag,
             asset_id: self.asset_id,
@@ -1028,7 +1025,12 @@ impl PreparedInstall {
             published: self.published,
             inventory_version: 1,
         };
-        match activate(root, &installed, id) {
+        // A visible pointer is never written before the payload's directory entry.
+        // A flush failure takes the same cleanup path as a failed publication.
+        let publication = sync_dir(&root.join("versions"))
+            .and_then(|_| sync_dir(self.stage.path()))
+            .and_then(|_| activate(root, &installed, id));
+        match publication {
             Ok(true) if retain_only_active_and_rollback => prune_completed(root),
             Ok(_) => {
                 // Preserve previous payloads if permission to prune was not
