@@ -105,6 +105,7 @@ pub enum MaintenanceOperation {
     Import,
     Export,
     Republished,
+    Uninstall,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

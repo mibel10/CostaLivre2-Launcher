@@ -316,6 +316,10 @@ fn native_views_render_and_route_actions() {
     assert_eq!(modes.get(), 2);
 
     window.set_size(PhysicalSize::new(1120, 740));
+    ui.set_theme_contrast(false);
+    ui.set_status_text("Jogo instalado.".into());
+    ui.set_launcher_update_status("Nenhuma atualização nova do launcher.".into());
+    ui.set_manage_installed(true);
     click(&ui, 215.0, 719.0);
     assert_eq!(ui.get_launcher_mode(), 2);
     render(&window, 1120, 740, "13-modo-sofa");
@@ -339,4 +343,52 @@ fn native_views_render_and_route_actions() {
         .dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
     assert_eq!(ui.get_launcher_mode(), 0);
     assert_eq!(modes.get(), 4);
+
+    ui.set_status_text("Arquivos do jogo prontos.".into());
+    let open_folder = Rc::new(Cell::new(0));
+    let uninstall = Rc::new(Cell::new(0));
+    let check_folder = open_folder.clone();
+    let check_remove = uninstall.clone();
+    let guard = ui.as_weak();
+    ui.on_manage_action(move |action| {
+        let w = guard.unwrap();
+        assert!(w.get_manage_open());
+        if action == "open" { check_folder.set(check_folder.get() + 1); }
+        if action == "uninstall" {
+            assert!(w.get_manage_confirm());
+            check_remove.set(check_remove.get() + 1);
+        }
+    });
+    ui.set_manage_installed(true);
+    ui.set_manage_allowed(true);
+    ui.set_page(0);
+    ui.set_manage_location("/home/jogador/CostaLivre2/versions/v0.4.0".into());
+    ui.set_maintenance_status("Arquivos verificados.".into());
+    ui.invoke_open_manage();
+    render(&window, 1120, 740, "17-gerenciar");
+    let before = launched.get();
+    click(&ui, 98.0, 31.0);
+    assert!(!ui.get_manage_open());
+    assert_eq!(before, launched.get(), "dismissal cannot click through to the game");
+    ui.invoke_open_manage();
+    click(&ui, 430.0, 434.0);
+    assert_eq!(open_folder.get(), 1);
+    click(&ui, 690.0, 485.0);
+    assert!(ui.get_manage_confirm());
+    assert_eq!(uninstall.get(), 0);
+    click(&ui, 430.0, 453.0);
+    assert!(!ui.get_manage_confirm());
+    assert_eq!(uninstall.get(), 0);
+    click(&ui, 690.0, 485.0);
+    render(&window, 1120, 740, "18-confirmar-remocao");
+    click(&ui, 690.0, 453.0);
+    assert_eq!(uninstall.get(), 1, "confirmation emits one uninstall request");
+    ui.set_manage_open(false);
+    ui.invoke_set_mode(2);
+    window.set_size(PhysicalSize::new(590, 520));
+    render(&window, 590, 520, "19-sofa-minimo");
+    let seq = ui.get_virtual_pad_sequence();
+    click(&ui, 230.0, 495.0);
+    assert_ne!(seq, ui.get_virtual_pad_sequence(), "onscreen controller button routes a command");
+
 }

@@ -5,7 +5,7 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 ## O que já faz
 
 - Abas **Início**, **Novidades**, **Amigos**, **Downloads**, **Configurações** e **Reportar bug**.
-- Consulta automaticamente ao abrir e a cada 10 minutos enquanto está aberto. O botão **Buscar update** faz uma consulta manual.
+- Consulta o jogo e o launcher ao abrir, exceto no modo offline. Enquanto a janela está aberta, o catálogo do jogo é revisto periodicamente. O botão **Buscar update** faz uma consulta manual.
 - Instala, atualiza e abre o mesmo ZIP Windows do jogo nos dois sistemas. No Linux, o launcher continua nativo e abre o jogo via Proton (com `umu-run`) ou Wine. Atualização automática é opcional; a primeira instalação sempre exige clicar em **Instalar**. Uma versão mais antiga só entra por ação explícita de voltar.
 - Mostra progresso, cancela transferências, pode reinstalar a release disponível e volta para a instalação anterior. Baixa o pacote completo, não usa atualizações diferenciais e não retoma um download interrompido.
 - Instala em `%LOCALAPPDATA%\CostaLivre2Launcher` no Windows e `$XDG_DATA_HOME/costa-livre-2-launcher` no Linux (normalmente `~/.local/share/costa-livre-2-launcher`). Cada instalação usa uma pasta diferente e só se torna ativa depois da verificação e extração. Não move nem altera os saves do Unity, nem apaga as versões anteriores automaticamente.
@@ -107,7 +107,7 @@ A tela inicial usa uma ilustração local da cidade selecionada, marca em SVG e 
 
 - **Windows x64:** rode `CostaLivre2-Launcher-Setup-x64.exe` (Inno Setup). Escolha a pasta; o atalho no menu Iniciar é criado e o atalho na área de trabalho é opcional. Para remover, use **Aplicativos instalados** do Windows. O desinstalador não apaga a pasta de dados do jogo.
 - **Linux x64:** dê permissão de execução para `CostaLivre2-Launcher-Linux-x64.AppImage` e abra. Para integrá-lo ao menu, vá em **Configurações → Launcher → Instalar neste PC**. Depois abra pelo atalho; na versão instalada, a mesma seção permite remover o AppImage e o atalho sem tocar no jogo, saves ou prefixo Wine/Proton.
-- **Atualizar o launcher** é independente da atualização do jogo. Pode consultar e baixar em segundo plano ao iniciar (opcional). **Reiniciar e atualizar** só é liberado com o jogo fechado e sem operação ativa. No Linux, a cópia anterior do AppImage fica como arquivo oculto ao lado da nova; no Windows, o Setup reaproveita a instalação registrada. A versão portátil em ZIP/TAR continua disponível, sem auto-update próprio.
+- **Atualizar o launcher** é independente da atualização do jogo. Consulta o canal estável ao abrir sem baixar o instalador. O modo offline impede consultas. Use **Baixar atualização do launcher** para preparar o pacote. **Reiniciar e atualizar** só é liberado com o jogo fechado e sem operação ativa. No Linux, a cópia anterior do AppImage fica como arquivo oculto ao lado da nova; no Windows, o Setup reaproveita a instalação registrada. A versão portátil em ZIP/TAR continua disponível, sem auto-update próprio.
 - O Setup não tem Authenticode por padrão; o Windows pode mostrar um aviso. O update confia no repositório público oficial deste launcher, não em uma chave mantida pelo projeto.
 
 ### Publicar uma atualização do launcher
@@ -132,3 +132,8 @@ informe o mesmo destino em **Ferramentas**. O launcher só reutiliza a cópia de
 de comparar os arquivos novamente, inclusive o progresso. Se a origem mudou,
 escolha um novo destino vazio. É possível cancelar até a etapa de consolidação.
 Nenhuma pasta existente é sobrescrita ou removida nessa operação.
+
+### Modo sofá e gerenciamento
+
+- Modo sofá: use o direcional ou analógico esquerdo para navegar, A para confirmar e B para voltar. Os botões na tela fazem as mesmas ações pelo mouse.
+- **Gerenciar instalação** abre um painel sem sair da janela. Dá para abrir a pasta, verificar ou reparar a instalação e confirmar a remoção das versões gerenciadas. O launcher e seus saves, backups, perfis Proton/Wine e preferências são preservados. Se encontrar arquivos extras na pasta do pacote, o launcher interrompe a remoção em vez de apagá-los.

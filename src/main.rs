@@ -139,6 +139,7 @@ struct Model {
     recovery: Option<String>,
     missing_runtime: Option<compat::MissingRuntime>,
     launcher_update: Option<distribution::Prepared>,
+    launcher_available: Option<String>,
     launcher_update_busy: bool,
     launcher_update_supported: bool,
     launcher_update_message: String,
@@ -211,6 +212,9 @@ enum Notification {
     Friends(u64, Result<costa_livre_launcher::social::Snapshot>),
     BrowserOpened { report: bool, result: Result<()> },
     LauncherUpdate(Result<Option<distribution::Prepared>>),
+    LauncherCatalog(Result<Option<String>>),
+    OpenInstall(Result<()>),
+    Uninstalled(Result<Option<PathBuf>>),
 }
 
 enum ReleaseDiagnostic {
@@ -360,6 +364,7 @@ fn history_text(folder: &Path) -> String {
                 Operation::Backup => "Backup", Operation::Move => "Mudança de pasta",
                 Operation::Import => "Importação", Operation::Export => "Exportação",
                 Operation::Republished => "Release republicada",
+                Operation::Uninstall => "Desinstalação",
             };
             let state = match e.outcome {
                 Outcome::Succeeded => "concluído", Outcome::Failed => "falhou",
@@ -682,6 +687,12 @@ impl Model {
         ui.set_recovery_message(self.recovery.as_deref().unwrap_or_default().into());
         ui.set_runtime_help(self.missing_runtime.map_or("", compat::MissingRuntime::button).into());
         ui.set_launcher_update_status(self.launcher_update_message.clone().into());
+        ui.set_launcher_update_available(self.launcher_available.is_some() || self.launcher_update.is_some());
+        ui.set_manage_installed(self.active.is_some());
+        ui.set_manage_allowed(self.can_maintain());
+        let managed_path = self.active.as_ref().and_then(|v| install::executable_path(&self.folder, v).ok())
+            .and_then(|p| p.parent().map(Path::to_owned)).unwrap_or_else(|| self.folder.clone());
+        ui.set_manage_location(managed_path.to_string_lossy().into_owned().into());
         ui.set_launcher_can_check(!self.prefs.offline && self.launcher_update_supported
             && !self.launcher_update_busy && self.launcher_update.is_none());
         ui.set_launcher_can_apply(self.can_apply_launcher_update());
@@ -1026,6 +1037,28 @@ impl Model {
         });
     }
 
+    fn check_launcher_catalog(&mut self, tx: mpsc::Sender<Notification>) {
+        if self.prefs.offline || self.launcher_update_busy || self.launcher_update.is_some() { return; }
+        self.launcher_update_busy = true;
+        self.launcher_update_message = "Buscando nova versão do launcher…".into();
+        std::thread::spawn(move || { let _ = tx.send(Notification::LauncherCatalog(distribution::check_version())); });
+    }
+
+    fn uninstall_game(&mut self, tx: mpsc::Sender<Notification>) {
+        if !self.can_maintain() || self.profile_in_use().unwrap_or(true) {
+            self.maintenance_status = "Feche o jogo ou aguarde a tarefa atual.".into();
+            return;
+        }
+        let Some(expected) = self.active.clone() else { return; };
+        let root = self.folder.clone();
+        let lock = self.launcher_lock.clone();
+        self.busy = Busy::Restoring;
+        self.maintenance_status = "Removendo as versões gerenciadas…".into();
+        std::thread::spawn(move || {
+            let _ = tx.send(Notification::Uninstalled(install::uninstall_registered(&root, &expected, &lock)));
+        });
+    }
+
     fn check_launcher_update(&mut self, tx: mpsc::Sender<Notification>) {
         if self.prefs.offline || !self.launcher_update_supported
             || self.launcher_update_busy || self.launcher_update.is_some() {
@@ -1153,6 +1186,44 @@ impl Model {
                 self.maintenance_status = "Não consegui confirmar em qual release o save mudou.".into();
             }
             Notification::ExitDiagnosis(..) | Notification::ObservationDone(..) => {}
+            Notification::LauncherCatalog(result) => {
+                self.launcher_update_busy = false;
+                self.launcher_update_message = match result {
+                    Ok(Some(version)) => {
+                        let label = format!("Launcher {version} disponível.");
+                        self.launcher_available = Some(version);
+                        label
+                    }
+                    Ok(None) => {
+                        self.launcher_available = None;
+                        "Nenhuma atualização estável do launcher encontrada.".into()
+                    }
+                    Err(e) => format!("Não consegui consultar o launcher: {e:#}"),
+                };
+            }
+            Notification::OpenInstall(result) => {
+                if let Err(e) = result {
+                    self.maintenance_status = format!("Não consegui abrir a pasta: {e:#}");
+                }
+            }
+            Notification::Uninstalled(result) => {
+                self.busy = Busy::Idle;
+                let version = self.active.as_ref().map(|v| v.tag.clone());
+                self.log_maintenance(Operation::Uninstall,
+                    if result.is_ok() { Outcome::Succeeded } else { Outcome::Failed }, version.as_deref());
+                self.active = install::selected(&self.folder);
+                self.active_display_check.set(None);
+                self.progress = 0.0;
+                self.maintenance_status = match result {
+                    Ok(Some(path)) => format!("Jogo desativado, saves preservados. Restaram arquivos em {}.", path.display()),
+                    Ok(None) => "Jogo desinstalado. Saves e configurações preservados.".into(),
+                    Err(e) => format!("Não desinstalei o jogo: {e:#}"),
+                };
+                self.message = self.maintenance_status.clone();
+                self.recovery = None;
+                self.missing_runtime = None;
+                self.rollback_until = None;
+            }
             Notification::LauncherUpdate(result) => {
                 self.launcher_update_busy = false;
                 self.launcher_update_message = match result {
@@ -1161,7 +1232,10 @@ impl Model {
                         self.launcher_update = Some(update);
                         msg
                     }
-                    Ok(None) => "Nenhuma atualização publicada para esta versão.".into(),
+                    Ok(None) => {
+                        self.launcher_available = None;
+                        "Nenhuma atualização publicada para esta versão.".into()
+                    },
                     Err(e) => format!("Atualização não aplicada: {e:#}"),
                 };
             }
@@ -1733,6 +1807,8 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                             m.cancel_pending_friends();
                             m.remote = None;
                             m.radar = None;
+                            m.launcher_available = None;
+                            m.launcher_update_message = "Modo offline: consulta do launcher pausada.".into();
                             m.last_catalog = None;
                             m.release_diagnostic = None;
                             m.maintenance_status = "Modo offline ativado. Use Jogar para abrir a versão instalada.".into();
@@ -1740,11 +1816,47 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                             m.next_check = Instant::now();
                             m.maintenance_status = "Modo online ativado.".into();
                             m.check(tx.clone());
+                            m.check_launcher_catalog(tx.clone());
                         }
                     }
                 }
                 m.paint(&w);
             }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        let tx = tx.clone();
+        ui.on_manage_action(move |action| {
+            let Some(w) = weak.upgrade() else { return; };
+            let mut m = state.borrow_mut();
+            match action.as_str() {
+                "uninstall" if w.get_manage_open() && w.get_manage_confirm() => m.uninstall_game(tx.clone()),
+                "verify" if w.get_manage_open() => m.maintain("verify", "", "", tx.clone()),
+                "open" if w.get_manage_open() => {
+                    let path = m.active.as_ref().and_then(|v| install::executable_path(&m.folder, v).ok())
+                        .and_then(|p| p.parent().map(Path::to_owned)).filter(|p| p.is_dir())
+                        .unwrap_or_else(|| m.folder.clone());
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        let op = || -> Result<()> {
+                            anyhow::ensure!(path.is_absolute() && path.is_dir(), "pasta indisponível");
+                            #[cfg(windows)]
+                            Command::new("explorer.exe").arg(path).spawn()?;
+                            #[cfg(not(windows))]
+                            anyhow::ensure!(Command::new("xdg-open").arg(path).status()?.success(),
+                                "o gerenciador de arquivos não abriu a pasta");
+                            Ok(())
+                        };
+                        let _ = tx.send(Notification::OpenInstall(op()));
+                    });
+                }
+                "launcher-releases" => open_browser(
+                    "https://github.com/mibel10/CostaLivre2-Launcher/releases".into(), false, tx.clone()),
+                _ => return,
+            }
+            m.paint(&w);
         });
     }
     {
@@ -1763,7 +1875,8 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let tx = tx.clone();
         ui.on_check_launcher_update(move || {
             let mut m = model.borrow_mut();
-            m.check_launcher_update(tx.clone());
+            if m.launcher_available.is_some() { m.check_launcher_update(tx.clone()); }
+            else { m.check_launcher_catalog(tx.clone()); }
             if let Some(ui) = weak.upgrade() { m.paint(&ui); }
         });
     }
@@ -1983,7 +2096,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                 }
                 let check_launcher = proposed.auto_launcher_update && !m.prefs.auto_launcher_update;
                 m.prefs = proposed;
-                if check_launcher { m.check_launcher_update(tx.clone()); }
+                if check_launcher { m.check_launcher_catalog(tx.clone()); }
                 ui.set_preferences_status("".into());
                 if update_changed {
                     m.auto_declined = None;
@@ -2143,6 +2256,18 @@ fn action_focus_key(label: &str) -> &'static str {
         "Trocar cidade" => "play-city",
         "Interface completa" => "mode-exit",
         "Downloads" => "mode-updates",
+        "Cancelar no sofá" => "couch-cancel",
+        "Opções no sofá" => "couch-options",
+        "Gerenciar instalação" => "manage",
+        "Atualização do launcher" => "launcher-notice",
+        "Abrir local" => "manage-folder",
+        "Verificar arquivos" => "manage-verify",
+        "Reparar no painel" => "manage-repair",
+        "Desinstalar…" => "manage-remove",
+        "Manter instalação" => "manage-keep",
+        "Desinstalar jogo" => "manage-confirm",
+        "Fechar gerenciamento" => "manage-close",
+        "Releases do launcher" => "settings-launcher-releases",
         "Miniplayer" => "mode-mini",
         "Modo sofá" => "mode-couch",
         "Abrir releases" => "news-open",
@@ -2174,12 +2299,43 @@ fn action_focus_key(label: &str) -> &'static str {
 
 fn page_actions(ui: &Launcher) -> Vec<UiAction> {
     let mut a: Vec<UiAction> = Vec::new();
+    if ui.get_manage_open() {
+        if ui.get_manage_confirm() {
+            a.push(("Manter instalação", Launcher::invoke_close_manage));
+            if ui.get_manage_allowed() && ui.get_manage_installed() {
+                a.push(("Desinstalar jogo", |w| {
+                    w.invoke_manage_action("uninstall".into());
+                    w.set_manage_confirm(false);
+                }));
+            }
+        } else {
+            a.push(("Abrir local", |w| w.invoke_manage_action("open".into())));
+            if ui.get_manage_allowed() && ui.get_manage_installed() {
+                a.push(("Verificar arquivos", |w| w.invoke_manage_action("verify".into())));
+                if ui.get_can_repair() {
+                    a.push(("Reparar no painel", |w| { w.set_manage_open(false); w.invoke_repair(); }));
+                }
+                a.push(("Desinstalar…", |w| w.set_manage_confirm(true)));
+            }
+            a.push(("Fechar gerenciamento", Launcher::invoke_close_manage));
+        }
+        return a;
+    }
     if ui.get_launcher_mode() != 0 {
         if ui.get_action_enabled() { a.push((primary_action_id(ui), Launcher::invoke_primary)); }
         if ui.get_can_play_installed() && ui.get_action_text() != "Jogar" {
             a.push(("Jogar instalada", Launcher::invoke_play_installed));
         }
-        a.push(("Downloads", |w| { w.invoke_set_mode(0); w.set_page(3); }));
+        if ui.get_can_cancel_transfer() {
+            let id = if ui.get_launcher_mode() == 2 { "Cancelar no sofá" } else { "Downloads" };
+            a.push((id, Launcher::invoke_cancel_transfer));
+        } else {
+            a.push(("Downloads", |w| w.invoke_set_page_with_mode(3)));
+        }
+        if ui.get_launcher_mode() == 2 {
+            a.push(("Gerenciar instalação", Launcher::invoke_open_manage));
+            a.push(("Opções no sofá", |w| w.invoke_set_page_with_mode(4)));
+        }
         a.push(("Interface completa", |w| w.invoke_set_mode(0)));
         return a;
     }
@@ -2208,6 +2364,10 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 a.push(("Ver release", Launcher::invoke_releases));
             } else if !ui.get_busy() {
                 a.push(("Buscar update", Launcher::invoke_refresh));
+            }
+            a.push(("Gerenciar instalação", Launcher::invoke_open_manage));
+            if ui.get_launcher_update_available() {
+                a.push(("Atualização do launcher", |w| w.invoke_set_page_with_mode(4)));
             }
             a.push(("Miniplayer", |w| w.invoke_set_mode(1)));
             a.push(("Modo sofá", |w| w.invoke_set_mode(2)));
@@ -2253,16 +2413,15 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 a.push(("Testar aviso de convite", Launcher::invoke_test_invite));
             }
             if ui.get_launcher_auto_available() {
-                a.push(("Auto-update do launcher", |w| {
-                    w.set_auto_launcher_update(!w.get_auto_launcher_update());
-                    w.invoke_preferences_changed();
-                }));
                 if ui.get_launcher_can_check() {
                     a.push(("Buscar update do launcher", Launcher::invoke_check_launcher_update));
                 }
                 if ui.get_launcher_can_apply() {
                     a.push(("Reiniciar launcher", Launcher::invoke_apply_launcher_update));
                 }
+            }
+            if ui.get_launcher_update_available() && !ui.get_launcher_auto_available() {
+                a.push(("Releases do launcher", |w| w.invoke_manage_action("launcher-releases".into())));
             }
             if !ui.get_desktop_launcher_action().is_empty() {
                 a.push(("Instalação no menu", Launcher::invoke_toggle_desktop_launcher));
@@ -2314,31 +2473,62 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
 struct PadUi {
     tab: i32,
     mode: i32,
+    popup: (bool, bool),
+    virtual_sequence: i32,
     focus: Option<&'static str>,
     hint_key: Option<(i32, u32, Option<&'static str>, &'static str)>,
+}
+impl PadUi {
+    fn switch_context(&mut self, ui: &Launcher) {
+        let popup = (ui.get_manage_open(), ui.get_manage_confirm());
+        if self.tab != ui.get_page() || self.mode != ui.get_launcher_mode() || self.popup != popup {
+            self.tab = ui.get_page();
+            self.mode = ui.get_launcher_mode();
+            self.popup = popup;
+            self.focus = None;
+            self.hint_key = None;
+            // Changing the available action must never re-use an old focus marker.
+            ui.set_pad_focus("".into());
+        }
+    }
 }
 fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
     let focused = ui
         .window()
         .with_winit_window(|w| w.has_focus())
         .unwrap_or(false);
-    if ui.get_page() != nav.tab || ui.get_launcher_mode() != nav.mode {
-        nav.tab = ui.get_page();
-        nav.mode = ui.get_launcher_mode();
-        nav.focus = None;
+    nav.switch_context(ui);
+    let mut actions = pad.poll(focused);
+    let seq = ui.get_virtual_pad_sequence();
+    if seq != nav.virtual_sequence {
+        nav.virtual_sequence = seq;
+        if let Some(action) = match ui.get_virtual_pad_action() {
+            1 => Some(PadAction::PreviousAction),
+            2 => Some(PadAction::NextAction),
+            3 => Some(PadAction::Confirm),
+            4 => Some(PadAction::Back),
+            _ => None,
+        } {
+            actions.push(action);
+        }
     }
-    for ev in pad.poll(focused) {
+    for ev in actions {
+        let was_manage = nav.popup;
+        if nav.focus.is_none() {
+            nav.focus = page_actions(ui).first().map(|a| a.0);
+        }
         match ev {
-            PadAction::PreviousTab | PadAction::NextTab if ui.get_launcher_mode() == 0 => {
+            PadAction::PreviousTab | PadAction::NextTab if ui.get_launcher_mode() == 0 && !ui.get_manage_open() => {
                 let current = (0..7).find(|i| ui.invoke_ordered_page(*i) == ui.get_page()).unwrap_or(0);
                 let step = if ev == PadAction::NextTab { 1 } else { -1 };
                 ui.set_page(ui.invoke_ordered_page((current + step).rem_euclid(7)));
             }
             PadAction::PreviousTab | PadAction::NextTab => {}
+            PadAction::Back if ui.get_manage_open() => ui.invoke_close_manage(),
             PadAction::Back if ui.get_launcher_mode() != 0 => ui.invoke_set_mode(0),
             PadAction::Back if ui.get_runtime_guide_open() => ui.set_runtime_guide_open(false),
             PadAction::Back => ui.set_page(0),
-            PadAction::ScrollPrevious | PadAction::ScrollNext if matches!(ui.get_page(), 1..=3) => {
+            PadAction::ScrollPrevious | PadAction::ScrollNext if matches!(ui.get_page(), 1..=3) && !ui.get_manage_open() && ui.get_launcher_mode() == 0 => {
                 ui.set_pad_scroll_direction(if ev == PadAction::ScrollNext { 1 } else { -1 });
                 ui.set_pad_scroll_sequence(ui.get_pad_scroll_sequence().wrapping_add(1));
             }
@@ -2370,13 +2560,10 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
                 }
             }
         }
-        if ui.get_page() != nav.tab || ui.get_launcher_mode() != nav.mode {
-            nav.tab = ui.get_page();
-            nav.mode = ui.get_launcher_mode();
-            nav.focus = None;
-        }
+        nav.switch_context(ui);
+        if nav.popup != was_manage { break; }
     }
-    let hint = if pad.status() == PadStatus::Connected {
+    let hint = if pad.status() == PadStatus::Connected || ui.get_launcher_mode() == 2 || ui.get_manage_open() {
         let flags = [
             ui.get_invite_test_pending(),
             ui.get_action_enabled(),
@@ -2396,6 +2583,12 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             ui.get_launcher_can_check(),
             ui.get_launcher_can_apply(),
             !ui.get_desktop_launcher_action().is_empty(),
+            ui.get_manage_open(),
+            ui.get_manage_confirm(),
+            ui.get_manage_allowed(),
+            ui.get_manage_installed(),
+            ui.get_launcher_update_available(),
+            ui.get_launcher_mode() == 2,
         ];
         let availability = flags
             .into_iter()
@@ -2554,6 +2747,7 @@ fn main() -> Result<()> {
         recovery: None,
         missing_runtime: None,
         launcher_update: None,
+        launcher_available: None,
         launcher_update_busy: false,
         launcher_update_supported,
         launcher_update_message: if let Some(error) = previous_update_error {
@@ -2650,11 +2844,12 @@ fn main() -> Result<()> {
             let _ = sender.send(Notification::Interrupted(reliability::check_interrupted_transfer(&root)));
         });
         if state.prefs.offline {
+            state.launcher_update_message = "Modo offline: consulta do launcher pausada.".into();
             state.message = preferences_warning.clone().unwrap_or_else(|| "Modo offline. Você pode abrir a versão instalada.".into());
         }
-        if state.prefs.auto_launcher_update {
-            state.check_launcher_update(tx.clone());
-        }
+        state.check_launcher_catalog(tx.clone());
+        // The game catalog already checks as soon as interrupted-transfer recovery finishes.
+        // Startup never downloads a launcher installer; existing game auto-install opt-in remains separate.
         state.paint(&ui);
     }
     let state_timer = Rc::clone(&state);

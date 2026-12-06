@@ -544,6 +544,122 @@ pub fn activate_previous(root: &Path) -> Result<Installed> {
     Ok(old)
 }
 
+/// Remove only launcher-owned packages. Saves, compatibility profiles and user
+/// files are outside the transaction; untracked files prevent an unsafe removal.
+pub fn uninstall_registered(root: &Path, expected: &Installed, lock: &LauncherLock) -> Result<Option<PathBuf>> {
+    ensure!(lock.covers(root), "a trava pertence a outra biblioteca");
+    let _profile = lease_profile(root)?;
+    ensure!(!crate::game_process::running(root)?, "feche o jogo primeiro");
+    let active = root.join("active");
+    let versions = root.join("versions");
+    for path in [&active, &versions] {
+        let meta = fs::symlink_metadata(path)?;
+        ensure!(meta.is_dir() && !redirected(&meta), "pasta da instalação redirecionada");
+    }
+    ensure!(selected(root).is_some_and(|found| found.directory == expected.directory
+        && found.asset_id == expected.asset_id), "a instalação mudou. Abra o gerenciamento novamente");
+
+    let markers = ordered_markers(root);
+    let known = markers.iter().collect::<std::collections::HashSet<_>>();
+    for entry in fs::read_dir(&active)? {
+        let entry = entry?;
+        ensure!(known.contains(&entry.path()), "a biblioteca contém registros não reconhecidos");
+    }
+    let mut payloads = Vec::<PathBuf>::new();
+    for marker in markers {
+        let meta = fs::symlink_metadata(&marker)?;
+        ensure!(!redirected(&meta), "registro da instalação redirecionado");
+        let installed = read_marker(root, &marker).context("registro da instalação inválido")?;
+        ensure!(generated_version_name(&installed.directory), "versão antiga não gerenciada: preserve a pasta");
+        let payload = versions.join(&installed.directory);
+        if !payloads.contains(&payload) {
+            let observed = match fs::symlink_metadata(&payload) {
+                Ok(meta) => Some(meta),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            if let Some(meta) = observed {
+                ensure!(meta.is_dir() && !redirected(&meta), "pasta do jogo redirecionada");
+                ensure!(installed.has_hash_inventory(), "versão sem inventário. Protegi os arquivos locais; confira a pasta manualmente");
+                check_uninstall_inventory(&payload)?;
+                payloads.push(payload);
+            }
+        }
+    }
+
+    let stage = Builder::new().prefix(".cl2-remocao-").tempdir_in(root)?.keep();
+    let mut moved = Vec::new();
+    for payload in payloads {
+        let target = stage.join(payload.file_name().context("pasta inválida")?);
+        if let Err(e) = fs::rename(&payload, &target) {
+            return undo_uninstall(&stage, moved, e);
+        }
+        moved.push((payload, target));
+    }
+    if let Err(e) = fs::rename(&active, stage.join("active")) {
+        return undo_uninstall(&stage, moved, e);
+    }
+    // At this point no marker points to the removed payloads, even after restart.
+    Ok(fs::remove_dir_all(&stage).err().map(|_| stage))
+}
+
+fn redirected(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() { return true; }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return meta.file_attributes() & 0x400 != 0;
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+fn undo_uninstall(stage: &Path, moved: Vec<(PathBuf, PathBuf)>, original: std::io::Error) -> Result<Option<PathBuf>> {
+    let mut restored = true;
+    for (source, staged) in moved.into_iter().rev() {
+        restored &= fs::rename(staged, source).is_ok();
+    }
+    if restored {
+        let _ = fs::remove_dir(stage);
+        return Err(original).context("não consegui mover os arquivos do jogo; a instalação foi preservada");
+    }
+    bail!("não consegui restaurar todos os arquivos; os que restam estão em {}", stage.display())
+}
+
+fn check_uninstall_inventory(payload: &Path) -> Result<()> {
+    let index = payload.join(INVENTORY);
+    let meta = fs::symlink_metadata(&index)?;
+    ensure!(meta.is_file() && !redirected(&meta) && meta.len() <= MAX_INVENTORY_BYTES, "inventário inválido");
+    let data = fs::read(&index)?;
+    let entries: Vec<InventoryEntry> = serde_json::from_slice(&data)?;
+    ensure!(!entries.is_empty() && entries.len() <= MAX_FILES, "inventário vazio ou inválido");
+    let mut files = std::collections::HashSet::new();
+    let mut dirs = std::collections::HashSet::new();
+    for entry in &entries {
+        safe_path(&entry.path)?;
+        files.insert(entry.path.as_path());
+        for dir in entry.path.ancestors().skip(1) { dirs.insert(dir); }
+    }
+    let mut stack = vec![payload.to_owned()];
+    while let Some(path) = stack.pop() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let absolute = entry.path();
+            let rel = absolute.strip_prefix(payload)?;
+            let meta = fs::symlink_metadata(&absolute)?;
+            ensure!(!redirected(&meta), "há um atalho dentro da instalação. Nenhum arquivo foi removido");
+            if meta.is_dir() {
+                ensure!(dirs.contains(rel), "há uma pasta fora do pacote: {}. Mova seus arquivos antes de remover", rel.display());
+                stack.push(absolute);
+            } else {
+                ensure!(meta.is_file() && (rel == Path::new(INVENTORY) || files.contains(rel)),
+                    "há um arquivo fora do pacote: {}. Mova seus arquivos antes de remover", rel.display());
+            }
+        }
+    }
+    Ok(())
+}
+
 const INVENTORY: &str = ".cl2-inventory-v1.json";
 const MAX_INVENTORY_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -1865,6 +1981,39 @@ printf '%s\n' "$WINEPREFIX" "$PWD" "$@" > compat-proof.txt
         });
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn uninstall_preserves_saves_and_refuses_untracked_files_and_open_game() {
+        let root = tempfile::tempdir().unwrap();
+        let (candidate, server) = serve_zip(build_zip(), 185, "safe-remove");
+        let client = Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+        let lock = lock(root.path()).unwrap();
+        let active = install(root.path(), &client, &candidate, &AtomicBool::new(false), 0, |_, _| {}).unwrap();
+        server.join().unwrap();
+
+        let profile = lease_profile(root.path()).unwrap();
+        assert!(uninstall_registered(root.path(), &active, &lock).is_err());
+        drop(profile);
+        let payload = root.path().join("versions").join(&active.directory);
+        let extra = payload.join("Minha-config-personalizada.txt");
+        fs::write(&extra, "não apagar").unwrap();
+        assert!(uninstall_registered(root.path(), &active, &lock).is_err());
+        assert_eq!(fs::read(&extra).unwrap(), "não apagar".as_bytes());
+        assert!(selected(root.path()).is_some());
+        fs::remove_file(extra).unwrap();
+
+        for folder in ["save-backups", "wine-prefix", "proton-prefix", "versions/arquivos-de-outro-jogo"] {
+            let path = root.path().join(folder);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("dados"), b"guardar").unwrap();
+        }
+        assert!(uninstall_registered(root.path(), &active, &lock).unwrap().is_none());
+        assert!(selected(root.path()).is_none());
+        assert!(!payload.exists());
+        for folder in ["save-backups", "wine-prefix", "proton-prefix", "versions/arquivos-de-outro-jogo"] {
+            assert_eq!(fs::read(root.path().join(folder).join("dados")).unwrap(), b"guardar");
+        }
     }
 
     #[test]

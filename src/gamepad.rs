@@ -1,8 +1,8 @@
 //! Desktop gamepad input mapped to launcher actions rather than synthetic key presses.
 
-use gilrs::{Button, EventType, GamepadId, Gilrs};
+use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -31,6 +31,7 @@ pub enum PadStatus {
 pub struct GamepadInput {
     backend: Option<Gilrs>,
     held: HashSet<(GamepadId, Button)>,
+    stick: HashMap<GamepadId, i8>,
     owner: Option<(GamepadId, Instant)>,
     active_last_poll: bool,
     discarding_backlog: bool,
@@ -42,6 +43,7 @@ impl GamepadInput {
         Self {
             backend: Gilrs::new().ok(),
             held: HashSet::new(),
+            stick: HashMap::new(),
             owner: None,
             active_last_poll: false,
             discarding_backlog: false,
@@ -77,6 +79,7 @@ impl GamepadInput {
             match event.event {
                 EventType::Connected | EventType::Disconnected => {
                     self.held.retain(|(id, _)| *id != event.id);
+                    self.stick.remove(&event.id);
                     if self.owner.is_some_and(|(id, _)| id == event.id) {
                         self.owner = None;
                     }
@@ -101,8 +104,28 @@ impl GamepadInput {
                     self.owner = Some((event.id, now));
                     actions.push(action);
                 }
-                // Ignore repeats, raw axis updates, and button value changes; the
-                // Gilrs default D-pad filter already normalizes hat axes to buttons.
+                EventType::AxisChanged(Axis::LeftStickY, value, _) => {
+                    let state = self.stick.entry(event.id).or_default();
+                    let next = stick_step(*state, value);
+                    let crossed = *state == 0 && next != 0;
+                    *state = next;
+                    if !dispatch || !crossed || backend.connected_gamepad(event.id).is_none() {
+                        continue;
+                    }
+                    let now = Instant::now();
+                    if self.owner.is_some_and(|(owner, last)| {
+                        owner != event.id && now.duration_since(last) < OWNER_GRACE
+                    }) {
+                        continue;
+                    }
+                    self.owner = Some((event.id, now));
+                    actions.push(if next > 0 {
+                        PadAction::PreviousAction
+                    } else {
+                        PadAction::NextAction
+                    });
+                }
+                // Ignore repeats and other axes. Gilrs also normalizes D-pad hats.
                 _ => {}
             }
         }
@@ -116,6 +139,20 @@ impl GamepadInput {
 impl Default for GamepadInput {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn stick_step(old: i8, value: f32) -> i8 {
+    if !value.is_finite() || value.abs() <= 0.34 {
+        0
+    } else if old != 0 {
+        old
+    } else if value >= 0.62 {
+        1
+    } else if value <= -0.62 {
+        -1
+    } else {
+        0
     }
 }
 
@@ -138,6 +175,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stick_requires_a_fresh_move_past_the_dead_zone() {
+        assert_eq!(stick_step(0, 0.50), 0);
+        assert_eq!(stick_step(0, 0.70), 1);
+        assert_eq!(stick_step(1, -0.81), 1);
+        assert_eq!(stick_step(1, 0.36), 1);
+        assert_eq!(stick_step(1, 0.34), 0);
+        assert_eq!(stick_step(0, -0.71), -1);
+    }
+
+    #[test]
     fn bumpers_change_tabs_without_binding_analog_triggers() {
         assert_eq!(
             map_button(Button::LeftTrigger),
@@ -152,7 +199,10 @@ mod tests {
     fn dpad_and_face_buttons_use_stable_physical_layout() {
         assert_eq!(map_button(Button::DPadUp), Some(PadAction::PreviousAction));
         assert_eq!(map_button(Button::DPadDown), Some(PadAction::NextAction));
-        assert_eq!(map_button(Button::DPadLeft), Some(PadAction::ScrollPrevious));
+        assert_eq!(
+            map_button(Button::DPadLeft),
+            Some(PadAction::ScrollPrevious)
+        );
         assert_eq!(map_button(Button::DPadRight), Some(PadAction::ScrollNext));
         assert_eq!(map_button(Button::South), Some(PadAction::Confirm));
         assert_eq!(map_button(Button::East), Some(PadAction::Back));
