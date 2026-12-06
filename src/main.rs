@@ -259,7 +259,7 @@ impl Model {
         let committing = downloading && phase == TRANSFER_COMMITTING;
         let running = self.game_running();
         let can_background_update =
-            running && has_game && self.newer() && self.prefs.background_downloads;
+            running && has_game && self.busy == Busy::Idle && self.newer() && self.prefs.background_downloads;
         let action = if self.busy == Busy::Restoring {
             "Restaurando…"
         } else if self.profile_error.is_some() && !downloading {
@@ -272,8 +272,8 @@ impl Model {
             "Instalando…"
         } else if self.friends_helper {
             "Sincronizando…"
-        } else if self.busy == Busy::Checking && !has_game {
-            "Consultando…"
+        } else if self.busy == Busy::Checking {
+            if has_game { "Jogar" } else { "Consultando…" }
         } else if self.newer() {
             if has_game { "Atualizar" } else { "Instalar" }
         } else if has_game {
@@ -494,7 +494,9 @@ impl Model {
     fn play(&mut self) {
         if self.game_running()
             || self.busy == Busy::Restoring
-            || (self.busy == Busy::Downloading && !self.prefs.background_downloads)
+            || (self.busy == Busy::Downloading
+                && (!self.prefs.background_downloads
+                    || self.transfer_phase.load(Ordering::Acquire) == TRANSFER_COMMITTING))
             || self.friends_helper
         {
             return;
