@@ -653,11 +653,12 @@ pub fn launch_with_args(root: &Path, version: &Installed, args: &[&str]) -> Resu
 async fn until_cancel<F: std::future::Future>(future: F, cancel: &AtomicBool) -> Result<F::Output> {
     let mut pending = std::pin::pin!(future);
     loop {
+        ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
         if let Ok(result) = tokio::time::timeout(Duration::from_millis(125), pending.as_mut()).await
         {
+            ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
             return Ok(result);
         }
-        ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
     }
 }
 
@@ -718,14 +719,20 @@ async fn transfer(
     download_kib_per_second: u64,
     notify: &mut impl FnMut(f32, String),
 ) -> Result<()> {
-    let free = fs2::available_space(archive.parent().unwrap())?;
+    ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
+    let free = fs2::available_space(archive.parent().context("pasta do download ausente")?)?;
     ensure!(
-        c.size <= MAX_ARCHIVE && free > c.size + 96 * 1024 * 1024,
+        c.size > 0 && c.size <= MAX_ARCHIVE && free > c.size + 96 * 1024 * 1024,
         "espaço insuficiente para baixar"
     );
     let mut resp = until_cancel(client.get(c.url.clone()).send(), cancel)
         .await??
         .error_for_status()?;
+    ensure!(
+        resp.status() == reqwest::StatusCode::OK,
+        "o servidor não retornou o pacote completo (HTTP {})",
+        resp.status()
+    );
     if let Some(n) = resp.content_length() {
         ensure!(n == c.size, "tamanho da release não confere");
     }
@@ -1140,6 +1147,26 @@ mod tests {
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     #[test]
+    fn transfer_cancel_precedes_poll_and_discarded_ready_value() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancel = AtomicBool::new(true);
+        let ran = std::cell::Cell::new(false);
+        let result = runtime.block_on(until_cancel(async { ran.set(true) }, &cancel));
+        assert!(result.is_err());
+        assert!(!ran.get());
+
+        cancel.store(false, Ordering::Relaxed);
+        let result = runtime.block_on(until_cancel(
+            async { cancel.store(true, Ordering::Relaxed) },
+            &cancel,
+        ));
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn activation_markers_sort_by_numeric_sequence_in_mixed_formats() {
         let root = tempfile::tempdir().unwrap();
         let active = root.path().join("active");
@@ -1351,10 +1378,13 @@ mod tests {
         assert!(install(root.path(), &client, &second, &flag, 0, |_, _| {}).is_err());
         server.join().unwrap();
         assert_eq!(installed(root.path()).unwrap().tag, "v1");
-        let (third, server) = serve_zip(archive.clone(), 13, "v3");
+        // The canceled attempt does not need a server: it must stop before polling HTTP.
+        let mut third = first.clone();
+        third.tag = "v3".into();
+        third.asset_id = 13;
         flag.store(true, Ordering::Relaxed);
-        assert!(install(root.path(), &client, &third, &flag, 0, |_, _| {}).is_err());
-        server.join().unwrap();
+        let result = install(root.path(), &client, &third, &flag, 0, |_, _| {});
+        assert!(result.unwrap_err().to_string().contains("download cancelado"));
         assert_eq!(installed(root.path()).unwrap().directory, v1.directory);
         let (fourth, server) = serve_zip(archive, 14, "v4");
         flag.store(false, Ordering::Relaxed);

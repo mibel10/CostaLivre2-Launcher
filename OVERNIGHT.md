@@ -16,3 +16,5 @@
 - Ativação/restauração: os registros são ordenados pelo identificador numérico, mesmo se um registro antigo tiver nome sem zeros à esquerda. Empates preferem o nome canônico. Teste de regressão Linux, além da suíte do launcher; execução Windows pendente.
 
 - Backup antes da restauração: recusa perfil, saves e destino redirecionados detectáveis; confere o tamanho antes de abrir, no descritor e durante a cópia. Arquivo crescente não passa do limite por arquivo mais um byte, e tamanho divergente aborta a restauração em vez de ativar outra versão com backup parcial. Regressões Linux para arquivos de tamanho variável e destino simbólico. Não substitui a proteção do perfil do próprio jogo; Windows ainda precisa de teste nativo.
+
+- Cancelamento do download: verifica antes de consultar a rede e novamente ao receber a resposta, inclusive se o cancelamento disputar com o último bloco. Um download integral exige HTTP 200, além das verificações já existentes de tamanho e SHA-256. Regressão cobre cancelamento antes de iniciar e no instante em que o resultado fica pronto; Windows nativo pendente.
