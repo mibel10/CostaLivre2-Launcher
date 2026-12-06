@@ -200,6 +200,8 @@ export component Launcher inherits Window {
     in property <string> radar-cities;
     in property <string> radar-missions;
     in property <string> recovery-message;
+    in property <string> runtime-help;
+    in property <string> runtime-hint;
     in property <bool> confirm-recovery;
     in property <bool> can-play-installed;
     in property <string> version-text: "Não instalado";
@@ -232,6 +234,7 @@ export component Launcher inherits Window {
     callback rollback();
     callback preferences-changed();
     callback releases();
+    callback runtime-guide();
 
     private property <[string]> tabs: ["Jogar", "Notícias", "Amigos", "Atualizações", "Configurações", "Reportar bug"];
     private property <[image]> tab-icons: [@image-url("../assets/coast-play.svg"), @image-url("../assets/coast-news.svg"), @image-url("../assets/coast-friends.svg"), @image-url("../assets/coast-update.svg"), @image-url("../assets/coast-settings.svg"), @image-url("../assets/coast-report.svg")];
@@ -320,12 +323,13 @@ export component Launcher inherits Window {
             if root.download-running || root.progress > 0.0: ProgressRail {
                 x: 16px; y: 58px; width: parent.width - 175px; amount: root.progress; }
             Tag { x: 16px; y: 77px; width: parent.width - 174px;
-                text: root.version-text + "   ·   " + root.available-text + "   ·   " + (root.beta ? "Estável + beta" : "Estável");
+                text: root.runtime-help != "" && !root.download-running ? root.runtime-hint : root.version-text + "   ·   " + root.available-text + "   ·   " + (root.beta ? "Estável + beta" : "Estável");
                 color: Colors.muted; }
             Action { x: parent.width - 151px; y: 33px; width: 135px;
-                pad-focused: root.pad-focus == "status"; label: root.committing-transfer ? "Consolidando" : root.download-running ? (root.can-cancel-transfer ? "Cancelar" : "Cancelando") : root.recovery-message != "" && root.can-rollback ? "Recuperar" : root.has-release-link ? "Ver release" : "Buscar atualização";
+                pad-focused: root.pad-focus == "status"; label: root.committing-transfer ? "Consolidando" : root.download-running ? (root.can-cancel-transfer ? "Cancelar" : "Cancelando") : root.runtime-help != "" ? root.runtime-help : root.recovery-message != "" && root.can-rollback ? "Recuperar" : root.has-release-link ? "Ver release" : "Buscar atualização";
                 available: !root.busy || root.can-cancel-transfer; activated => {
                     if root.can-cancel-transfer { root.cancel-transfer(); }
+                    else if root.runtime-help != "" { root.runtime-guide(); }
                     else if root.recovery-message != "" && root.can-rollback { root.page = 3; }
                     else if root.has-release-link { root.releases(); }
                     else { root.refresh(); }

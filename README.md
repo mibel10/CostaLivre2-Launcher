@@ -65,6 +65,15 @@ Instale **Proton via [umu-launcher](https://github.com/Open-Wine-Components/umu-
 
 O perfil fica em `proton-prefix` ou `wine-prefix` dentro da pasta do launcher e não é substituído quando o jogo atualiza. Builds Linux antigas já instaladas ainda abrem direto. A primeira troca de uma instalação Linux nativa para a edição Windows exige clicar em **Atualizar**, mesmo com atualização automática ligada. Essa troca preserva os saves Linux antigos no perfil original, mas **não os importa** para o perfil Windows.
 
+### Instalar Wine
+
+Se você tentar **Jogar** sem um runtime compatível, o launcher mostra **Instalar Wine** e abre este guia. Ele não instala pacotes sozinho nem altera a instalação do jogo.
+
+- No **CachyOS** ou **Arch Linux**, em um sistema atualizado, rode `sudo pacman -S wine` no terminal. Veja o [guia do CachyOS](https://wiki.cachyos.org/pt/configuration/gaming/#wine-cachyos).
+- Em outras distribuições, procure por **Wine** no gerenciador de aplicativos ou instale o pacote pelo repositório oficial da sua distribuição.
+- Depois de instalar, feche e reabra o launcher e clique **Jogar**. Não precisa baixar o jogo de novo. Steam e Proton não são obrigatórios se você instalou o Wine.
+- Se você já jogava com Proton e falta o `umu-run`, o botão **Guia do Proton** abre as instruções do [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher), preservando seu perfil anterior.
+
 ## Publicar a primeira build jogável no launcher
 
 1. Abra [mibel10/CostaLivre2-Downloads → Releases](https://github.com/mibel10/CostaLivre2-Downloads/releases).

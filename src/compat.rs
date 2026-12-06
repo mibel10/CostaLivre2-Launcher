@@ -23,8 +23,52 @@ pub fn uses_compat(exe: &Path) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
 }
 
+/// An absent runner is not a damaged game installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingRuntime {
+    Wine,
+    Proton,
+}
+
+impl MissingRuntime {
+    pub fn button(self) -> &'static str {
+        match self {
+            Self::Wine => "Instalar Wine",
+            Self::Proton => "Guia do Proton",
+        }
+    }
+
+    pub fn guide(self) -> &'static str {
+        match self {
+            Self::Wine => "https://github.com/mibel10/CostaLivre2-Launcher#instalar-wine",
+            Self::Proton => "https://github.com/Open-Wine-Components/umu-launcher#packaging",
+        }
+    }
+
+    pub fn next_step(self) -> &'static str {
+        match self {
+            Self::Wine => {
+                "Instale o Wine e clique em Jogar de novo. Não precisa baixar o jogo novamente."
+            }
+            Self::Proton => "Instale o umu-run para voltar a usar o seu perfil Proton.",
+        }
+    }
+}
+
+impl std::fmt::Display for MissingRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Wine => "Wine não encontrado.",
+            Self::Proton => "umu-run não encontrado para seu perfil Proton.",
+        })
+    }
+}
+
+impl std::error::Error for MissingRuntime {}
+
 #[cfg(target_os = "linux")]
 pub(crate) mod linux {
+    use super::MissingRuntime;
     use anyhow::{Context, Result, bail, ensure};
     use std::{
         env, fs,
@@ -92,9 +136,9 @@ pub(crate) mod linux {
         path: &std::ffi::OsStr,
     ) -> Result<Command> {
         let runner = choose(root, path)?;
-        let binary = runner.binary(path).with_context(|| match runner {
-            Runner::Wine => "instale Wine (wine ou wine64 no PATH) para abrir este jogo. Para uma primeira instalação, você também pode usar Proton com umu-run",
-            Runner::Proton => "instale ou recoloque umu-run no PATH para abrir o jogo com seu perfil Proton",
+        let binary = runner.binary(path).ok_or(match runner {
+            Runner::Wine => MissingRuntime::Wine,
+            Runner::Proton => MissingRuntime::Proton,
         })?;
         let prefix = runner.prefix(root);
         match fs::DirBuilder::new().mode(0o700).create(&prefix) {
@@ -184,7 +228,12 @@ pub(crate) mod linux {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().as_os_str();
             let exe = dir.path().join("Costa Livre 2.exe");
-            assert!(make_command(dir.path(), &exe, dir.path(), path).is_err());
+            assert_eq!(
+                make_command(dir.path(), &exe, dir.path(), path)
+                    .unwrap_err()
+                    .downcast_ref(),
+                Some(&MissingRuntime::Wine),
+            );
             assert!(!dir.path().join("wine-prefix").exists());
             binary(dir.path(), "wine64");
             binary(dir.path(), "umu-run");
@@ -197,7 +246,12 @@ pub(crate) mod linux {
                 Some(dir.path().join("proton-prefix").as_os_str())
             );
             fs::remove_file(dir.path().join("umu-run")).unwrap();
-            assert!(make_command(dir.path(), &exe, dir.path(), path).is_err());
+            assert_eq!(
+                make_command(dir.path(), &exe, dir.path(), path)
+                    .unwrap_err()
+                    .downcast_ref(),
+                Some(&MissingRuntime::Proton),
+            );
         }
 
         #[test]

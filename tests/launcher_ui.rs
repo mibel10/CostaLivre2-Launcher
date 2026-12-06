@@ -134,6 +134,16 @@ fn native_views_render_and_route_actions() {
         113,
         "the home release button opens the release"
     );
+    let guide_count = Rc::new(Cell::new(0));
+    let guide = guide_count.clone();
+    ui.on_runtime_guide(move || guide.set(guide.get() + 1));
+    ui.set_runtime_help("Instalar Wine".into());
+    click(&ui, 685.0, 535.0);
+    assert_eq!(guide_count.get(), 1, "Wine guide takes precedence over release");
+    assert_eq!(launched.get(), 113);
+    ui.set_runtime_help("Guia do Proton".into());
+    click(&ui, 685.0, 535.0);
+    assert_eq!(guide_count.get(), 2);
     let cancel_count = Rc::new(Cell::new(0));
     let cancel = cancel_count.clone();
     ui.on_cancel_transfer(move || cancel.set(cancel.get() + 1));
@@ -149,6 +159,8 @@ fn native_views_render_and_route_actions() {
     ui.set_committing_transfer(false);
     ui.set_download_running(false);
     ui.set_busy(false);
+    assert_eq!(guide_count.get(), 2, "downloads take priority over runtime help");
+    ui.set_runtime_help("".into());
     ui.set_recovery_message("Falha ao iniciar o jogo.".into());
     ui.set_can_rollback(true);
     click(&ui, 685.0, 535.0);

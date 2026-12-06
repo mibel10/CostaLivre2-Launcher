@@ -74,6 +74,7 @@ struct Model {
     radar: Option<release::PatchRadar>,
     prepared: Option<install::PreparedInstall>,
     recovery: Option<String>,
+    missing_runtime: Option<compat::MissingRuntime>,
     busy: Busy,
     close_pending: bool,
     launch_pending: bool,
@@ -340,6 +341,8 @@ impl Model {
                 && (!downloading || self.prefs.background_downloads),
         );
         ui.set_recovery_message(self.recovery.as_deref().unwrap_or_default().into());
+        ui.set_runtime_help(self.missing_runtime.map_or("", compat::MissingRuntime::button).into());
+        ui.set_runtime_hint(self.missing_runtime.map_or("", compat::MissingRuntime::next_step).into());
         ui.set_confirm_recovery(
             self.rollback_until
                 .is_some_and(|(_, until)| Instant::now() < until),
@@ -557,6 +560,7 @@ impl Model {
         let args = low_profile::LowProfile::from_enabled(self.prefs.low_profile).command_args();
         let lock = Arc::clone(&self.launcher_lock);
         let tx = tx.clone();
+        self.missing_runtime = None;
         self.launch_pending = true;
         if self.busy != Busy::Downloading {
             self.message = "Verificando os arquivos do jogo…".into();
@@ -735,6 +739,14 @@ impl Model {
                     }
                     Err(err) => {
                         self.report_stage = reports::Stage::Start;
+                        if let Some(runtime) = err.downcast_ref::<compat::MissingRuntime>() {
+                            self.missing_runtime = Some(*runtime);
+                            self.recovery = None;
+                            if self.busy != Busy::Downloading {
+                                self.message = runtime.to_string();
+                            }
+                            return;
+                        }
                         let tag = self.active.as_ref().map_or("o jogo", |v| v.tag.as_str());
                         self.recovery = Some(format!("Não consegui abrir {tag}: {err:#}"));
                         if self.busy != Busy::Downloading {
@@ -898,6 +910,7 @@ impl Model {
                         self.active_display_check.set(None);
                         self.active = Some(v);
                         self.recovery = None;
+                        self.missing_runtime = None;
                     }
                     Err(e) => {
                         self.report_stage = reports::Stage::Restore;
@@ -918,6 +931,7 @@ impl Model {
                 self.active_display_check.set(None);
                 self.active = Some(active);
                 self.recovery = None;
+                self.missing_runtime = None;
                 self.install_retry_count = 0;
                 self.progress = 1.0;
             }
@@ -1365,6 +1379,15 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
     {
         let m = Rc::clone(state);
         let tx = tx.clone();
+        ui.on_runtime_guide(move || {
+            if let Some(runtime) = m.borrow().missing_runtime {
+                open_browser(runtime.guide().into(), false, tx.clone());
+            }
+        });
+    }
+    {
+        let m = Rc::clone(state);
+        let tx = tx.clone();
         ui.on_releases(move || {
             let url = m.borrow().release_diagnostic.as_ref()
                 .and_then(ReleaseDiagnostic::release_url)
@@ -1405,7 +1428,7 @@ fn action_focus_key(label: &str) -> &'static str {
     match label {
         "Jogar" | "Atualizar" | "Instalar" | "Reparar" => "play",
         "Jogar instalada" => "play-installed",
-        "Cancelar download" | "Recuperar instalação" | "Ver release" | "Buscar update" => "status",
+        "Cancelar download" | "Recuperar instalação" | "Ver release" | "Buscar update" | "Instalar Wine" | "Guia do Proton" => "status",
         "Trocar cidade" => "play-city",
         "Abrir releases" => "news-open",
         "Sincronizar amigos" => "friends-refresh",
@@ -1440,6 +1463,9 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             }
             if ui.get_can_cancel_transfer() {
                 a.push(("Cancelar download", Launcher::invoke_cancel_transfer));
+            } else if !ui.get_busy() && !ui.get_runtime_help().is_empty() {
+                let label = if ui.get_runtime_help() == "Instalar Wine" { "Instalar Wine" } else { "Guia do Proton" };
+                a.push((label, Launcher::invoke_runtime_guide));
             } else if ui.get_recovery_message() != "" && ui.get_can_rollback() {
                 a.push(("Recuperar instalação", |w| w.set_page(3)));
             } else if !ui.get_busy() && ui.get_has_release_link() {
@@ -1689,6 +1715,7 @@ fn main() -> Result<()> {
         radar: None,
         prepared: None,
         recovery: None,
+        missing_runtime: None,
         busy: Busy::Idle,
         close_pending: false,
         launch_pending: false,
