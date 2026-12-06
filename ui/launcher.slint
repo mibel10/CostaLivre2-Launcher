@@ -332,6 +332,7 @@ export component Launcher inherits Window {
     in property <string> maintenance-location;
     in property <string> maintenance-runtime;
     in property <bool> maintenance-busy;
+    in property <bool> maintenance-cancel;
     in property <bool> maintenance-linux;
     in property <bool> offline;
     in property <bool> offline-toggle-available;
@@ -512,7 +513,7 @@ export component Launcher inherits Window {
                 width: 100%; height: 100%;
                 status: root.maintenance-status; history: root.maintenance-history; fingerprint: root.maintenance-fingerprint;
                 location: root.maintenance-location; runtime: root.maintenance-runtime;
-                busy: root.maintenance-busy; linux: root.maintenance-linux; offline: root.offline;
+                busy: root.maintenance-busy; cancel-available: root.maintenance-cancel; linux: root.maintenance-linux; offline: root.offline;
                 offline-toggle-available: root.offline-toggle-available;
                 execute(action, path, proof) => { root.maintenance-action(action, path, proof); }
                 toggle-offline => { root.toggle-offline(); }

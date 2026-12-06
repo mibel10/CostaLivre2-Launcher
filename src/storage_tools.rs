@@ -172,7 +172,14 @@ pub fn export_bundle(
     candidate: &Candidate,
     destination: &Path,
     cancel: &AtomicBool,
-    mut notify: impl FnMut(f32, String),
+    notify: impl FnMut(f32, String),
+) -> Result<String> {
+    export_bundle_with_gate(candidate, destination, cancel, notify, || !cancel.load(Ordering::Acquire))
+}
+
+pub fn export_bundle_with_gate(
+    candidate: &Candidate, destination: &Path, cancel: &AtomicBool,
+    mut notify: impl FnMut(f32, String), gate: impl FnOnce() -> bool,
 ) -> Result<String> {
     let destination = new_destination(destination)?;
     let parent = destination
@@ -233,7 +240,7 @@ pub fn export_bundle(
     );
     let fingerprint = hex::encode(output.1.finalize());
     bundle.as_file().sync_all()?;
-    uncancelled(cancel)?;
+    ensure!(gate(), "operação cancelada");
     bundle
         .persist_noclobber(&destination)
         .context("não consegui gravar o arquivo de transferência")?;
@@ -592,14 +599,25 @@ pub fn move_install_with_commit<T>(
     destination: &Path,
     launcher: &install::LauncherLock,
     cancel: &AtomicBool,
-    mut notify: impl FnMut(f32, String),
+    notify: impl FnMut(f32, String),
     commit: impl FnOnce(PathBuf) -> Result<T>,
+) -> Result<T> {
+    move_install_with_gate(source, destination, launcher, cancel, notify, commit,
+        || !cancel.load(Ordering::Acquire))
+}
+
+/// Publish once after exchanging the cancellation token for a commit token.
+pub fn move_install_with_gate<T>(
+    source: &Path, destination: &Path, launcher: &install::LauncherLock,
+    cancel: &AtomicBool, mut notify: impl FnMut(f32, String),
+    commit: impl FnOnce(PathBuf) -> Result<T>, gate: impl FnOnce() -> bool,
 ) -> Result<T> {
     ensure!(launcher.covers(source), "trava de outra instalação");
     let original = source.canonicalize()?;
-    let destination = new_destination(destination)?;
+    let leaf = destination.file_name().context("escolha um nome para o destino")?;
+    let destination = absolute_parent(destination)?.join(leaf);
     ensure!(
-        !destination.starts_with(&original),
+        !destination.starts_with(&original) && !original.starts_with(&destination),
         "escolha um destino fora da instalação atual"
     );
     ensure!(
@@ -622,6 +640,23 @@ pub fn move_install_with_commit<T>(
     let active = install::selected(source).context("nenhuma instalação para mover")?;
     let previous = install::previous(source);
     uncancelled(cancel)?;
+    if let Ok(meta) = fs::symlink_metadata(&destination) {
+        ensure!(meta.is_dir() && !redirected(&meta) && destination.canonicalize()? == destination,
+            "o destino existente não é uma pasta acessível e direta");
+        let target = install::selected(&destination).context("cópia existente sem versão ativa")?;
+        ensure!(target.directory == active.directory && target.asset_id == active.asset_id,
+            "a cópia existente não corresponde à versão ativa");
+        let _target_lease = install::lease_profile(&destination)?;
+        ensure!(!game_process::running(&destination)?, "feche o jogo na pasta de destino");
+        notify(0.1, "Comparando a cópia existente com a instalação atual…".into());
+        compare_relocated_tree(&original, &destination, Path::new(""), 0, cancel, &mut vec![0; BUFFER * 2])?;
+        install::verify_installed_full(&destination, &target)?;
+        if let Some(previous) = &previous { install::verify_installed_full(&destination, previous)?; }
+        ensure!(gate(), "operação cancelada");
+        let result = commit(destination)?;
+        notify(1.0, "Cópia existente revalidada. A pasta original foi preservada.".into());
+        return Ok(result);
+    }
     let parent = destination.parent().context("pasta de destino ausente")?;
     notify(0.02, "Conferindo espaço no destino…".into());
     let total_bytes = tree_bytes(&original, Path::new(""), 0, cancel)?;
@@ -661,6 +696,7 @@ pub fn move_install_with_commit<T>(
         "o jogo foi iniciado durante a cópia"
     );
     uncancelled(cancel)?;
+    ensure!(gate(), "operação cancelada");
     // Lock down publication. A caller-selected path must never replace an
     // existing file or folder.
     publish_tree(staging.path(), &destination)?;
@@ -675,6 +711,70 @@ pub fn move_install_with_commit<T>(
         "Nova pasta verificada. A original foi preservada.".into(),
     );
     Ok(result)
+}
+
+/// Refuse arbitrary destinations: retry is allowed only when every retained
+/// byte and every allowed runtime link still agrees with the current source.
+fn compare_relocated_tree(source: &Path, target: &Path, relative: &Path, depth: usize,
+    cancel: &AtomicBool, buffer: &mut [u8]) -> Result<()> {
+    uncancelled(cancel)?;
+    ensure!(depth <= 64, "estrutura de pastas profunda demais para comparar");
+    if skip_entry(relative) || relative == Path::new("maintenance-history.json") ||
+        relative == Path::new(".maintenance-history.lock") {
+        return Ok(());
+    }
+    let a = source.join(relative);
+    let b = target.join(relative);
+    let x = fs::symlink_metadata(&a).context("a origem mudou após a cópia")?;
+    let y = fs::symlink_metadata(&b).context("a cópia existente está incompleta")?;
+    if redirected(&x) || redirected(&y) {
+        let first = relative.components().next().map(|p| p.as_os_str());
+        ensure!(cfg!(unix) && x.file_type().is_symlink() && y.file_type().is_symlink() &&
+            relative.components().count() > 1 &&
+            first.is_some_and(|p| p == "wine-prefix" || p == "proton-prefix"),
+            "redirecionamento não permitido na cópia existente");
+        let original = fs::read_link(&a)?;
+        let expected = original.strip_prefix(source).map_or_else(|_| original.clone(), |tail| target.join(tail));
+        ensure!(expected == fs::read_link(&b)?, "links de runtime diferentes na cópia");
+        return Ok(());
+    }
+    if x.is_dir() && y.is_dir() {
+        for entry in fs::read_dir(&a)? {
+            compare_relocated_tree(source,target,&relative.join(entry?.file_name()),depth+1,cancel,buffer)?;
+        }
+        for entry in fs::read_dir(&b)? {
+            let next = relative.join(entry?.file_name());
+            if !skip_entry(&next) && next != Path::new("maintenance-history.json") &&
+                next != Path::new(".maintenance-history.lock") {
+                ensure!(fs::symlink_metadata(source.join(&next)).is_ok(),
+                    "a pasta de destino contém arquivos que não existem na origem");
+            }
+        }
+        return Ok(());
+    }
+    ensure!(x.is_file() && y.is_file() && x.len() == y.len(),
+        "a cópia existente não corresponde à origem");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(x.permissions().mode() & 0o777 == y.permissions().mode() & 0o777,
+            "permissões diferentes na cópia existente");
+    }
+    let (left, right) = buffer.split_at_mut(BUFFER);
+    let mut af = File::open(&a)?;
+    let mut bf = File::open(&b)?;
+    let mut left_size = x.len();
+    while left_size > 0 {
+        uncancelled(cancel)?;
+        let count = left_size.min(BUFFER as u64) as usize;
+        af.read_exact(&mut left[..count])?;
+        bf.read_exact(&mut right[..count])?;
+        ensure!(left[..count] == right[..count], "a cópia existente tem dados diferentes da origem");
+        left_size -= count as u64;
+    }
+    ensure!(af.read(&mut left[..1])? == 0 && bf.read(&mut right[..1])? == 0,
+        "um arquivo mudou durante a comparação");
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -919,4 +1019,33 @@ mod tests {
             prefix.join("drive_c")
         );
     }
+    #[test]
+    fn can_reuse_verified_copy_after_pointer_failure_but_not_with_changed_saves() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        installed_fixture(&source);
+        let lock = install::lock(&source).unwrap();
+        let dest = temp.path().join("target");
+        let cancel = AtomicBool::new(false);
+        assert!(move_install_with_commit(&source, &dest, &lock, &cancel, |_,_|(),
+            |_| -> Result<()> { anyhow::bail!("injected failure") }).is_err());
+        assert!(move_install(&source, &dest, &lock, &cancel, |_,_|()).is_ok());
+        fs::write(source.join("save-backups/progress.json"), b"changed").unwrap();
+        assert!(move_install(&source, &dest, &lock, &cancel, |_,_|()).is_err());
+        assert_eq!(fs::read(dest.join("save-backups/progress.json")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn cancelled_move_never_publishes_a_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        installed_fixture(&source);
+        let lock = install::lock(&source).unwrap();
+        let dest = temp.path().join("target");
+        let cancel = AtomicBool::new(false);
+        assert!(move_install_with_gate(&source, &dest, &lock, &cancel, |_,_|(), Ok, || false).is_err());
+        assert!(!dest.exists());
+        assert!(install::selected(&source).is_some());
+    }
+
 }

@@ -218,6 +218,14 @@ pub fn begin_transfer(
     begin_verified_transfer(root, &candidate.tag, candidate.asset_id, operation)
 }
 
+/// Import begins before trust is established. No file path or untrusted tag is stored.
+pub fn begin_unverified_import(root: &Path) -> Result<()> {
+    write_record(root, CHECKPOINT, &TransferCheckpoint {
+        operation: MaintenanceOperation::Import, tag: String::new(), asset_id: 0,
+        timestamp: now(), previous_generation: install::selected(root).as_ref().map(generation),
+    })
+}
+
 pub fn begin_verified_transfer(root: &Path, tag: &str, asset_id: u64, operation: MaintenanceOperation) -> Result<()> {
     ensure!(safe_tag(tag) && asset_id > 0 && matches!(operation,
         MaintenanceOperation::Install | MaintenanceOperation::Update | MaintenanceOperation::Repair
@@ -250,8 +258,10 @@ pub fn check_interrupted_transfer(root: &Path) -> Result<Option<InterruptedTrans
     let Some(checkpoint) = read_record::<TransferCheckpoint>(root, CHECKPOINT)? else {
         return Ok(None);
     };
+    let unverified_import = checkpoint.operation == MaintenanceOperation::Import &&
+        checkpoint.asset_id == 0 && checkpoint.tag.is_empty();
     ensure!(
-        safe_tag(&checkpoint.tag)
+        unverified_import || safe_tag(&checkpoint.tag)
             && checkpoint.asset_id > 0
             && matches!(
                 checkpoint.operation,
@@ -281,7 +291,7 @@ pub fn check_interrupted_transfer(root: &Path) -> Result<Option<InterruptedTrans
                 Err(_) => InstallCondition::Damaged,
             },
         );
-    let activated_target = current == InstallCondition::Verified
+    let activated_target = !unverified_import && current == InstallCondition::Verified
         && selected.as_ref().is_some_and(|v| {
             v.tag == checkpoint.tag
                 && v.asset_id == checkpoint.asset_id
@@ -614,4 +624,14 @@ mod tests {
             worker.join().unwrap();
         }
     }
+    #[test]
+    fn tracks_import_interrupted_before_identity_is_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        begin_unverified_import(dir.path()).unwrap();
+        let result = check_interrupted_transfer(dir.path()).unwrap().unwrap();
+        assert_eq!(result.checkpoint.operation, MaintenanceOperation::Import);
+        assert_eq!(result.current, InstallCondition::Missing);
+        assert!(!result.activated_target);
+    }
+
 }

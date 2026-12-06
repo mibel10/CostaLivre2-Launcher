@@ -12,7 +12,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const API: &str = "https://api.github.com/repos/mibel10/CostaLivre2-Launcher/releases?per_page=30";
+const API: &str = "https://api.github.com/repos/mibel10/CostaLivre2-Launcher/releases";
 const RELEASES: &str = "https://github.com/mibel10/CostaLivre2-Launcher/releases";
 const MAX_PACKAGE: u64 = 128 * 1024 * 1024;
 #[cfg(windows)]
@@ -141,13 +141,23 @@ fn verify_copy(mut from: impl Read, mut to: impl Write, manifest: &Update) -> Re
 }
 
 fn find_update(net: &reqwest::blocking::Client) -> Result<Option<Update>> {
-    let response = net
-        .get(API)
-        .header("Accept", "application/vnd.github+json")
-        .send()?
-        .error_for_status()?;
-    let raw = bounded(response, 2 * 1024 * 1024)?;
-    choose_update(serde_json::from_slice(&raw)?, VERSION, PACKAGE)
+    let mut releases = Vec::new();
+    let mut full = false;
+    for page in 1..=5 {
+        let response = net
+            .get(format!("{API}?per_page=100&page={page}"))
+            .header("Accept", "application/vnd.github+json")
+            .send()?
+            .error_for_status()?;
+        let raw = bounded(response, 5 * 1024 * 1024)?;
+        let batch: Vec<GithubRelease> = serde_json::from_slice(&raw)?;
+        full = batch.len() == 100;
+        releases.extend(batch);
+        if !full { break; }
+    }
+    let selected = choose_update(releases, VERSION, PACKAGE)?;
+    ensure!(selected.is_some() || !full, "catálogo grande demais para afirmar que não há atualização");
+    Ok(selected)
 }
 
 pub fn check_version() -> Result<Option<String>> {

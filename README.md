@@ -125,3 +125,10 @@ A tela inicial usa uma ilustração local da cidade selecionada, marca em SVG e 
 - **Mudar de disco:** informe um caminho absoluto para uma pasta que ainda não existe, com o diretório pai já criado. O launcher copia, verifica a instalação e só então troca o local ativo. Preserva a pasta antiga, não segue links de drive do Wine e mantém saves/prefixos no perfil escolhido. Se o disco sumir, não cria um novo perfil sem aviso.
 - **Backups de saves:** com o jogo fechado, copie os saves locais conhecidos em Ferramentas. Nuvem, senhas, tokens e preferências genéricas ficam de fora. Quando há evidência de um save gravado por uma build mais nova, o launcher avisa antes de abrir a build antiga. Ausência de aviso não garante compatibilidade de um save sem proveniência.
 - **Histórico e recuperação:** Ferramentas registra resultados locais de instalação, verificação, reparo, importação, atualização, backup e restauração. Se a última transferência não tiver terminado, o launcher verifica a instalação ativa antes de recomendar reparo. Uma release republicada com outro arquivo é destacada e exige atualização manual. Erros de transferência distinguem entre conexão, limite do GitHub e conteúdo que não bate com o arquivo esperado.
+
+### Retomar uma mudança de pasta
+Se a cópia terminou mas a preferência não pôde ser gravada, corrija a permissão e
+informe o mesmo destino em **Ferramentas**. O launcher só reutiliza a cópia depois
+de comparar os arquivos novamente, inclusive o progresso. Se a origem mudou,
+escolha um novo destino vazio. É possível cancelar até a etapa de consolidação.
+Nenhuma pasta existente é sobrescrita ou removida nessa operação.

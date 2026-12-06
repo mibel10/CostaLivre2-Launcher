@@ -7,6 +7,7 @@ export component Maintenance inherits Rectangle {
     in property <string> location;
     in property <string> runtime;
     in property <bool> busy;
+    in property <bool> cancel-available;
     in property <bool> linux;
     in property <bool> offline;
     in property <bool> offline-toggle-available;
@@ -66,6 +67,7 @@ export component Maintenance inherits Rectangle {
                 clicked => { root.execute("move", path.text, ""); }
             }
             Text { text: "A pasta antiga fica intacta. Após validar a cópia, o launcher passa a usar o novo local."; color: #a7b9d5; wrap: word-wrap; }
+            if root.cancel-available: Button { text: "Cancelar manutenção"; clicked => { root.execute("cancel", "", ""); } }
             Text { text: "HISTÓRICO DE MANUTENÇÃO"; color: #83ccff; font-weight: 750; font-size: 12px; }
             Text { text: root.history; color: #a7b9d5; wrap: word-wrap; }
         }

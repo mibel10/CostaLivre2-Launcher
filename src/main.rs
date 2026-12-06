@@ -122,6 +122,7 @@ struct Model {
     maintenance_status: String,
     exported_fingerprint: String,
     maintenance_history: String,
+    maintenance_cancellable: bool,
     history_tasks: mpsc::Sender<(PathBuf, Operation, Outcome, Option<String>)>,
     recovery_pending: bool,
     save_observation: Option<saves::Observation>,
@@ -193,6 +194,7 @@ enum Notification {
     Launched(Result<(Child, Option<saves::Observation>)>),
     Interrupted(Result<Option<reliability::InterruptedTransfer>>),
     HistoryDone(PathBuf, String),
+    MaintenanceCommitting,
     MaintProgress(String),
     MaintDone(Operation, Result<String>),
     Exported(Result<(PathBuf, String)>),
@@ -380,7 +382,18 @@ impl Model {
         let _ = self.history_tasks.send((self.folder.clone(), operation, outcome, tag.map(str::to_owned)));
     }
 
+    fn cancel_maintenance(&mut self) {
+        if self.maintenance_cancellable && claim_transfer(&self.transfer_phase, TRANSFER_CANCELLED) {
+            self.cancel.store(true, Ordering::Release);
+            self.maintenance_status = "Cancelando sem alterar a biblioteca…".into();
+        }
+    }
+
     fn maintain(&mut self, action: &str, destination: &str, fingerprint: &str, tx: mpsc::Sender<Notification>) {
+        if action == "cancel" {
+            self.cancel_maintenance();
+            return;
+        }
         if !self.can_maintain() {
             self.maintenance_status = "Aguarde a tarefa atual ou feche o jogo primeiro.".into();
             return;
@@ -440,10 +453,17 @@ impl Model {
                 };
                 self.busy = Busy::Restoring;
                 self.maintenance_status = "Exportando pacote oficial sem incluir seus dados…".into();
+                self.maintenance_cancellable = true;
+                self.transfer_phase.store(TRANSFER_OPEN, Ordering::Release);
+                let phase = self.transfer_phase.clone();
                 std::thread::spawn(move || {
                     let _lock = lock;
-                    let result = storage_tools::export_bundle(&candidate, &destination, &cancel, |_, message| {
+                    let result = storage_tools::export_bundle_with_gate(&candidate, &destination, &cancel, |_, message| {
                         let _ = tx.send(Notification::MaintProgress(message));
+                    }, || {
+                        if !claim_transfer(&phase, TRANSFER_COMMITTING) { return false; }
+                        let _ = tx.send(Notification::MaintenanceCommitting);
+                        true
                     }).map(|fingerprint| (destination, fingerprint));
                     let _ = tx.send(Notification::Exported(result));
                 });
@@ -463,11 +483,13 @@ impl Model {
                         let _ = tx.send(Notification::Progress(p, message.clone()));
                         let _ = tx.send(Notification::MaintProgress(message));
                     };
-                    let result = if proof.is_empty() {
-                        storage_tools::prepare_import_with_policy(&folder, &destination, allow_network, &cancel, notify)
-                    } else {
-                        storage_tools::prepare_import_with_fingerprint(&folder, &destination, &proof, &cancel, notify)
-                    };
+                    let result = reliability::begin_unverified_import(&folder).and_then(|()| {
+                        if proof.is_empty() {
+                            storage_tools::prepare_import_with_policy(&folder, &destination, allow_network, &cancel, notify)
+                        } else {
+                            storage_tools::prepare_import_with_fingerprint(&folder, &destination, &proof, &cancel, notify)
+                        }
+                    });
                     let result = result.and_then(|staged| {
                         let (tag, id) = staged.identity();
                         reliability::begin_verified_transfer(&folder, tag, id, Operation::Import)?;
@@ -479,14 +501,21 @@ impl Model {
             "move" => {
                 self.busy = Busy::Restoring;
                 self.maintenance_status = "Copiando para o novo local; a origem será preservada.".into();
+                self.maintenance_cancellable = true;
+                self.transfer_phase.store(TRANSFER_OPEN, Ordering::Release);
+                let phase = self.transfer_phase.clone();
                 let anchor = self.anchor.clone();
                 std::thread::spawn(move || {
-                    let result = storage_tools::move_install_with_commit(&folder, &destination, &lock, &cancel, |_, message| {
+                    let result = storage_tools::move_install_with_gate(&folder, &destination, &lock, &cancel, |_, message| {
                         let _ = tx.send(Notification::MaintProgress(message));
                     }, |path| {
                         let new_lock = Arc::new(install::lock(&path)?);
                         save_library(&anchor, &path)?;
                         Ok((path, new_lock))
+                    }, || {
+                        if !claim_transfer(&phase, TRANSFER_COMMITTING) { return false; }
+                        let _ = tx.send(Notification::MaintenanceCommitting);
+                        true
                     });
                     let _ = tx.send(Notification::Moved(result));
                 });
@@ -578,6 +607,8 @@ impl Model {
         self.paint_friends(ui);
         ui.set_offline(self.prefs.offline);
         ui.set_maintenance_status(self.maintenance_status.as_str().into());
+        ui.set_maintenance_cancel(self.maintenance_cancellable &&
+            self.transfer_phase.load(Ordering::Acquire) == TRANSFER_OPEN);
         ui.set_maintenance_fingerprint(self.exported_fingerprint.as_str().into());
         ui.set_maintenance_history(self.maintenance_history.as_str().into());
         ui.set_maintenance_location(format!("Pasta atual: {}", self.folder.display()).into());
@@ -1048,7 +1079,14 @@ impl Model {
             Notification::HistoryDone(folder, summary) => {
                 if self.folder == folder { self.maintenance_history = summary; }
             }
-            Notification::MaintProgress(message) => { self.maintenance_status = message; }
+            Notification::MaintenanceCommitting => {
+                self.maintenance_status = "Consolidando operação. Não feche o launcher.".into();
+            }
+            Notification::MaintProgress(message) => {
+                if !self.maintenance_cancellable || self.transfer_phase.load(Ordering::Acquire) != TRANSFER_CANCELLED {
+                    self.maintenance_status = message;
+                }
+            }
             Notification::MaintDone(op, result) => {
                 self.busy = Busy::Idle;
                 self.log_maintenance(op, if result.is_ok() { Outcome::Succeeded } else { Outcome::Failed }, None);
@@ -1056,7 +1094,10 @@ impl Model {
             }
             Notification::Exported(result) => {
                 self.busy = Busy::Idle;
-                self.log_maintenance(Operation::Export, if result.is_ok() { Outcome::Succeeded } else { Outcome::Failed }, None);
+                self.maintenance_cancellable = false;
+                let cancelled = self.transfer_phase.load(Ordering::Acquire) == TRANSFER_CANCELLED;
+                self.log_maintenance(Operation::Export, if cancelled { Outcome::Cancelled }
+                    else if result.is_ok() { Outcome::Succeeded } else { Outcome::Failed }, None);
                 self.maintenance_status = match result {
                     Ok((path, fingerprint)) => {
                         self.exported_fingerprint = fingerprint;
@@ -1067,6 +1108,7 @@ impl Model {
             }
             Notification::Moved(result) => {
                 self.busy = Busy::Idle;
+                self.maintenance_cancellable = false;
                 match result {
                     Ok((location, lock)) => {
                         self.folder = location;
@@ -1083,7 +1125,8 @@ impl Model {
                         self.maintenance_status = format!("O launcher agora usa {}. A pasta original ficou intacta.", self.folder.display());
                     }
                     Err(e) => {
-                        self.log_maintenance(Operation::Move, Outcome::Failed, None);
+                        self.log_maintenance(Operation::Move, if self.transfer_phase.load(Ordering::Acquire) == TRANSFER_CANCELLED
+                            { Outcome::Cancelled } else { Outcome::Failed }, None);
                         self.maintenance_status = format!("Pasta original preservada: {e:#}");
                     }
                 }
@@ -2257,6 +2300,11 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             a.push(("Abrir no GitHub", Launcher::invoke_open_issues));
             a.push(("Recriar rascunho", Launcher::invoke_generate_report));
         }
+        6 => {
+            if ui.get_maintenance_cancel() {
+                a.push(("Cancelar manutenção", |launcher| launcher.invoke_maintenance_action("cancel".into(), "".into(), "".into())));
+            }
+        }
         _ => {}
     }
     a
@@ -2486,6 +2534,7 @@ fn main() -> Result<()> {
         active_display_check: Cell::new(None),
         maintenance_history: history_text(&root),
         history_tasks,
+        maintenance_cancellable: false,
         folder: root.clone(),
         anchor,
         _anchor_lock: Arc::clone(&anchor_lock),
@@ -2581,6 +2630,7 @@ fn main() -> Result<()> {
             return CloseRequestResponse::HideWindow;
         }
         model.close_pending = true;
+        model.cancel_maintenance();
         if let Some(cancel) = &model.friends_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
