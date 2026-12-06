@@ -122,6 +122,7 @@ struct Model {
     maintenance_status: String,
     exported_fingerprint: String,
     maintenance_history: String,
+    history_tasks: mpsc::Sender<(PathBuf, Operation, Outcome, Option<String>)>,
     recovery_pending: bool,
     save_observation: Option<saves::Observation>,
     launch_reference: Option<(PathBuf, SystemTime)>,
@@ -191,6 +192,7 @@ enum Notification {
     Progress(f32, String),
     Launched(Result<(Child, Option<saves::Observation>)>),
     Interrupted(Result<Option<reliability::InterruptedTransfer>>),
+    HistoryDone(PathBuf, String),
     MaintProgress(String),
     MaintDone(Operation, Result<String>),
     Exported(Result<(PathBuf, String)>),
@@ -298,6 +300,32 @@ fn selected_library(anchor: &Path) -> Result<PathBuf> {
         Err(e) => Err(e.into()),
     }
 }
+// Keep the existing pointer in place when a removable library is missing.
+fn select_library_with_recovery(anchor: &Path) -> Result<Option<PathBuf>> {
+    let err = match selected_library(anchor) {
+        Ok(path) => return Ok(Some(path)),
+        Err(err) => err,
+    };
+    let ui = LibraryRecovery::new().context("abrir recuperação da biblioteca")?;
+    ui.set_detail(format!("{err:#}").into());
+    let close = ui.as_weak();
+    ui.on_close_recovery(move || { if let Some(ui) = close.upgrade() { let _ = ui.hide(); } });
+    let current = Rc::new(RefCell::new(None));
+    let result = Rc::clone(&current);
+    let origin = anchor.to_owned();
+    let weak = ui.as_weak();
+    ui.on_retry(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        match selected_library(&origin) {
+            Ok(path) => { *current.borrow_mut() = Some(path); let _ = ui.hide(); }
+            Err(err) => ui.set_detail(format!("{err:#}").into()),
+        }
+    });
+    ui.run()?;
+    let selected = result.borrow_mut().take();
+    Ok(selected)
+}
+
 fn save_library(anchor: &Path, location: &Path) -> Result<()> {
     let f = tempfile::NamedTempFile::new_in(anchor)?;
     serde_json::to_writer(f.as_file(), location)?;
@@ -349,8 +377,7 @@ impl Model {
     }
 
     fn log_maintenance(&mut self, operation: Operation, outcome: Outcome, tag: Option<&str>) {
-        let _ = reliability::record_maintenance(&self.folder, operation, outcome, tag);
-        self.maintenance_history = history_text(&self.folder);
+        let _ = self.history_tasks.send((self.folder.clone(), operation, outcome, tag.map(str::to_owned)));
     }
 
     fn maintain(&mut self, action: &str, destination: &str, fingerprint: &str, tx: mpsc::Sender<Notification>) {
@@ -441,6 +468,11 @@ impl Model {
                     } else {
                         storage_tools::prepare_import_with_fingerprint(&folder, &destination, &proof, &cancel, notify)
                     };
+                    let result = result.and_then(|staged| {
+                        let (tag, id) = staged.identity();
+                        reliability::begin_verified_transfer(&folder, tag, id, Operation::Import)?;
+                        Ok(staged)
+                    });
                     let _ = tx.send(Notification::Prepared(result));
                 });
             }
@@ -1013,6 +1045,9 @@ impl Model {
                     Err(_) => self.maintenance_status = "Não consegui ler o registro da última transferência. Use Verificar prontidão.".into(),
                 }
             }
+            Notification::HistoryDone(folder, summary) => {
+                if self.folder == folder { self.maintenance_history = summary; }
+            }
             Notification::MaintProgress(message) => { self.maintenance_status = message; }
             Notification::MaintDone(op, result) => {
                 self.busy = Busy::Idle;
@@ -1574,11 +1609,25 @@ impl Model {
     }
 }
 
-fn read_preferences(path: &Path) -> Preferences {
-    fs::read(path.join("preferences.json"))
-        .ok()
-        .and_then(|s| serde_json::from_slice(&s).ok())
-        .unwrap_or_default()
+fn read_preferences(path: &Path) -> (Preferences, Option<String>) {
+    use std::io::Read;
+    let load = || -> Result<Option<Preferences>> {
+        const LIMIT: u64 = 64 * 1024;
+        let file = match fs::File::open(path.join("preferences.json")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut data = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut data)?;
+        anyhow::ensure!(data.len() as u64 <= LIMIT, "arquivo de preferências grande demais");
+        Ok(Some(serde_json::from_slice(&data)?))
+    };
+    match load() {
+        Ok(prefs) => (prefs.unwrap_or_default(), None),
+        Err(error) => (Preferences { offline: true, ..Preferences::default() },
+            Some(format!("Não consegui ler suas preferências. Mantive o launcher offline: {error:#}"))),
+    }
 }
 
 fn write_preferences(path: &Path, prefs: &Preferences) -> Result<()> {
@@ -2340,6 +2389,17 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
     }
 }
 
+fn open_launcher_lock(anchor: &Path, restarting: bool) -> Result<install::LauncherLock> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match install::lock(anchor) {
+            Ok(lock) => return Ok(lock),
+            Err(error) if !restarting || Instant::now() >= deadline => return Err(error),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let platform = Platform::current()?;
     if std::env::args().any(|a| a == "--launcher-version") {
@@ -2370,8 +2430,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let anchor = install::default_root();
-    let anchor_lock = Arc::new(install::lock(&anchor)?);
-    let root = selected_library(&anchor)?;
+    let restarting = cfg!(target_os = "linux") && std::env::args().any(|a| a == "--launcher-update-handoff");
+    let anchor_lock = Arc::new(open_launcher_lock(&anchor, restarting)?);
+    let Some(root) = select_library_with_recovery(&anchor)? else { return Ok(()); };
     let launcher_lock = if root == anchor { Arc::clone(&anchor_lock) } else { Arc::new(install::lock(&root)?) };
     #[cfg(target_os = "windows")]
     let _ = invites::set_desktop_identity();
@@ -2381,7 +2442,7 @@ fn main() -> Result<()> {
     } else {
         platform.name()
     }.into());
-    let prefs = read_preferences(&root);
+    let (prefs, preferences_warning) = read_preferences(&root);
     set_appearance(&ui, &prefs.appearance);
     if prefs.appearance.startup_sound { launcher_sound::play(); }
     ui.set_beta(prefs.beta);
@@ -2409,12 +2470,25 @@ fn main() -> Result<()> {
         .into(),
     );
     let active = install::selected(&root);
+    let (tx, rx) = mpsc::channel();
+    let (history_tasks, history_queue) = mpsc::channel::<(PathBuf, Operation, Outcome, Option<String>)>();
+    let history_events = tx.clone();
+    std::thread::spawn(move || {
+        for (folder, op, outcome, tag) in history_queue {
+            let summary = match reliability::record_maintenance(&folder, op, outcome, tag.as_deref()) {
+                Ok(()) => history_text(&folder),
+                Err(err) => format!("Não consegui salvar o histórico. {err:#}"),
+            };
+            if history_events.send(Notification::HistoryDone(folder, summary)).is_err() { break; }
+        }
+    });
     let state = Rc::new(RefCell::new(Model {
         active_display_check: Cell::new(None),
         maintenance_history: history_text(&root),
+        history_tasks,
         folder: root.clone(),
         anchor,
-        _anchor_lock: anchor_lock,
+        _anchor_lock: Arc::clone(&anchor_lock),
         maintenance_status: "Escolha uma ferramenta. Nenhuma operação é iniciada automaticamente aqui.".into(),
         exported_fingerprint: String::new(),
         recovery_pending: true,
@@ -2486,7 +2560,6 @@ fn main() -> Result<()> {
         invite_test_status: String::new(),
         report_browser_message: None,
     }));
-    let (tx, rx) = mpsc::channel();
     bind(&ui, &state, &tx);
     let weak = ui.as_weak();
     let close_state = Rc::clone(&state);
@@ -2527,7 +2600,7 @@ fn main() -> Result<()> {
             let _ = sender.send(Notification::Interrupted(reliability::check_interrupted_transfer(&root)));
         });
         if state.prefs.offline {
-            state.message = "Modo offline. Você pode abrir a versão instalada.".into();
+            state.message = preferences_warning.clone().unwrap_or_else(|| "Modo offline. Você pode abrir a versão instalada.".into());
         }
         if state.prefs.auto_launcher_update {
             state.check_launcher_update(tx.clone());
@@ -2632,6 +2705,7 @@ fn main() -> Result<()> {
         }
     };
     drop(state);
+    drop(anchor_lock);
     if let Some((folder, update)) = pending {
         if let Err(e) = distribution::apply(update, &folder) {
             // Store only the error, never a token or signing key.
@@ -2645,6 +2719,25 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod transfer_tests {
     use super::*;
+
+    #[test]
+    fn preference_read_error_never_turns_on_networking() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!read_preferences(root.path()).0.offline);
+        fs::write(root.path().join("preferences.json"), b"{").unwrap();
+        let (prefs, warning) = read_preferences(root.path());
+        assert!(prefs.offline && warning.is_some());
+    }
+
+    #[test]
+    fn disconnected_library_never_creates_another_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing-drive");
+        save_library(root.path(), &missing).unwrap();
+        assert!(selected_library(root.path()).is_err());
+        assert!(!missing.exists());
+        assert!(root.path().join("library-location.json").is_file());
+    }
 
     #[test]
     fn edited_draft_confirmation_is_scoped_to_action_text_and_deadline() {

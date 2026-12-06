@@ -119,6 +119,7 @@ fn register_windows_shortcut() -> anyhow::Result<()> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(PCWSTR(wide(&exe).as_ptr()))?;
+        link.SetIconLocation(PCWSTR(wide(&exe).as_ptr()), 0)?;
         link.SetDescription(w!("Costa Livre 2 Launcher"))?;
         let store: IPropertyStore = link.cast()?;
         store.SetValue(&APP_ID_KEY, &value)?;

@@ -1,13 +1,13 @@
 [package]
 name = "costa-livre-launcher"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 publish = false
 build = "build.rs"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:slint", "dep:slint-build", "dep:gilrs", "dep:windows", "dep:notify-rust"]
+desktop = ["dep:cc", "dep:slint", "dep:slint-build", "dep:gilrs", "dep:windows", "dep:notify-rust"]
 
 [[bin]]
 name = "costa-livre-launcher"
@@ -33,6 +33,7 @@ zip = { version = "4.6", default-features = false, features = ["deflate"] }
 slint = { version = "=1.15.1", optional = true, default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "unstable-winit-030"] }
 
 [build-dependencies]
+cc = { version = "1.2", optional = true }
 slint-build = { version = "=1.15.1", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]

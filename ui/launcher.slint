@@ -1,4 +1,4 @@
-import { AboutSlint, CheckBox, Palette, ScrollView, TextEdit } from "std-widgets.slint";
+import { AboutSlint, Button, CheckBox, Palette, ScrollView, TextEdit } from "std-widgets.slint";
 import { CityArt } from "city_theme.slint";
 import { Maintenance } from "maintenance.slint";
 
@@ -161,6 +161,7 @@ component ProgressRail inherits Rectangle {
 export struct FriendRow { label: string, detail: string, online: bool }
 export component Launcher inherits Window {
     title: "Costa Livre 2 | Launcher";
+    icon: @image-url("../assets/costa-livre-2.png");
     preferred-width: 1120px;
     preferred-height: 740px;
     min-width: root.launcher-mode == 1 ? 420px : 590px;
@@ -832,4 +833,28 @@ export component Launcher inherits Window {
         TouchArea { enabled: root.splash-visible; clicked => { root.splash-visible = false; } }
     }
 
+}
+
+export component LibraryRecovery inherits Window {
+    title: "Biblioteca do Costa Livre 2";
+    icon: @image-url("../assets/costa-livre-2.png");
+    preferred-width: 470px;
+    preferred-height: 240px;
+    background: Colors.background;
+    in property <string> detail;
+    callback retry();
+    callback close-recovery();
+    VerticalLayout {
+        padding: 24px;
+        spacing: 12px;
+        Text { text: "Biblioteca indisponível"; font-size: 21px; color: Colors.text; }
+        Note { text: "Reconecte o disco ou recupere a pasta existente. Nenhum save ou caminho foi alterado."; }
+        Note { text: root.detail; }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            spacing: 8px;
+            Button { text: "Fechar"; clicked => { root.close-recovery(); } }
+            Button { text: "Tentar de novo"; clicked => { root.retry(); } }
+        }
+    }
 }

@@ -832,9 +832,10 @@ dependencies = [
 
 [[package]]
 name = "costa-livre-launcher"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
+ "cc",
  "ed25519-dalek",
  "flate2",
  "fs2",

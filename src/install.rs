@@ -1052,6 +1052,8 @@ pub struct PreparedInstall {
 }
 
 impl PreparedInstall {
+    pub fn identity(&self) -> (&str, u64) { (&self.tag, self.asset_id) }
+
     /// Switch the active marker while the caller holds the profile lease.
     /// Callers must also check for launcher-managed children from older builds.
     pub fn activate(self, root: &Path, cancel: &AtomicBool) -> Result<Installed> {

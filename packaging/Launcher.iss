@@ -19,6 +19,7 @@ UsePreviousAppDir=yes
 OutputDir=..
 OutputBaseFilename=CostaLivre2-Launcher-Setup-x64
 UninstallDisplayIcon={app}\CostaLivre2-Launcher.exe
+SetupIconFile=..\assets\costa-livre-2.ico
 WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
@@ -37,8 +38,8 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Root: HKCU; Subkey: "Software\CostaLivre2\Launcher"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletekeyifempty uninsdeletevalue
 
 [Icons]
-Name: "{userprograms}\Costa Livre 2 Launcher"; Filename: "{app}\CostaLivre2-Launcher.exe"; WorkingDir: "{app}"
-Name: "{userdesktop}\Costa Livre 2 Launcher"; Filename: "{app}\CostaLivre2-Launcher.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userprograms}\Costa Livre 2 Launcher"; Filename: "{app}\CostaLivre2-Launcher.exe"; WorkingDir: "{app}"; IconFilename: "{app}\CostaLivre2-Launcher.exe"; IconIndex: 0
+Name: "{userdesktop}\Costa Livre 2 Launcher"; Filename: "{app}\CostaLivre2-Launcher.exe"; WorkingDir: "{app}"; Tasks: desktopicon; IconFilename: "{app}\CostaLivre2-Launcher.exe"; IconIndex: 0
 
 [Run]
 Filename: "{app}\CostaLivre2-Launcher.exe"; Description: "Abrir Costa Livre 2 Launcher"; Flags: postinstall nowait skipifsilent

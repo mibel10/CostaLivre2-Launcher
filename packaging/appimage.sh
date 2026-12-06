@@ -15,9 +15,5 @@ app="$work/CostaLivre2.AppDir"
 install -Dm755 "$bin" "$app/usr/bin/costa-livre-2-launcher"
 install -m755 packaging/AppRun "$app/AppRun"
 install -m644 packaging/costalivre2-launcher.desktop "$app/costalivre2-launcher.desktop"
-if command -v rsvg-convert >/dev/null; then
-  rsvg-convert -w 256 -h 256 assets/coast-badge.svg -o "$app/costalivre2-launcher.png"
-else
-  inkscape assets/coast-badge.svg --export-width=256 --export-height=256 --export-filename="$app/costalivre2-launcher.png"
-fi
+install -m644 assets/costa-livre-2.png "$app/costalivre2-launcher.png"
 ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$work/appimagetool" --runtime-file "$work/runtime" "$app" "$out"

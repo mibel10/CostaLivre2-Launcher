@@ -666,7 +666,10 @@ pub fn move_install_with_commit<T>(
     publish_tree(staging.path(), &destination)?;
     let _renamed_stage = staging.keep();
     install::sync_dir(parent)?;
-    let result = commit(destination)?;
+    let display = destination.display().to_string();
+    let result = commit(destination).with_context(|| format!(
+        "a cópia verificada ficou em {display}, mas não virou a biblioteca ativa. A pasta original continua em uso"
+    ))?;
     notify(
         1.0,
         "Nova pasta verificada. A original foi preservada.".into(),

@@ -72,52 +72,43 @@ fn choose_update(
     filename: &str,
 ) -> Result<Option<Update>> {
     let installed = version(installed)?;
-    let mut chosen = None;
-    let mut highest = installed;
+    let mut chosen: Option<([u32; 3], Update)> = None;
+    let mut rejected = None;
     for release in releases {
         if release.draft || release.prerelease {
             continue;
         }
-        let number = release
-            .tag_name
-            .strip_prefix('v')
-            .unwrap_or(&release.tag_name);
+        let number = release.tag_name.strip_prefix('v').unwrap_or(&release.tag_name);
         let Ok(key) = version(number) else { continue };
-        if key < highest || key <= installed {
+        if key <= installed || chosen.as_ref().is_some_and(|(best, _)| key < *best) {
             continue;
         }
-        let mut assets = release
-            .assets
-            .into_iter()
+        let mut assets = release.assets.into_iter()
             .filter(|asset| asset.name == filename && asset.state == "uploaded");
         let Some(asset) = assets.next() else { continue };
-        if key == highest || assets.next().is_some() {
-            bail!("duas opções para a mesma versão do launcher");
+        if assets.next().is_some() {
+            rejected = Some("duas opções para a mesma versão do launcher");
+            continue;
         }
-        highest = key;
-        chosen = Some((number.to_owned(), release.tag_name, asset));
+        let Some(sha256) = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")) else {
+            rejected = Some("GitHub ainda não publicou o SHA-256 deste arquivo");
+            continue;
+        };
+        if !(4096..=MAX_PACKAGE).contains(&asset.size) || sha256.len() != 64 || hex::decode(sha256).is_err() {
+            rejected = Some("tamanho ou SHA-256 inválido para a atualização");
+            continue;
+        }
+        ensure!(chosen.as_ref().is_none_or(|(best, _)| key != *best), "duas opções para a mesma versão do launcher");
+        chosen = Some((key, Update {
+            version: number.to_owned(), url: format!("{RELEASES}/download/{}/{filename}", release.tag_name),
+            size: asset.size, sha256: sha256.to_owned(),
+        }));
     }
-    chosen
-        .map(|(version, tag, asset)| {
-            let sha256 = asset
-                .digest
-                .as_deref()
-                .and_then(|d| d.strip_prefix("sha256:"))
-                .context("GitHub ainda não publicou o SHA-256 deste arquivo")?;
-            ensure!(
-                (4096..=MAX_PACKAGE).contains(&asset.size)
-                    && sha256.len() == 64
-                    && hex::decode(sha256).is_ok(),
-                "tamanho ou SHA-256 inválido para a atualização"
-            );
-            Ok(Update {
-                version,
-                url: format!("{RELEASES}/download/{tag}/{filename}"),
-                size: asset.size,
-                sha256: sha256.to_owned(),
-            })
-        })
-        .transpose()
+    match chosen {
+        Some((_, update)) => Ok(Some(update)),
+        None if rejected.is_some() => Err(anyhow::anyhow!("{}", rejected.unwrap())),
+        None => Ok(None),
+    }
 }
 
 fn bounded(r: impl Read, max: u64) -> Result<Vec<u8>> {
@@ -263,6 +254,7 @@ pub fn apply(prepared: Prepared, root: &Path) -> Result<()> {
         seal_executable(file.as_file())?;
         file.persist(&live)?;
         if let Err(e) = Command::new(&live)
+            .arg("--launcher-update-handoff")
             .env_remove("APPIMAGE")
             .env_remove("APPDIR")
             .env_remove("ARGV0")
@@ -348,7 +340,7 @@ pub fn toggle_desktop() -> Result<&'static str> {
         let source = app_image()?;
         let (target, data) = desktop_paths()?;
         let menu = data.join("applications/costalivre2-launcher.desktop");
-        let icon = data.join("icons/hicolor/scalable/apps/costalivre2-launcher.svg");
+        let icon = data.join("icons/hicolor/256x256/apps/costalivre2-launcher.png");
         if source == target {
             for path in [
                 &menu,
@@ -372,7 +364,7 @@ pub fn toggle_desktop() -> Result<&'static str> {
         f.persist_noclobber(&target)
             .context("já existe um launcher instalado; abra-o pelo menu")?;
         let written = (|| -> Result<()> {
-            put(&icon, include_bytes!("../assets/coast-badge.svg"))?;
+            put(&icon, include_bytes!("../assets/costa-livre-2.png"))?;
             let dest = target.to_str().context("caminho não é UTF-8")?;
             ensure!(!dest.chars().any(char::is_control), "caminho inválido");
             let mut exec = String::new();
@@ -440,6 +432,14 @@ mod tests {
         assert_eq!(out, data);
         assert!(verify_copy(&data[..20], io::sink(), &u).is_err());
         assert!(verify_copy(vec![0; 4096].as_slice(), io::sink(), &u).is_err());
+    }
+
+    #[test]
+    fn incomplete_higher_version_does_not_hide_an_authentic_upgrade() {
+        let good = fixture("v0.3.2", PACKAGE, Some(format!("sha256:{}", "ab".repeat(32))));
+        let incomplete = fixture("v0.3.3", PACKAGE, None);
+        let releases = serde_json::from_value(json!([incomplete, good])).unwrap();
+        assert_eq!(choose_update(releases, "0.3.1", PACKAGE).unwrap().unwrap().version, "0.3.2");
     }
 
     #[test]

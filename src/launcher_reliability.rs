@@ -215,24 +215,20 @@ pub fn begin_transfer(
     candidate: &release::Candidate,
     operation: MaintenanceOperation,
 ) -> Result<()> {
-    ensure!(
-        safe_tag(&candidate.tag)
-            && candidate.asset_id > 0
-            && matches!(
-                operation,
-                MaintenanceOperation::Install
-                    | MaintenanceOperation::Update
-                    | MaintenanceOperation::Repair
-            ),
-        "transferência sem identificação válida"
-    );
+    begin_verified_transfer(root, &candidate.tag, candidate.asset_id, operation)
+}
+
+pub fn begin_verified_transfer(root: &Path, tag: &str, asset_id: u64, operation: MaintenanceOperation) -> Result<()> {
+    ensure!(safe_tag(tag) && asset_id > 0 && matches!(operation,
+        MaintenanceOperation::Install | MaintenanceOperation::Update | MaintenanceOperation::Repair
+        | MaintenanceOperation::Import), "transferência sem identificação válida");
     write_record(
         root,
         CHECKPOINT,
         &TransferCheckpoint {
             operation,
-            tag: candidate.tag.clone(),
-            asset_id: candidate.asset_id,
+            tag: tag.to_owned(),
+            asset_id,
             timestamp: now(),
             previous_generation: install::selected(root).as_ref().map(generation),
         },
@@ -262,6 +258,7 @@ pub fn check_interrupted_transfer(root: &Path) -> Result<Option<InterruptedTrans
                 MaintenanceOperation::Install
                     | MaintenanceOperation::Update
                     | MaintenanceOperation::Repair
+                    | MaintenanceOperation::Import
             ),
         "registro de transferência inválido"
     );
@@ -312,7 +309,24 @@ pub fn record_maintenance(
         .write(true)
         .open(root.join(".maintenance-history.lock"))?;
     fs2::FileExt::lock_exclusive(&lock)?;
-    let mut history = maintenance_history(root)?;
+    let mut recovered_note = None;
+    let mut history = match maintenance_history(root) {
+        Ok(history) => history,
+        Err(err) if err.downcast_ref::<serde_json::Error>().is_some() => {
+            // Preserve the original before starting a new readable journal.
+            // Do not treat a permission/IO error as corruption.
+            let old = root.join(HISTORY);
+            let mut backup = tempfile::Builder::new().prefix("maintenance-history-corrupt-")
+                .suffix(".json").tempfile_in(root)?;
+            std::io::copy(&mut File::open(&old)?.take(MAX_RECORD_BYTES + 1), backup.as_file_mut())?;
+            backup.as_file().sync_all()?;
+            let path = backup.path().to_owned();
+            let _ = backup.keep()?;
+            recovered_note = Some(path);
+            Vec::new()
+        }
+        Err(err) => return Err(err),
+    };
     history.truncate(HISTORY_LIMIT - 1);
     history.insert(
         0,
@@ -324,6 +338,8 @@ pub fn record_maintenance(
         },
     );
     write_record(root, HISTORY, &history)
+        .with_context(|| recovered_note.map_or_else(|| "gravar histórico".into(),
+            |path| format!("histórico anterior preservado em {}", path.display())))
 }
 
 /// Newest recorded result first. This intentionally needs no read lock: it opens
