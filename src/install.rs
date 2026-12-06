@@ -187,17 +187,27 @@ fn ordered_markers(root: &Path) -> Vec<PathBuf> {
     };
     let mut paths = items
         .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_stem()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.parse::<u128>().ok())
-                .is_some()
-                && p.extension().and_then(|s| s.to_str()) == Some("json")
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension()?.to_str()? != "json" {
+                return None;
+            }
+            let stem = path.file_stem()?.to_str()?;
+            if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let id = stem.parse::<u128>().ok()?;
+            Some((id, path))
         })
         .collect::<Vec<_>>();
-    paths.sort_unstable_by(|a, b| b.cmp(a));
-    paths
+    // Older records may not have fixed-width names. Break numeric ties in favor
+    // of the canonical padded name, without affecting normally generated markers.
+    paths.sort_unstable_by(|(a, a_path), (b, b_path)| {
+        b.cmp(a)
+            .then_with(|| b_path.as_os_str().len().cmp(&a_path.as_os_str().len()))
+            .then_with(|| a_path.cmp(b_path))
+    });
+    paths.into_iter().map(|(_, path)| path).collect()
 }
 
 /// Return the last selected version, even when some of its files need repair.
@@ -512,17 +522,31 @@ struct InventoryEntry {
     sha256: String,
 }
 
-fn sha256_file(path: &Path, cancel: &AtomicBool, buffer: &mut [u8]) -> Result<String> {
-    let mut file = File::open(path)?;
+fn sha256_file(path: &Path, size: u64, cancel: &AtomicBool, buffer: &mut [u8]) -> Result<String> {
+    ensure!(size <= MAX_EXPANDED, "tamanho de arquivo fora do limite");
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.len() == size, "arquivo mudou antes da leitura");
+    sha256_exact(file, size, cancel, buffer)
+}
+
+fn sha256_exact(reader: impl Read, size: u64, cancel: &AtomicBool, buffer: &mut [u8]) -> Result<String> {
+    ensure!(!buffer.is_empty(), "buffer de verificação vazio");
+    // A file changing during repair must not make hashing unbounded.
+    let mut reader = reader.take(size.saturating_add(1));
+    let mut hashed = 0u64;
     let mut sha = Sha256::new();
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
-        let read = file.read(buffer)?;
+        let read = reader.read(buffer)?;
         if read == 0 {
             break;
         }
+        hashed += read as u64;
+        ensure!(hashed <= size, "arquivo cresceu durante a verificação");
         sha.update(&buffer[..read]);
     }
+    ensure!(hashed == size, "arquivo incompleto durante a verificação");
     Ok(hex::encode(sha.finalize()))
 }
 
@@ -540,10 +564,12 @@ fn write_inventory(payload: &Path, cancel: &AtomicBool) -> Result<()> {
             } else if ty.is_file() {
                 let relative = path.strip_prefix(payload)?;
                 safe_path(relative)?;
+                let size = entry.metadata()?.len();
                 inventory.push(InventoryEntry {
                     path: relative.to_owned(),
-                    size: entry.metadata()?.len(),
-                    sha256: sha256_file(&path, cancel, &mut buffer)?,
+                    size,
+                    sha256: sha256_file(&path, size, cancel, &mut buffer)
+                        .with_context(|| format!("não consegui verificar {}", relative.display()))?,
                 });
             }
         }
@@ -620,7 +646,9 @@ fn verify_inventory(root: &Path, version: &Installed, full: bool) -> Result<()> 
         );
         if full {
             ensure!(
-                sha256_file(&path, &never_cancel, &mut buffer)? == entry.sha256,
+                sha256_file(&path, entry.size, &never_cancel, &mut buffer)
+                    .with_context(|| format!("arquivo alterado: {}; use Reparar", entry.path.display()))?
+                    == entry.sha256,
                 "arquivo alterado: {}; use Reparar",
                 entry.path.display()
             );
@@ -643,11 +671,12 @@ pub fn launch_with_args(root: &Path, version: &Installed, args: &[&str]) -> Resu
 async fn until_cancel<F: std::future::Future>(future: F, cancel: &AtomicBool) -> Result<F::Output> {
     let mut pending = std::pin::pin!(future);
     loop {
+        ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
         if let Ok(result) = tokio::time::timeout(Duration::from_millis(125), pending.as_mut()).await
         {
+            ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
             return Ok(result);
         }
-        ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
     }
 }
 
@@ -682,6 +711,24 @@ impl DownloadPacer {
     }
 }
 
+fn transfer_status(written: u64, total: u64, rate: Option<f64>) -> String {
+    let prefix = format!("{:.1} de {:.1} MB", written as f64 / 1e6, total as f64 / 1e6);
+    let Some(rate) = rate.filter(|v| v.is_finite() && *v >= 1024.0) else {
+        return format!("{prefix} baixados");
+    };
+    let speed = if rate >= 1e6 {
+        format!("{:.1} MB/s", rate / 1e6)
+    } else {
+        format!("{:.0} KB/s", rate / 1e3)
+    };
+    let remaining = (total.saturating_sub(written) as f64 / rate).ceil() as u64;
+    match remaining {
+        1..=59 => format!("{prefix} · {speed} · ~{remaining}s"),
+        60..=3599 => format!("{prefix} · {speed} · ~{} min", remaining.div_ceil(60)),
+        _ => format!("{prefix} · {speed}"),
+    }
+}
+
 async fn transfer(
     client: &Client,
     c: &Candidate,
@@ -690,14 +737,20 @@ async fn transfer(
     download_kib_per_second: u64,
     notify: &mut impl FnMut(f32, String),
 ) -> Result<()> {
-    let free = fs2::available_space(archive.parent().unwrap())?;
+    ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
+    let free = fs2::available_space(archive.parent().context("pasta do download ausente")?)?;
     ensure!(
-        c.size <= MAX_ARCHIVE && free > c.size + 96 * 1024 * 1024,
+        c.size > 0 && c.size <= MAX_ARCHIVE && free > c.size + 96 * 1024 * 1024,
         "espaço insuficiente para baixar"
     );
     let mut resp = until_cancel(client.get(c.url.clone()).send(), cancel)
         .await??
         .error_for_status()?;
+    ensure!(
+        resp.status() == reqwest::StatusCode::OK,
+        "o servidor não retornou o pacote completo (HTTP {})",
+        resp.status()
+    );
     if let Some(n) = resp.content_length() {
         ensure!(n == c.size, "tamanho da release não confere");
     }
@@ -705,6 +758,9 @@ async fn transfer(
     let mut sha = Sha256::new();
     let mut written = 0u64;
     let mut last = Instant::now();
+    let mut last_sample = last;
+    let mut sampled_bytes = 0;
+    let mut speed: Option<f64> = None;
     let mut pacer = DownloadPacer::new(download_kib_per_second);
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
@@ -716,16 +772,20 @@ async fn transfer(
         pacer.pace(chunk.len(), cancel).await?;
         out.write_all(&chunk)?;
         sha.update(&chunk);
-        if last.elapsed().as_millis() >= 150 {
+        let now = Instant::now();
+        let span = now.duration_since(last_sample);
+        if span >= Duration::from_millis(700) {
+            let sample = (written - sampled_bytes) as f64 / span.as_secs_f64();
+            speed = Some(speed.map_or(sample, |previous| 0.65 * previous + 0.35 * sample));
+            sampled_bytes = written;
+            last_sample = now;
+        }
+        if now.duration_since(last) >= Duration::from_millis(150) {
             notify(
                 (written as f32 / c.size as f32) * 0.72,
-                format!(
-                    "{:.0} de {:.0} MB baixados",
-                    written as f64 / 1e6,
-                    c.size as f64 / 1e6
-                ),
+                transfer_status(written, c.size, speed),
             );
-            last = std::time::Instant::now();
+            last = now;
         }
     }
     ensure!(
@@ -992,9 +1052,6 @@ impl PreparedInstall {
         rename_write_through(&payload, &destination)?;
         #[cfg(not(windows))]
         fs::rename(&payload, &destination)?;
-        // A visible pointer is never written before the payload's directory entry.
-        sync_dir(&root.join("versions"))?;
-        sync_dir(self.stage.path())?;
         let installed = Installed {
             tag: self.tag,
             asset_id: self.asset_id,
@@ -1003,7 +1060,12 @@ impl PreparedInstall {
             published: self.published,
             inventory_version: 1,
         };
-        match activate(root, &installed, id) {
+        // A visible pointer is never written before the payload's directory entry.
+        // A flush failure takes the same cleanup path as a failed publication.
+        let publication = sync_dir(&root.join("versions"))
+            .and_then(|_| sync_dir(self.stage.path()))
+            .and_then(|_| activate(root, &installed, id));
+        match publication {
             Ok(true) if retain_only_active_and_rollback => prune_completed(root),
             Ok(_) => {
                 // Preserve previous payloads if permission to prune was not
@@ -1101,6 +1163,84 @@ pub fn install(
 mod tests {
     use super::*;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn transfer_cancel_precedes_poll_and_discarded_ready_value() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancel = AtomicBool::new(true);
+        let ran = std::cell::Cell::new(false);
+        let result = runtime.block_on(until_cancel(async { ran.set(true) }, &cancel));
+        assert!(result.is_err());
+        assert!(!ran.get());
+
+        cancel.store(false, Ordering::Relaxed);
+        let result = runtime.block_on(until_cancel(
+            async { cancel.store(true, Ordering::Relaxed) },
+            &cancel,
+        ));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn activation_markers_sort_by_numeric_sequence_in_mixed_formats() {
+        let root = tempfile::tempdir().unwrap();
+        let active = root.path().join("active");
+        fs::create_dir(&active).unwrap();
+        let canonical_ten = format!("{:039}.json", 10);
+        for name in [
+            "9.json",
+            "10.json",
+            canonical_ten.as_str(),
+            "+11.json",
+            "12.txt",
+        ] {
+            fs::write(active.join(name), []).unwrap();
+        }
+        let names = ordered_markers(root.path())
+            .into_iter()
+            .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(names, [canonical_ten.as_str(), "10.json", "9.json"]);
+    }
+
+    #[test]
+    fn hash_requires_the_exact_snapshot_length() {
+        let mut buffer = [0u8; 2];
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            sha256_exact(&b"abc"[..], 3, &cancel, &mut buffer).unwrap(),
+            hex::encode(Sha256::digest(b"abc"))
+        );
+        assert!(sha256_exact(&b"ab"[..], 3, &cancel, &mut buffer).is_err());
+        // An endless input is stopped after exactly one surplus byte.
+        let mut endless = std::io::repeat(b'x');
+        let mut consumed = 0;
+        let counted = std::io::Read::by_ref(&mut endless);
+        let reader = test_reader(counted, &mut consumed);
+        assert!(sha256_exact(reader, 3, &cancel, &mut buffer).is_err());
+        assert_eq!(consumed, 4);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(sha256_exact(&b""[..], 0, &cancel, &mut buffer).is_err());
+    }
+
+    fn test_reader<'a>(mut source: impl Read + 'a, consumed: &'a mut usize) -> impl Read + 'a {
+        CountingReader(move |buf: &mut [u8]| {
+            let read = source.read(buf)?;
+            *consumed += read;
+            Ok(read)
+        })
+    }
+
+    struct CountingReader<F>(F);
+
+    impl<F: FnMut(&mut [u8]) -> std::io::Result<usize>> Read for CountingReader<F> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            (self.0)(buf)
+        }
+    }
 
     #[test]
     fn verification_detects_unity_data_truncation_before_launch() {
@@ -1266,6 +1406,16 @@ mod tests {
     }
 
     #[test]
+    fn transfer_status_uses_measured_speed_and_bounds_the_eta() {
+        const TOTAL: u64 = 100_000_000;
+        assert!(transfer_status(4_000_000, TOTAL, None).ends_with("baixados"));
+        assert!(transfer_status(40_000_000, TOTAL, Some(2_000_000.0)).ends_with("2.0 MB/s · ~30s"));
+        assert!(transfer_status(0, TOTAL, Some(200_000.0)).ends_with("200 KB/s · ~9 min"));
+        assert!(!transfer_status(TOTAL, TOTAL, Some(2_000_000.0)).contains('~'));
+        assert!(!transfer_status(0, TOTAL, Some(f64::NAN)).contains("MB/s"));
+    }
+
+    #[test]
     fn download_install_cancel_and_hash_mismatch_keep_current_version() {
         let root = tempfile::tempdir().unwrap();
         let archive = build_zip();
@@ -1282,10 +1432,13 @@ mod tests {
         assert!(install(root.path(), &client, &second, &flag, 0, |_, _| {}).is_err());
         server.join().unwrap();
         assert_eq!(installed(root.path()).unwrap().tag, "v1");
-        let (third, server) = serve_zip(archive.clone(), 13, "v3");
+        // The canceled attempt does not need a server: it must stop before polling HTTP.
+        let mut third = first.clone();
+        third.tag = "v3".into();
+        third.asset_id = 13;
         flag.store(true, Ordering::Relaxed);
-        assert!(install(root.path(), &client, &third, &flag, 0, |_, _| {}).is_err());
-        server.join().unwrap();
+        let result = install(root.path(), &client, &third, &flag, 0, |_, _| {});
+        assert!(result.unwrap_err().to_string().contains("download cancelado"));
         assert_eq!(installed(root.path()).unwrap().directory, v1.directory);
         let (fourth, server) = serve_zip(archive, 14, "v4");
         flag.store(false, Ordering::Relaxed);
