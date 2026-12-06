@@ -234,7 +234,7 @@ pub fn previous(root: &Path) -> Option<Installed> {
     ordered_markers(root)
         .into_iter()
         .filter_map(|p| read_marker(root, &p))
-        .find(|v| v.asset_id != active.asset_id && complete(root, v))
+        .find(|v| v.asset_id != active.asset_id && v.tag != active.tag && complete(root, v))
 }
 
 fn read_marker(root: &Path, p: &Path) -> Option<Installed> {
@@ -503,12 +503,26 @@ fn generated_version_name(name: &str) -> bool {
     })
 }
 
-pub fn activate_previous(root: &Path) -> Result<Installed> {
+pub fn validate_previous(root: &Path) -> Result<Installed> {
     let old = previous(root).context("não há versão anterior disponível")?;
     if old.inventory_version != 0 {
         verify_installed_full(root, &old)?;
     }
-    activate(root, &old, next_id(root)?)?;
+    Ok(old)
+}
+
+/// Caller holds the profile lease from validation through publication.
+pub fn activate_validated_previous(root: &Path, old: &Installed) -> Result<()> {
+    let same = previous(root).is_some_and(|v| v.asset_id == old.asset_id && v.directory == old.directory);
+    ensure!(same, "a versão anterior mudou; confirme novamente");
+    // Once published, the marker is visible even if its directory flush fails.
+    activate(root, old, next_id(root)?)?;
+    Ok(())
+}
+
+pub fn activate_previous(root: &Path) -> Result<Installed> {
+    let old = validate_previous(root)?;
+    activate_validated_previous(root, &old)?;
     Ok(old)
 }
 
@@ -550,7 +564,8 @@ fn sha256_exact(reader: impl Read, size: u64, cancel: &AtomicBool, buffer: &mut 
     Ok(hex::encode(sha.finalize()))
 }
 
-fn write_inventory(payload: &Path, cancel: &AtomicBool) -> Result<()> {
+#[cfg(test)]
+fn collect_fixture_inventory(payload: &Path, cancel: &AtomicBool) -> Result<()> {
     let mut pending = vec![payload.to_owned()];
     let mut inventory = Vec::new();
     let mut buffer = vec![0; 128 * 1024];
@@ -574,6 +589,10 @@ fn write_inventory(payload: &Path, cancel: &AtomicBool) -> Result<()> {
             }
         }
     }
+    write_inventory(payload, inventory)
+}
+
+fn write_inventory(payload: &Path, mut inventory: Vec<InventoryEntry>) -> Result<()> {
     inventory.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let body = serde_json::to_vec(&inventory)?;
     ensure!(
@@ -801,15 +820,17 @@ fn copy_cancel(
     mut to: impl Write,
     cancel: &AtomicBool,
     buf: &mut [u8],
-) -> Result<u64> {
+) -> Result<(u64, String)> {
     let mut written = 0;
+    let mut digest = Sha256::new();
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
         let count = from.read(buf)?;
         if count == 0 {
-            return Ok(written);
+            return Ok((written, hex::encode(digest.finalize())));
         }
         to.write_all(&buf[..count])?;
+        digest.update(&buf[..count]);
         written += count as u64;
     }
 }
@@ -818,6 +839,7 @@ fn extract(
     zip: &mut ZipArchive<File>,
     target: &Path,
     cancel: &AtomicBool,
+    inventory: &mut Vec<InventoryEntry>,
     notify: &mut impl FnMut(f32, String),
 ) -> Result<PathBuf> {
     ensure!(
@@ -861,7 +883,7 @@ fn extract(
             }
             let mut dest = OpenOptions::new().write(true).create_new(true).open(&to)?;
             let size = entry.size();
-            let count = copy_cancel(
+            let (count, sha256) = copy_cancel(
                 entry.by_ref().take(size + 1),
                 &mut dest,
                 cancel,
@@ -869,6 +891,7 @@ fn extract(
             )?;
             ensure!(count == size, "arquivo com tamanho diferente do declarado");
             dest.sync_all()?;
+            inventory.push(InventoryEntry { path: path.clone(), size, sha256 });
             if path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -900,6 +923,7 @@ fn extract_linux(
     file: File,
     target: &Path,
     cancel: &AtomicBool,
+    inventory: &mut Vec<InventoryEntry>,
     notify: &mut impl FnMut(f32, String),
 ) -> Result<PathBuf> {
     let free = fs2::available_space(target)?.saturating_sub(96 * 1024 * 1024);
@@ -946,7 +970,7 @@ fn extract_linux(
         let mut dest = OpenOptions::new().write(true).create_new(true).open(&to)?;
         let executable = relative.extension().and_then(|s| s.to_str()) == Some("x86_64");
         let had_execute = entry.header().mode().unwrap_or(0) & 0o111 != 0;
-        let count = copy_cancel(
+        let (count, sha256) = copy_cancel(
             entry.by_ref().take(size + 1),
             &mut dest,
             cancel,
@@ -964,6 +988,7 @@ fn extract_linux(
         #[cfg(not(unix))]
         let _ = had_execute;
         dest.sync_all()?;
+        inventory.push(InventoryEntry { path: relative.to_owned(), size, sha256 });
         if executable {
             candidates.push(relative.to_owned());
         }
@@ -1113,17 +1138,19 @@ pub fn prepare(
     ))?;
     drop(runtime);
     notify(0.73, "Integridade verificada. Preparando arquivos…".into());
+    let mut inventory = Vec::new();
     let executable = match c.archive {
         Archive::WindowsZip => extract(
             &mut ZipArchive::new(File::open(&archive)?)?,
             &payload,
             cancel,
+            &mut inventory,
             &mut notify,
         )?,
-        Archive::LinuxTarGz => extract_linux(File::open(&archive)?, &payload, cancel, &mut notify)?,
+        Archive::LinuxTarGz => extract_linux(File::open(&archive)?, &payload, cancel, &mut inventory, &mut notify)?,
     };
     ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
-    write_inventory(&payload, cancel)?;
+    write_inventory(&payload, inventory)?;
     let _ = fs::remove_file(&archive);
     notify(0.98, "Arquivos verificados e preparados.".into());
     Ok(PreparedInstall {
@@ -1276,7 +1303,7 @@ mod tests {
             inventory_version: 0,
         };
         verify_installed(root.path(), &version).unwrap(); // Legacy install.
-        write_inventory(&payload, &AtomicBool::new(false)).unwrap();
+        collect_fixture_inventory(&payload, &AtomicBool::new(false)).unwrap();
         version.inventory_version = 1;
         verify_installed(root.path(), &version).unwrap();
         fs::write(&scene, b"Scene").unwrap();
@@ -1398,11 +1425,11 @@ mod tests {
         let mut zip = ZipArchive::new(File::open(&z).unwrap()).unwrap();
         let cancel = AtomicBool::new(false);
         assert_eq!(
-            extract(&mut zip, &payload, &cancel, &mut |_, _| {}).unwrap(),
+            extract(&mut zip, &payload, &cancel, &mut Vec::new(), &mut |_, _| {}).unwrap(),
             Path::new("Build/Costa Livre 2.exe")
         );
         // A retry cannot overwrite a path already on disk.
-        assert!(extract(&mut zip, &payload, &cancel, &mut |_, _| {}).is_err());
+        assert!(extract(&mut zip, &payload, &cancel, &mut Vec::new(), &mut |_, _| {}).is_err());
     }
 
     #[test]
@@ -1589,6 +1616,26 @@ mod tests {
         assert_eq!(previous(p).unwrap().tag, "v2");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rollback_validation_rejects_same_length_corruption_before_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let client = Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+        let cancel = AtomicBool::new(false);
+        for (tag, id) in [("v1", 8), ("v2", 9)] {
+            let (mut candidate, worker) = serve_zip(build_linux(false), id, tag);
+            candidate.archive = Archive::LinuxTarGz;
+            install(root.path(), &client, &candidate, &cancel, 0, |_, _| {}).unwrap();
+            worker.join().unwrap();
+        }
+        let old = validate_previous(root.path()).unwrap();
+        assert_eq!(old.tag, "v1");
+        let parent = executable_path(root.path(), &old).unwrap();
+        fs::write(parent.with_file_name("UnityPlayer.so"), b"CORRUPT").unwrap();
+        assert!(validate_previous(root.path()).is_err());
+        assert_eq!(selected(root.path()).unwrap().tag, "v2");
+    }
+
     #[test]
     fn repaired_duplicate_is_not_a_rollback_and_damage_remains_visible() {
         let root = tempfile::tempdir().unwrap();
@@ -1596,7 +1643,7 @@ mod tests {
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap();
-        for (tag, id) in [("v1", 8), ("v2", 9), ("v2", 9)] {
+        for (tag, id) in [("v1", 8), ("v2", 9), ("v2", 9), ("v2", 10)] {
             let (candidate, server) = serve_zip(build_zip(), id, tag);
             install(
                 root.path(),

@@ -515,15 +515,41 @@ pub fn check_availability(client: &Client, allow_beta: bool) -> Result<ReleaseAv
 
 /// Looks up the exact installed asset regardless of channel or recency; public only.
 pub fn check_installed_asset(client: &Client, tag: &str, asset_id: u64) -> Result<Candidate> {
+    let release = get_published_tag(client, tag)?;
+    let platform = Platform::current()?;
+    let (asset, archive) = installed_asset(&release, tag, asset_id, platform)?;
+    checked_candidate(&release, asset, archive, client, platform)
+}
+
+/// An explicitly requested repair can use a republished, verified package of
+/// the same tag and platform. A normal stale download cannot silently do this.
+pub fn check_repair_asset(client: &Client, tag: &str, asset_id: u64) -> Result<Candidate> {
+    let release = get_published_tag(client, tag)?;
+    let platform = Platform::current()?;
+    let (asset, archive) = repair_asset(&release, tag, asset_id, platform)?;
+    checked_candidate(&release, asset, archive, client, platform)
+}
+
+fn get_published_tag(client: &Client, tag: &str) -> Result<Release> {
     ensure!(!tag.is_empty() && !matches!(tag, "." | "..") && tag.len() <= 250
         && !tag.chars().any(char::is_control), "tag instalada inválida");
     let mut url = Url::parse(&format!("{API}/tags"))?;
     url.path_segments_mut().expect("API has path segments").push(tag);
     let raw = read_small(client, url.as_str(), 2_000_000).context("não consegui consultar a release instalada")?;
     let release: Release = serde_json::from_slice(&raw)?;
-    let platform = Platform::current()?;
-    let (asset, archive) = installed_asset(&release, tag, asset_id, platform)?;
-    checked_candidate(&release, asset, archive, client, platform)
+    ensure!(release.tag_name == tag && !release.draft && release.published_at.is_some(),
+        "a release instalada não está publicada");
+    Ok(release)
+}
+
+fn repair_asset<'a>(release: &'a Release, tag: &str, asset_id: u64, platform: Platform) -> Result<(&'a Asset, Archive)> {
+    if release.assets.iter().any(|asset| asset.id == asset_id && asset.state == "uploaded") {
+        return installed_asset(release, tag, asset_id, platform);
+    }
+    // The tag was already checked at the API boundary; keep the invariant local too.
+    ensure!(release.tag_name == tag && !release.draft && release.published_at.is_some(),
+        "a release instalada não está publicada");
+    desktop_asset(release, platform)?.context("a release instalada não tem pacote de reposição para esta plataforma")
 }
 
 fn installed_asset<'a>(release: &'a Release, tag: &str, asset_id: u64, platform: Platform) -> Result<(&'a Asset, Archive)> {
@@ -824,6 +850,22 @@ Descrição geral: novo HUD e um passeio por Santa Luz.
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn repair_accepts_only_a_unique_replacement_of_the_same_published_tag() {
+        let canonical = "CostaLivre2-Windows-x64.zip";
+        let mut release = availability_release("v2", false, false, &[canonical, "CostaLivre2-Linux.tar.gz"]);
+        release.assets[0].id = 42;
+        assert!(installed_asset(&release, "v2", 17, Platform::Windows).is_err());
+        assert_eq!(repair_asset(&release, "v2", 17, Platform::Windows).unwrap().0.id, 42);
+        assert!(repair_asset(&release, "v3", 17, Platform::Windows).is_err());
+        release.draft = true;
+        assert!(repair_asset(&release, "v2", 17, Platform::Windows).is_err());
+        let ambiguous = availability_release("v2", false, false, &[
+            "CostaLivre2-Windows.zip", "CostaLivre2Windows.zip",
+        ]);
+        assert!(repair_asset(&ambiguous, "v2", 17, Platform::Windows).is_err());
     }
 
     #[test]

@@ -84,7 +84,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 fn executable_for(pid: u32) -> Result<Option<PathBuf>> {
     match fs::read_link(format!("/proc/{pid}/exe")) {
         Ok(exe) => Ok(Some(exe)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => Ok(None),
         Err(e) => Err(e).context("não consegui consultar a instância anterior"),
     }
 }
@@ -109,7 +109,10 @@ fn executable_for(pid: u32) -> Result<Option<PathBuf>> {
     let process = unsafe { OpenProcess(0x1000, 0, pid) }; // PROCESS_QUERY_LIMITED_INFORMATION
     if process.is_null() {
         let error = std::io::Error::last_os_error();
-        return if error.raw_os_error() == Some(87) {
+        // A recycled PID can belong to a protected unrelated process. This
+        // hint alone cannot prove that the game is running; game.lock is
+        // authoritative for current builds and the child handle while attached.
+        return if error.raw_os_error() == Some(87) || error.kind() == std::io::ErrorKind::PermissionDenied {
             Ok(None)
         } else {
             Err(error).context("não consegui consultar a instância anterior")
