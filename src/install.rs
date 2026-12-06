@@ -682,6 +682,24 @@ impl DownloadPacer {
     }
 }
 
+fn transfer_status(written: u64, total: u64, rate: Option<f64>) -> String {
+    let prefix = format!("{:.1} de {:.1} MB", written as f64 / 1e6, total as f64 / 1e6);
+    let Some(rate) = rate.filter(|v| v.is_finite() && *v >= 1024.0) else {
+        return format!("{prefix} baixados");
+    };
+    let speed = if rate >= 1e6 {
+        format!("{:.1} MB/s", rate / 1e6)
+    } else {
+        format!("{:.0} KB/s", rate / 1e3)
+    };
+    let remaining = (total.saturating_sub(written) as f64 / rate).ceil() as u64;
+    match remaining {
+        1..=59 => format!("{prefix} · {speed} · ~{remaining}s"),
+        60..=3599 => format!("{prefix} · {speed} · ~{} min", remaining.div_ceil(60)),
+        _ => format!("{prefix} · {speed}"),
+    }
+}
+
 async fn transfer(
     client: &Client,
     c: &Candidate,
@@ -705,6 +723,9 @@ async fn transfer(
     let mut sha = Sha256::new();
     let mut written = 0u64;
     let mut last = Instant::now();
+    let mut last_sample = last;
+    let mut sampled_bytes = 0;
+    let mut speed: Option<f64> = None;
     let mut pacer = DownloadPacer::new(download_kib_per_second);
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
@@ -716,16 +737,20 @@ async fn transfer(
         pacer.pace(chunk.len(), cancel).await?;
         out.write_all(&chunk)?;
         sha.update(&chunk);
-        if last.elapsed().as_millis() >= 150 {
+        let now = Instant::now();
+        let span = now.duration_since(last_sample);
+        if span >= Duration::from_millis(700) {
+            let sample = (written - sampled_bytes) as f64 / span.as_secs_f64();
+            speed = Some(speed.map_or(sample, |previous| 0.65 * previous + 0.35 * sample));
+            sampled_bytes = written;
+            last_sample = now;
+        }
+        if now.duration_since(last) >= Duration::from_millis(150) {
             notify(
                 (written as f32 / c.size as f32) * 0.72,
-                format!(
-                    "{:.0} de {:.0} MB baixados",
-                    written as f64 / 1e6,
-                    c.size as f64 / 1e6
-                ),
+                transfer_status(written, c.size, speed),
             );
-            last = std::time::Instant::now();
+            last = now;
         }
     }
     ensure!(
@@ -1263,6 +1288,16 @@ mod tests {
         );
         // A retry cannot overwrite a path already on disk.
         assert!(extract(&mut zip, &payload, &cancel, &mut |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn transfer_status_uses_measured_speed_and_bounds_the_eta() {
+        const TOTAL: u64 = 100_000_000;
+        assert!(transfer_status(4_000_000, TOTAL, None).ends_with("baixados"));
+        assert!(transfer_status(40_000_000, TOTAL, Some(2_000_000.0)).ends_with("2.0 MB/s · ~30s"));
+        assert!(transfer_status(0, TOTAL, Some(200_000.0)).ends_with("200 KB/s · ~9 min"));
+        assert!(!transfer_status(TOTAL, TOTAL, Some(2_000_000.0)).contains('~'));
+        assert!(!transfer_status(0, TOTAL, Some(f64::NAN)).contains("MB/s"));
     }
 
     #[test]

@@ -6,3 +6,5 @@
 - Próximos: segurança da recuperação, sinalização de erros e feedback do download; sem mudar arquivos válidos do jogador.
 
 - Segunda rodada: ação principal durante consulta de releases diz Jogar quando o clique abre a versão instalada; atalho não tenta iniciar o jogo durante ativação.
+
+- Terceira rodada: progresso passa a mostrar velocidade medida e previsão aproximada somente com amostras suficientes; instalação e verificação SHA continuam intactas.
