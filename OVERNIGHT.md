@@ -1,0 +1,6 @@
+# Operação Overnight • Costa Livre 2 Launcher
+
+- O redesenho e a instalação existente foram preservados; branch separada da main.
+- Corrigida a revalidação desnecessária do executável e de arquivos Unity durante redesenhos de progresso. O cache dura até 700 ms e é invalidado na ativação dos pacotes; jogar/reparar ainda valida na hora.
+- Linux: 48 testes passaram, incluindo um teste de interface Slint. Falta teste nativo Windows e medição de I/O/CPU no hardware do jogador.
+- Próximos: segurança da recuperação, sinalização de erros e feedback do download; sem mudar arquivos válidos do jogador.

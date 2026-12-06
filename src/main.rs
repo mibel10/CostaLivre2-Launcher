@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs,
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -67,6 +67,7 @@ struct Model {
     folder: PathBuf,
     platform: Platform,
     active: Option<Installed>,
+    active_display_check: Cell<Option<(u64, Instant, bool)>>,
     remote: Option<Candidate>,
     radar: Option<release::PatchRadar>,
     prepared: Option<install::PreparedInstall>,
@@ -228,11 +229,31 @@ impl Model {
         })
     }
 
+    // Progress redraws should not re-scan the Unity player on every update.
+    // Launch/install and repair still check the current filesystem directly.
+    fn active_complete_for_display(&self, now: Instant) -> bool {
+        let Some(installed) = self.active.as_ref() else {
+            return false;
+        };
+        if let Some((asset, until, valid)) = self.active_display_check.get() {
+            if asset == installed.asset_id && now < until {
+                return valid;
+            }
+        }
+        let valid = self.active_complete();
+        self.active_display_check.set(Some((
+            installed.asset_id,
+            now + Duration::from_millis(700),
+            valid,
+        )));
+        valid
+    }
+
     fn paint(&self, ui: &Launcher) {
         self.paint_friends(ui);
         ui.set_invite_test_pending(self.invite_test_pending);
         ui.set_invite_test_status(self.invite_test_status.as_str().into());
-        let has_game = self.active_complete();
+        let has_game = self.active_complete_for_display(Instant::now());
         let downloading = self.busy == Busy::Downloading;
         let phase = self.transfer_phase.load(Ordering::Acquire);
         let committing = downloading && phase == TRANSFER_COMMITTING;
@@ -777,6 +798,7 @@ impl Model {
                                 path.display()
                             ));
                         }
+                        self.active_display_check.set(None);
                         self.active = Some(v);
                         self.recovery = None;
                     }
@@ -796,6 +818,7 @@ impl Model {
         match result {
             Ok(active) => {
                 self.message = format!("{} instalada. Bora jogar.", active.tag);
+                self.active_display_check.set(None);
                 self.active = Some(active);
                 self.recovery = None;
                 self.install_retry_count = 0;
@@ -1540,6 +1563,7 @@ fn main() -> Result<()> {
     );
     let active = install::selected(&root);
     let state = Rc::new(RefCell::new(Model {
+        active_display_check: Cell::new(None),
         folder: root,
         platform,
         active,
