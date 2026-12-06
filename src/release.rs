@@ -78,6 +78,7 @@ pub struct Candidate {
 #[derive(Clone, Debug)]
 pub struct ReleaseWithRadar {
     pub candidate: Candidate,
+    pub prerelease: bool,
     pub radar: PatchRadar,
     pub blocked_newer: Option<String>,
 }
@@ -737,6 +738,7 @@ fn select(
         match checked {
             Ok(Some(candidate)) => return Ok(ReleaseAvailability::Available(ReleaseWithRadar {
                 radar: PatchRadar::from_release_notes(r.body.as_deref(), candidate.size),
+                prerelease: r.prerelease,
                 candidate,
                 blocked_newer,
             })),

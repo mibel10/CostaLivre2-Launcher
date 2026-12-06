@@ -953,6 +953,7 @@ pub(crate) async fn transfer(
         }
     }
     ensure!(written == c.size, TransferDiagnosis::PackageMismatch);
+    notify(0.725, "Validando o SHA-256 do pacote…".into());
     ensure!(hex::encode(sha.finalize()) == c.sha256, TransferDiagnosis::PackageCorrupt);
     out.sync_all()?;
     Ok(())

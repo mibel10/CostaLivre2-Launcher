@@ -140,6 +140,7 @@ fn native_views_render_and_route_actions() {
             // A pad-selected action also becomes the real Slint keyboard focus.
             ui.set_pad_focus("update-refresh".into());
             slint::platform::update_timers_and_animations();
+            render(&window, 1120, 740, "04-a-foco");
             ui.window()
                 .dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
             ui.window()
@@ -390,5 +391,39 @@ fn native_views_render_and_route_actions() {
     let seq = ui.get_virtual_pad_sequence();
     click(&ui, 230.0, 495.0);
     assert_ne!(seq, ui.get_virtual_pad_sequence(), "onscreen controller button routes a command");
+
+    ui.invoke_set_mode(0);
+    window.set_size(PhysicalSize::new(1120, 740));
+    ui.set_pad_confirm_glyph("×".into());
+    ui.set_pad_back_glyph("○".into());
+    ui.set_install_verb("Instalar".into());
+    ui.set_install_size("112,5 MiB".into());
+    ui.set_install_tag("PublicBeta".into());
+    ui.set_install_folder("/home/jogador/.local/share/costa-livre-2-launcher".into());
+    ui.set_install_open(true);
+    let requested = Rc::new(Cell::new(0));
+    let confirmations = requested.clone();
+    let open = ui.as_weak();
+    ui.on_install_confirmed(move || {
+        let w = open.unwrap();
+        assert!(w.get_install_open());
+        confirmations.set(confirmations.get() + 1);
+        w.set_install_open(false);
+    });
+    assert_eq!(requested.get(), 0, "showing the offer cannot start a download");
+    render(&window, 1120, 740, "20-oferta-instalar");
+    click(&ui, 660.0, 485.0);
+    assert_eq!(requested.get(), 1);
+    assert!(!ui.get_install_open());
+    ui.set_toast_text("Instalação concluída. Pronto para jogar.".into());
+    ui.set_transfer_stage(2);
+    ui.set_download_running(true);
+    ui.set_progress(0.725);
+    render(&window, 1120, 740, "21-etapas");
+    ui.set_toast_text("".into());
+    ui.set_download_running(false);
+    ui.set_transfer_stage(0);
+    ui.invoke_set_mode(2);
+    render(&window, 1120, 740, "22-sofa-playstation");
 
 }

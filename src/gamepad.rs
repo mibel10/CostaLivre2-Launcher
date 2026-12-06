@@ -28,6 +28,31 @@ pub enum PadStatus {
     Connected,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PadFamily { Neutral, Xbox, PlayStation }
+
+pub fn pad_family(vendor: Option<u16>, name: &str) -> PadFamily {
+    let name = name.to_ascii_lowercase();
+    if vendor == Some(0x054c) || name.contains("playstation")
+        || name.contains("dualshock") || name.contains("dualsense") {
+        PadFamily::PlayStation
+    } else if vendor == Some(0x045e) || name.contains("xbox") || name.contains("x-box") {
+        PadFamily::Xbox
+    } else {
+        PadFamily::Neutral
+    }
+}
+
+impl PadFamily {
+    pub fn hint(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::PlayStation => ("×", "○", "L1/R1"),
+            Self::Xbox => ("A", "B", "LB/RB"),
+            Self::Neutral => ("↵", "↩", "Abas"),
+        }
+    }
+}
+
 pub struct GamepadInput {
     backend: Option<Gilrs>,
     held: HashSet<(GamepadId, Button)>,
@@ -56,6 +81,18 @@ impl GamepadInput {
             Some(backend) if backend.gamepads().next().is_some() => PadStatus::Connected,
             Some(_) => PadStatus::Disconnected,
         }
+    }
+
+    pub fn family(&self) -> PadFamily {
+        let Some(backend) = &self.backend else { return PadFamily::Neutral; };
+        if let Some((owner, _)) = self.owner
+            && let Some(gamepad) = backend.connected_gamepad(owner) {
+            return pad_family(gamepad.vendor_id(), gamepad.name());
+        }
+        let mut devices = backend.gamepads();
+        let Some((_, first)) = devices.next() else { return PadFamily::Neutral; };
+        if devices.next().is_some() { return PadFamily::Neutral; }
+        pad_family(first.vendor_id(), first.name())
     }
 
     /// Pass false while the launcher is unfocused. This still drains connection and
@@ -173,6 +210,15 @@ fn map_button(button: Button) -> Option<PadAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glyphs_follow_recognized_devices_and_unknown_is_neutral() {
+        assert_eq!(pad_family(Some(0x045e), "Controller").hint(), ("A", "B", "LB/RB"));
+        assert_eq!(pad_family(Some(0x054c), "Wireless Controller").hint(), ("×", "○", "L1/R1"));
+        assert_eq!(pad_family(None, "DualSense Edge"), PadFamily::PlayStation);
+        assert_eq!(pad_family(None, "Generic Bluetooth Controller"), PadFamily::Neutral);
+        assert_eq!(pad_family(None, "Xbox 360 Controller"), PadFamily::Xbox);
+    }
 
     #[test]
     fn stick_requires_a_fresh_move_past_the_dead_zone() {

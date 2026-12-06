@@ -150,9 +150,14 @@ struct Model {
     report_baseline: String,
     report_discard_until: Option<(ReportDiscard, String, Instant)>,
     message: String,
+    toast: Option<(String, bool, Instant)>,
+    install_offer: Option<(u64, String, PathBuf)>,
     progress: f32,
     child: Option<Child>,
     launched_at: Option<Instant>,
+    startup_noted: bool,
+    shortcut_after_install: bool,
+    available_beta: bool,
     cancel: Arc<AtomicBool>,
     transfer_phase: Arc<AtomicU8>,
     launcher_lock: Arc<install::LauncherLock>,
@@ -214,6 +219,7 @@ enum Notification {
     LauncherUpdate(Result<Option<distribution::Prepared>>),
     LauncherCatalog(Result<Option<String>>),
     OpenInstall(Result<()>),
+    ShortcutCreated(Result<()>),
     Uninstalled(Result<Option<PathBuf>>),
 }
 
@@ -565,7 +571,7 @@ impl Model {
         self.friends = None;
         self.invite_tracker = invites::InviteTracker::default();
         self.friends_status = if self.game_running() {
-            "Jogo aberto. Aguarde a sincronização de Amigos.".into()
+            "Processo do jogo em execução. Aguarde a sincronização de Amigos.".into()
         } else {
             "Jogo fechado. Clique em Sincronizar para consultar a lista.".into()
         };
@@ -608,6 +614,10 @@ impl Model {
         valid
     }
 
+    fn toast(&mut self, label: impl Into<String>, warning: bool) {
+        self.toast = Some((label.into(), warning, Instant::now() + Duration::from_secs(6)));
+    }
+
     fn paint(&self, ui: &Launcher) {
         self.paint_friends(ui);
         ui.set_offline(self.prefs.offline);
@@ -641,7 +651,8 @@ impl Model {
         } else if self.profile_error.is_some() && !downloading {
             "Perfil inacessível"
         } else if running && !can_background_update {
-            "Jogo aberto"
+            if self.launched_at.is_some() && !self.startup_noted { "Iniciando…" }
+            else { "Processo em execução" }
         } else if committing {
             "Consolidando…"
         } else if downloading {
@@ -706,6 +717,19 @@ impl Model {
         ui.set_busy(self.busy != Busy::Idle);
         ui.set_restoring(self.busy == Busy::Restoring);
         ui.set_download_running(downloading);
+        ui.set_release_channel(if self.remote.is_some() {
+            if self.available_beta { "Beta" } else { "Estável" }
+        } else { "" }.into());
+        ui.set_transfer_stage(if downloading {
+            if committing || self.prepared.is_some() || self.progress >= 0.73 { 3 }
+            else if self.progress >= 0.725 { 2 } else { 1 }
+        } else { 0 });
+        if let Some((label, warning, _)) = &self.toast {
+            ui.set_toast_text(label.as_str().into());
+            ui.set_toast_warning(*warning);
+        } else {
+            ui.set_toast_text("".into());
+        }
         ui.set_can_cancel_transfer(downloading && phase == TRANSFER_OPEN);
         ui.set_committing_transfer(committing);
         ui.set_can_repair(
@@ -858,13 +882,24 @@ impl Model {
     fn paint_friends(&self, ui: &Launcher) {
         if self.painted_friends_revision.get() != Some(self.friends_revision) {
             let rows = self.friends.as_ref().map(|snapshot| &snapshot.friends);
+            let live = self.friends.as_ref().is_some_and(|s| s.live) && !self.friends_stale;
             let model = rows
                 .into_iter()
                 .flatten()
                 .map(|f| FriendRow {
                     label: f.name.clone().into(),
-                    detail: f.state.clone().into(),
-                    online: f.online,
+                    detail: if !live {
+                        "Presença não confirmada".into()
+                    } else if f.online {
+                        if f.state.is_empty() || f.state.eq_ignore_ascii_case("Online") {
+                            "Online agora".into()
+                        } else {
+                            format!("Online agora · {}", f.state).into()
+                        }
+                    } else {
+                        "Offline · último acesso indisponível".into()
+                    },
+                    online: live && f.online,
                 })
                 .collect::<Vec<_>>();
             ui.set_friends_rows(slint::ModelRc::new(slint::VecModel::from(model)));
@@ -1191,6 +1226,9 @@ impl Model {
                 self.launcher_update_message = match result {
                     Ok(Some(version)) => {
                         let label = format!("Launcher {version} disponível.");
+                        if self.launcher_available.as_deref() != Some(version.as_str()) {
+                            self.toast(format!("Launcher {version} disponível."), false);
+                        }
                         self.launcher_available = Some(version);
                         label
                     }
@@ -1200,6 +1238,14 @@ impl Model {
                     }
                     Err(e) => format!("Não consegui consultar o launcher: {e:#}"),
                 };
+            }
+            Notification::ShortcutCreated(result) => {
+                if let Err(e) = result {
+                    self.maintenance_status = format!("Não consegui criar o atalho: {e:#}");
+                    self.toast("O jogo está instalado, mas o atalho não foi criado.", true);
+                } else {
+                    self.toast("Jogo instalado. Atalho disponível na área de trabalho.", false);
+                }
             }
             Notification::OpenInstall(result) => {
                 if let Err(e) = result {
@@ -1302,13 +1348,14 @@ impl Model {
                             .and_then(|exe| game_process::record(&self.folder, child.id(), &exe));
                         self.child = Some(child);
                         self.launched_at = Some(Instant::now());
+                        self.startup_noted = false;
                         self.recovery = None;
                         self.advance_social_session();
                         if self.busy != Busy::Downloading {
                             self.message = match record {
-                                Ok(()) => "Jogo aberto.".into(),
+                                Ok(()) => "Iniciando o jogo…".into(),
                                 Err(e) => format!(
-                                    "Jogo aberto. Mantenha o launcher aberto: não consegui salvar o rastreio ({e:#})."
+                                    "Processo iniciado. Mantenha o launcher aberto: não consegui salvar o rastreio ({e:#})."
                                 ),
                             };
                         }
@@ -1371,6 +1418,7 @@ impl Model {
                 use ReleaseAvailability::*;
                 let diagnostic = match result {
                     Ok(Available(data)) => {
+                        self.available_beta = data.prerelease;
                         let candidate = data.candidate;
                         if self.install_retry_asset != Some(candidate.asset_id) {
                             self.install_retry_count = 0;
@@ -1447,7 +1495,10 @@ impl Model {
                         "Pacote verificado. Preparando ativação…".into()
                     };
                 }
-                Err(err) => self.finish_install(Err(err)),
+                Err(err) => {
+                    self.shortcut_after_install = false;
+                    self.finish_install(Err(err));
+                },
             },
             Notification::InviteTest(result) => {
                 self.invite_test_pending = false;
@@ -1456,7 +1507,16 @@ impl Model {
                     Err(e) => format!("Não consegui enviar o teste de convite: {e:#}"),
                 };
             }
-            Notification::Activated(result) => self.finish_install(result),
+            Notification::Activated(result) => {
+                let shortcut = std::mem::take(&mut self.shortcut_after_install);
+                if shortcut && result.is_ok() {
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(Notification::ShortcutCreated(distribution::create_desktop_shortcut()));
+                    });
+                }
+                self.finish_install(result);
+            },
             Notification::InstallCommitting => self.message =
                 "Consolidando a instalação verificada. Esta etapa não pode ser cancelada.".into(),
             Notification::RollbackReady(result) => {
@@ -1538,6 +1598,7 @@ impl Model {
         match result {
             Ok(active) => {
                 self.message = format!("{} instalada. Bora jogar.", active.tag);
+                self.toast("Instalação concluída. Pronto para jogar.", false);
                 self.active_display_check.set(None);
                 self.active = Some(active);
                 self.republished_asset = None;
@@ -1565,6 +1626,7 @@ impl Model {
                 if self.active.is_some() {
                     self.message.push_str(" A versão instalada foi preservada.");
                 }
+                self.toast(if cancelled { "Download cancelado." } else { "Não foi possível concluir a instalação." }, !cancelled);
                 self.progress = 0.0;
                 if cancelled {
                     self.auto_declined = self.remote.as_ref().map(|r| r.asset_id);
@@ -1578,6 +1640,18 @@ impl Model {
     }
 
     fn tick(&mut self, tx: &mpsc::Sender<Notification>) -> bool {
+        if self.toast.as_ref().is_some_and(|(_, _, until)| Instant::now() >= *until) {
+            self.toast = None;
+            return true;
+        }
+        if !self.startup_noted && self.launched_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(15))
+            && self.child.is_some() {
+            self.startup_noted = true;
+            if self.busy != Busy::Downloading {
+                self.message = "Processo em execução. O launcher não confirma se a janela apareceu.".into();
+            }
+            return true;
+        }
         let exit_status = self
             .child
             .as_mut()
@@ -1697,11 +1771,12 @@ impl Model {
             }
             return true;
         }
-        if !self.prefs.offline && !self.recovery_pending && self.busy == Busy::Idle && Instant::now() >= self.next_check {
+        if !self.prefs.offline && self.install_offer.is_none() && !self.recovery_pending
+            && self.busy == Busy::Idle && Instant::now() >= self.next_check {
             self.check(tx.clone());
             return true;
         }
-        if self.prefs.auto && !self.active.as_ref().is_some_and(|v| v.published.is_empty()
+        if self.prefs.auto && self.install_offer.is_none() && !self.active.as_ref().is_some_and(|v| v.published.is_empty()
             || self.remote.as_ref().is_some_and(|r| reliability::is_republished(v, r)))
             && !self.switching_to_compat()
             && self.active.is_some()
@@ -1933,7 +2008,17 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         ui.on_primary(move || {
             let mut m = m.borrow_mut();
             if m.newer() && m.busy == Busy::Idle {
-                m.start_install(tx.clone());
+                let Some(w) = w.upgrade() else { return; };
+                if w.get_install_open() || w.get_manage_open() { return; }
+                let Some(candidate) = m.remote.clone() else { return; };
+                m.install_offer = Some((candidate.asset_id, candidate.sha256.clone(), m.folder.clone()));
+                let verb = if m.active_complete() { "Atualizar" } else { "Instalar" };
+                w.set_install_verb(verb.into());
+                w.set_install_tag(candidate.tag.as_str().into());
+                w.set_install_size(format!("{:.1} MiB", candidate.size as f64 / (1024.0 * 1024.0)).into());
+                w.set_install_folder(m.folder.to_string_lossy().into_owned().into());
+                w.set_install_shortcut(false);
+                w.set_install_open(true);
             } else if !m.active_complete() && m.repairable() && m.busy == Busy::Idle {
                 m.start_install_job(tx.clone(), true);
             } else {
@@ -1942,6 +2027,28 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
             if let Some(w) = w.upgrade() {
                 m.paint(&w);
             }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
+        let tx = tx.clone();
+        ui.on_install_confirmed(move || {
+            let Some(w) = w.upgrade() else { return; };
+            let mut m = m.borrow_mut();
+            if !w.get_install_open() { return; }
+            let offer = m.install_offer.take();
+            let shortcut = w.get_install_shortcut();
+            w.set_install_open(false);
+            let same = offer.is_some_and(|(id, hash, root)| root == m.folder
+                && m.remote.as_ref().is_some_and(|c| c.asset_id == id && c.sha256 == hash));
+            if same && m.newer() && m.busy == Busy::Idle && !m.prefs.offline {
+                m.start_install(tx.clone());
+                m.shortcut_after_install = shortcut && m.busy == Busy::Downloading;
+            } else {
+                m.toast("A oferta mudou. Abra a instalação novamente.", true);
+            }
+            m.paint(&w);
         });
     }
     {
@@ -2268,6 +2375,9 @@ fn action_focus_key(label: &str) -> &'static str {
         "Desinstalar jogo" => "manage-confirm",
         "Fechar gerenciamento" => "manage-close",
         "Releases do launcher" => "settings-launcher-releases",
+        "Cancelar instalação nova" => "install-back",
+        "Confirmar instalação" => "install-confirm",
+        "Alternar atalho" => "install-shortcut",
         "Miniplayer" => "mode-mini",
         "Modo sofá" => "mode-couch",
         "Abrir releases" => "news-open",
@@ -2299,6 +2409,13 @@ fn action_focus_key(label: &str) -> &'static str {
 
 fn page_actions(ui: &Launcher) -> Vec<UiAction> {
     let mut a: Vec<UiAction> = Vec::new();
+    if ui.get_install_open() {
+        return vec![
+            ("Cancelar instalação nova", |w| w.set_install_open(false)),
+            ("Alternar atalho", |w| w.set_install_shortcut(!w.get_install_shortcut())),
+            ("Confirmar instalação", Launcher::invoke_install_confirmed),
+        ];
+    }
     if ui.get_manage_open() {
         if ui.get_manage_confirm() {
             a.push(("Manter instalação", Launcher::invoke_close_manage));
@@ -2473,14 +2590,15 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
 struct PadUi {
     tab: i32,
     mode: i32,
-    popup: (bool, bool),
+    popup: (bool, bool, bool),
     virtual_sequence: i32,
+    showed_controller_tip: bool,
     focus: Option<&'static str>,
-    hint_key: Option<(i32, u32, Option<&'static str>, &'static str)>,
+    hint_key: Option<(i32, u32, Option<&'static str>, &'static str, &'static str)>,
 }
 impl PadUi {
     fn switch_context(&mut self, ui: &Launcher) {
-        let popup = (ui.get_manage_open(), ui.get_manage_confirm());
+        let popup = (ui.get_manage_open(), ui.get_manage_confirm(), ui.get_install_open());
         if self.tab != ui.get_page() || self.mode != ui.get_launcher_mode() || self.popup != popup {
             self.tab = ui.get_page();
             self.mode = ui.get_launcher_mode();
@@ -2499,6 +2617,13 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
         .unwrap_or(false);
     nav.switch_context(ui);
     let mut actions = pad.poll(focused);
+    let (confirm_glyph, back_glyph, bumper_glyph) = pad.family().hint();
+    if pad.status() == PadStatus::Connected && !nav.showed_controller_tip {
+        nav.showed_controller_tip = true;
+        ui.invoke_show_controller_tip();
+    }
+    if ui.get_pad_confirm_glyph().as_str() != confirm_glyph { ui.set_pad_confirm_glyph(confirm_glyph.into()); }
+    if ui.get_pad_back_glyph().as_str() != back_glyph { ui.set_pad_back_glyph(back_glyph.into()); }
     let seq = ui.get_virtual_pad_sequence();
     if seq != nav.virtual_sequence {
         nav.virtual_sequence = seq;
@@ -2518,17 +2643,18 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             nav.focus = page_actions(ui).first().map(|a| a.0);
         }
         match ev {
-            PadAction::PreviousTab | PadAction::NextTab if ui.get_launcher_mode() == 0 && !ui.get_manage_open() => {
+            PadAction::PreviousTab | PadAction::NextTab if ui.get_launcher_mode() == 0 && !ui.get_manage_open() && !ui.get_install_open() => {
                 let current = (0..7).find(|i| ui.invoke_ordered_page(*i) == ui.get_page()).unwrap_or(0);
                 let step = if ev == PadAction::NextTab { 1 } else { -1 };
                 ui.set_page(ui.invoke_ordered_page((current + step).rem_euclid(7)));
             }
             PadAction::PreviousTab | PadAction::NextTab => {}
+            PadAction::Back if ui.get_install_open() => ui.set_install_open(false),
             PadAction::Back if ui.get_manage_open() => ui.invoke_close_manage(),
             PadAction::Back if ui.get_launcher_mode() != 0 => ui.invoke_set_mode(0),
             PadAction::Back if ui.get_runtime_guide_open() => ui.set_runtime_guide_open(false),
             PadAction::Back => ui.set_page(0),
-            PadAction::ScrollPrevious | PadAction::ScrollNext if matches!(ui.get_page(), 1..=3) && !ui.get_manage_open() && ui.get_launcher_mode() == 0 => {
+            PadAction::ScrollPrevious | PadAction::ScrollNext if matches!(ui.get_page(), 1..=3) && !ui.get_manage_open() && !ui.get_install_open() && ui.get_launcher_mode() == 0 => {
                 ui.set_pad_scroll_direction(if ev == PadAction::ScrollNext { 1 } else { -1 });
                 ui.set_pad_scroll_sequence(ui.get_pad_scroll_sequence().wrapping_add(1));
             }
@@ -2563,7 +2689,7 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
         nav.switch_context(ui);
         if nav.popup != was_manage { break; }
     }
-    let hint = if pad.status() == PadStatus::Connected || ui.get_launcher_mode() == 2 || ui.get_manage_open() {
+    let hint = if pad.status() == PadStatus::Connected || ui.get_launcher_mode() == 2 || ui.get_manage_open() || ui.get_install_open() {
         let flags = [
             ui.get_invite_test_pending(),
             ui.get_action_enabled(),
@@ -2589,13 +2715,14 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             ui.get_manage_installed(),
             ui.get_launcher_update_available(),
             ui.get_launcher_mode() == 2,
+            ui.get_install_open(),
         ];
         let availability = flags
             .into_iter()
             .enumerate()
             .fold(0u32, |bits, (i, enabled)| bits | (u32::from(enabled) << i));
         let action = primary_action_id(ui);
-        let key = (ui.get_page(), availability, nav.focus, action);
+        let key = (ui.get_page(), availability, nav.focus, action, confirm_glyph);
         if nav.hint_key == Some(key) {
             return;
         }
@@ -2610,15 +2737,15 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
         if !actions.iter().any(|a| Some(a.0) == nav.focus) {
             nav.focus = actions.first().map(|a| a.0);
         }
-        nav.hint_key = Some((ui.get_page(), availability, nav.focus, action));
+        nav.hint_key = Some((ui.get_page(), availability, nav.focus, action, confirm_glyph));
         let focus = nav.focus.map(action_focus_key).unwrap_or_default();
         if ui.get_pad_focus() != focus {
             ui.set_pad_focus(focus.into());
         }
         let help = if matches!(ui.get_page(), 1..=3) { "  ·  ←→ Rolar" } else { "" };
         match actions.iter().find(|a| Some(a.0) == nav.focus) {
-            Some((label, _)) => format!("LB/RB  Abas · ↑↓  Ações · A  {label}{help}"),
-            None => "LB/RB  Abas · ↑↓  Escolher ação · B  Início".into(),
+            Some((label, _)) => format!("{bumper_glyph}  Abas · ↑↓  Ações · {confirm_glyph}  {label}{help}"),
+            None => format!("{bumper_glyph}  Abas · ↑↓  Ações · {back_glyph}  Início"),
         }
     } else {
         nav.hint_key = None;
@@ -2764,9 +2891,14 @@ fn main() -> Result<()> {
         report_baseline: String::new(),
         report_discard_until: None,
         message: String::new(),
+        toast: None,
+        install_offer: None,
         progress: 0.0,
         child: None,
         launched_at: None,
+        startup_noted: false,
+        shortcut_after_install: false,
+        available_beta: false,
         cancel: Arc::new(AtomicBool::new(false)),
         transfer_phase: Arc::new(AtomicU8::new(TRANSFER_OPEN)),
         launcher_lock,
@@ -2860,6 +2992,9 @@ fn main() -> Result<()> {
     timer.start(TimerMode::Repeated, Duration::from_millis(55), move || {
         if let Some(ui) = weak.upgrade() {
             let mut model = state_timer.borrow_mut();
+            if !ui.get_install_open() && let Some((asset, _, _)) = model.install_offer.take() {
+                model.auto_declined = Some(asset);
+            }
             let now = Instant::now();
             let mut changed = false;
             for event in rx.try_iter() {

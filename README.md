@@ -137,3 +137,7 @@ Nenhuma pasta existente é sobrescrita ou removida nessa operação.
 
 - Modo sofá: use o direcional ou analógico esquerdo para navegar, A para confirmar e B para voltar. Os botões na tela fazem as mesmas ações pelo mouse.
 - **Gerenciar instalação** abre um painel sem sair da janela. Dá para abrir a pasta, verificar ou reparar a instalação e confirmar a remoção das versões gerenciadas. O launcher e seus saves, backups, perfis Proton/Wine e preferências são preservados. Se encontrar arquivos extras na pasta do pacote, o launcher interrompe a remoção em vez de apagá-los.
+
+- A interface indica controles Xbox ou PlayStation quando reconhecidos, ou usa símbolos neutros. A preferência é pelo controle que enviou a última ação.
+- Instalações manuais confirmam destino, versão e tamanho do download antes de começar. Durante a transferência, a barra separa download, verificação e instalação. Avisos curtos não bloqueiam a janela.
+- O atalho opcional abre o launcher com o ícone oficial. Ele só é criado depois da instalação ser concluída. Em modo offline o launcher não consulta releases; no Linux, sair da etapa de inicialização não comprova que a janela do jogo abriu.

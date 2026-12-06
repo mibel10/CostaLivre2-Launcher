@@ -155,18 +155,29 @@ component Nav inherits Rectangle {
     t := TouchArea { clicked => { root.activated(); } }
 }
 
-component ProgressRail inherits Rectangle {
+component Etapas inherits Rectangle {
     in property <float> amount;
-    height: 6px;
-    border-radius: 3px;
-    background: #354648;
+    in property <int> stage;
+    height: 7px;
     accessible-role: progress-indicator;
-    accessible-label: "Progresso da instalação";
+    accessible-label: "Baixando, verificando e instalando";
     accessible-value: clamp(root.amount, 0, 1);
     accessible-value-minimum: 0.0;
     accessible-value-maximum: 1.0;
-    Rectangle { x: 0px; y: 0px; width: parent.width * clamp(root.amount, 0, 1); height: 100%; border-radius: 3px; background: Colors.accent;
-        animate width { duration: !Colors.animate-ui || root.amount <= 0 ? 0ms : 180ms; easing: ease-out; }
+    for i in 3: Rectangle {
+        x: (root.width + 4px) * i / 3;
+        y: 0px; width: (root.width - 8px) / 3; height: 7px; clip: true;
+        border-radius: 3px;
+        background: root.stage == i + 1 ? Colors.accent.with-alpha(0.29) : Colors.border;
+        Rectangle {
+            x: 0px; y: 0px; height: parent.height; border-radius: 3px;
+            width: parent.width * (root.stage == 0 ? clamp(root.amount, 0, 1) :
+                i == 0 ? clamp(root.amount / 0.72, 0, 1) :
+                i == 1 ? (root.stage >= 3 ? 1 : 0) :
+                clamp((root.amount - 0.73) / 0.27, 0, 1));
+            background: Colors.accent;
+            animate width { duration: !Colors.animate-ui ? 0ms : 175ms; easing: ease-out; }
+        }
     }
 }
 
@@ -202,6 +213,7 @@ export component Launcher inherits Window {
     public function set-mode(mode: int) {
         root.launcher-mode = mode;
         root.manage-open = false;
+        root.install-open = false;
         root.runtime-guide-open = false;
         root.begin-reveal();
         root.mode-changed();
@@ -276,6 +288,7 @@ export component Launcher inherits Window {
     changed page => {
         root.begin-reveal();
         root.manage-open = false;
+        root.install-open = false;
         if root.page != 0 { root.runtime-guide-open = false; }
         root.confirm-desktop-removal = false;
         if root.page == 5 && root.report-draft == "" { root.generate-report(); }
@@ -305,6 +318,31 @@ export component Launcher inherits Window {
     in property <bool> launcher-update-available;
     in property <string> manage-location;
     in property <bool> manage-installed;
+    in property <string> pad-confirm-glyph: "↵";
+    in property <string> pad-back-glyph: "↩";
+    in property <int> transfer-stage;
+    in property <string> toast-text;
+    in property <bool> toast-warning;
+    in property <string> release-channel;
+    in-out property <bool> install-shortcut;
+    private property <bool> controller-tip;
+    public function show-controller-tip() { root.controller-tip = true; }
+    Timer {
+        running: root.controller-tip;
+        interval: 5300ms;
+        triggered => { root.controller-tip = false; }
+    }
+    private property <string> visible-toast: root.toast-text != "" ? root.toast-text : root.controller-tip
+        ? "Controle conectado · ↑↓ navegam, " + root.pad-confirm-glyph + " confirma." : "";
+    in-out property <bool> install-open;
+    in property <string> install-tag;
+    in property <string> install-size;
+    in property <string> install-folder;
+    in property <string> install-verb: "Instalar";
+    callback install-confirmed();
+    changed install-open => { Colors.modal-open = root.install-open || root.manage-open; }
+    private property <string> phase-title: root.transfer-stage == 1 ? "1 de 3 · Baixando" :
+        root.transfer-stage == 2 ? "2 de 3 · Verificando" : root.transfer-stage == 3 ? "3 de 3 · Instalando" : "";
     in property <bool> manage-allowed;
     in-out property <bool> manage-open;
     in-out property <bool> manage-confirm;
@@ -324,7 +362,7 @@ export component Launcher inherits Window {
         else { root.manage-open = false; }
     }
     changed manage-open => {
-        Colors.modal-open = root.manage-open;
+        Colors.modal-open = root.manage-open || root.install-open;
         if !root.manage-open { root.manage-confirm = false; }
     }
     changed manage-allowed => { if !root.manage-allowed { root.manage-confirm = false; } }
@@ -538,17 +576,22 @@ export component Launcher inherits Window {
                 height: root.runtime-guide-open ? 1px : parent.height; background: Colors.border; }
             Name { x: 18px; y: 10px; width: parent.width - 26px; height: 29px;
                 vertical-alignment: center; text: "Atualizações"; font-size: 17px; }
+            if !root.runtime-guide-open && root.release-channel != "": Tag {
+                x: parent.width - 70px; y: 17px; width: 62px; horizontal-alignment: right;
+                text: root.release-channel; color: root.release-channel == "Beta" ? #f1ae81 : Colors.mint;
+            }
             Text { x: 18px; y: 47px; width: parent.width - 27px; height: 38px;
                 wrap: word-wrap; overflow: elide; accessible-role: text; accessible-label: root.status-text;
                 text: root.status-text; color: Colors.text; font-size: 13px; }
-            if !root.runtime-guide-open: ProgressRail {
-                x: 18px; y: 94px; width: parent.width - 30px; amount: root.download-running || root.committing-transfer ? root.progress : 0;
+            if !root.runtime-guide-open: Etapas {
+                x: 18px; y: 94px; width: parent.width - 30px; stage: root.transfer-stage; amount: root.download-running || root.committing-transfer ? root.progress : 0;
                 opacity: root.download-running || root.committing-transfer ? 1 : 0.40;
                 animate opacity { duration: !Colors.animate-ui ? 0ms : 200ms; }
             }
             if !root.runtime-guide-open: Tag {
                 x: 18px; y: 111px; width: parent.width - 28px;
-                text: root.runtime-help != "" && !root.download-running ? root.runtime-hint : root.version-text;
+                text: root.transfer-stage > 0 ? root.phase-title :
+                    root.runtime-help != "" && !root.download-running ? root.runtime-hint : root.version-text;
                 color: Colors.muted;
             }
             if !root.runtime-guide-open: Action {
@@ -683,7 +726,8 @@ export component Launcher inherits Window {
                     Tag { text: "GERENCIAR INSTALAÇÃO"; }
                     Name { text: root.version-text; }
                     Note { text: root.status-text; color: Colors.text; }
-                    ProgressRail { amount: root.progress; }
+                    Etapas { amount: root.progress; stage: root.transfer-stage; }
+                    if root.transfer-stage > 0: Tag { text: root.phase-title; }
                     first-row := HorizontalLayout { height: 42px; spacing: 8px;
                         Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "update-refresh";
                             reveal(y, h) => { updates.reveal-row(first-row.y, h); }
@@ -830,7 +874,8 @@ export component Launcher inherits Window {
         Action { x: 118px; y: -4px; width: 110px; height: 27px;
             label: "Modo sofá"; pad-focused: root.pad-focus == "mode-couch"; activated => { root.set-mode(2); } }
         Tag { x: 236px; width: parent.width - 236px; horizontal-alignment: right; color: Colors.muted;
-            text: root.controller-hint == "" ? root.platform-label + " x64" : root.controller-hint; }
+            text: root.platform-label + " x64  ·  " + root.launcher-version +
+                (root.controller-hint == "" ? "" : "  ·  " + root.controller-hint); }
     }
     if root.launcher-mode == 1: Rectangle {
         width: 100%; height: 100%; clip: true;
@@ -860,7 +905,7 @@ export component Launcher inherits Window {
             text: parent.couch ? root.status-text : root.version-text + "  ·  " + root.available-text;
             font-size: parent.couch ? 26px : 14px; color: Colors.text;
             height: parent.couch ? 72px : 44px; overflow: elide; }
-        if root.download-running || root.progress > 0: ProgressRail {
+        if root.download-running || root.progress > 0: Etapas { stage: root.transfer-stage;
             x: parent.couch ? 50px : 16px; y: parent.couch ? parent.height - 186px : parent.height - 132px;
             width: parent.width - 2 * self.x; height: parent.couch ? 10px : 6px; amount: root.progress; }
         HorizontalLayout { x: parent.couch ? 50px : 16px; y: parent.height - (parent.couch ? 151px : 112px);
@@ -930,9 +975,9 @@ export component Launcher inherits Window {
             Name { x: 17px; y: 2px; width: parent.width - 18px; text: "Atualizações"; font-size: clamp(parent.width * 0.088, 18px, 28px); }
             Text { x: 17px; y: 44px; width: parent.width - 18px; height: 52px; text: root.status-text;
                 color: Colors.text; font-size: clamp(parent.width * 0.058, 14px, 20px); wrap: word-wrap; overflow: elide; }
-            ProgressRail { x: 17px; y: 101px; width: parent.width - 18px; height: 7px;
+            Etapas { x: 17px; y: 101px; width: parent.width - 18px; height: 7px; stage: root.transfer-stage;
                 amount: root.download-running || root.committing-transfer ? root.progress : 0; }
-            Text { x: 17px; y: 121px; width: parent.width - 18px; height: 40px; text: root.launcher-update-status;
+            Text { x: 17px; y: 121px; width: parent.width - 18px; height: 40px; text: root.transfer-stage > 0 ? root.phase-title : root.launcher-update-status;
                 color: Colors.muted; font-size: clamp(parent.width * 0.049, 12px, 17px); wrap: word-wrap; overflow: elide; }
             Action { x: 17px; y: 168px; width: parent.width - 18px; height: 46px;
                 label: root.can-cancel-transfer ? "Cancelar download" : "Central de atualizações";
@@ -953,8 +998,85 @@ export component Launcher inherits Window {
                 x: 0px; y: 7px; width: min(parent.width, 480px); height: 35px; spacing: 7px;
                 Action { height: 35px; label: "↑   Anterior"; activated => { root.pad-command(1); } }
                 Action { height: 35px; label: "↓   Próximo"; activated => { root.pad-command(2); } }
-                Action { height: 35px; label: "A   Confirmar"; active: true; activated => { root.pad-command(3); } }
-                Action { height: 35px; label: "B   Voltar"; activated => { root.pad-command(4); } }
+                Action { height: 35px; label: root.pad-confirm-glyph + "   Confirmar"; active: true; activated => { root.pad-command(3); } }
+                Action { height: 35px; label: root.pad-back-glyph + "   Voltar"; activated => { root.pad-command(4); } }
+            }
+        }
+    }
+
+    // The detail behind a toast remains interactable. Long diagnostic text belongs in the status area.
+    if !root.install-open && !root.manage-open: Panel {
+        x: parent.width - self.width - 19px; y: parent.height - self.height - 48px + (self.opacity < 0.5 ? 7px : 0px);
+        width: min(390px, parent.width - 38px); height: 55px;
+        opacity: root.visible-toast == "" ? 0 : 1;
+        visible: self.opacity > 0;
+        animate opacity { duration: !Colors.animate-ui ? 0ms : 190ms; easing: ease-out; }
+        animate y { duration: !Colors.animate-ui ? 0ms : 170ms; easing: ease-out; }
+        background: Colors.surface;
+        Rectangle { x: 12px; y: 23px; width: 7px; height: 7px; border-radius: 4px;
+            background: root.toast-warning ? #f1ae81 : Colors.accent; }
+        Text { x: 28px; y: 6px; width: parent.width - 38px; height: parent.height - 12px;
+            text: root.visible-toast; color: Colors.text; font-weight: 650; font-size: 13px;
+            wrap: word-wrap; overflow: elide; vertical-alignment: center; }
+    }
+    if root.install-open: Rectangle {
+        width: 100%; height: 100%; background: #030a13bb;
+        TouchArea { clicked => { root.install-open = false; } }
+        Panel {
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            width: min(parent.width - 28px, root.launcher-mode == 2 ? 660px : 566px);
+            height: min(parent.height - 12px, 325px); background: Colors.surface;
+            TouchArea { }
+            FocusScope {
+                init => { self.focus(); }
+                capture-key-pressed(event) => {
+                    if event.text == Key.Escape { root.install-open = false; return accept; }
+                    if event.text == Key.UpArrow || (event.text == Key.Tab && event.modifiers.shift) {
+                        root.pad-command(1); return accept;
+                    }
+                    if event.text == Key.DownArrow || event.text == Key.Tab {
+                        root.pad-command(2); return accept;
+                    }
+                    if event.text == Key.Return || event.text == " " { root.pad-command(3); return accept; }
+                    return reject;
+                }
+                Tag { x: 21px; y: 14px; width: parent.width - 42px; text: "COSTA LIVRE 2   /   BIBLIOTECA"; }
+                Name { x: 20px; y: 32px; width: parent.width - 40px; height: 37px;
+                    font-size: 24px; vertical-alignment: center; text: root.install-verb + " Costa Livre 2"; }
+                Tag { x: 21px; y: 76px; width: parent.width - 42px; text: "PASTA DE DESTINO"; }
+                Rectangle {
+                    x: 20px; y: 96px; width: parent.width - 40px; height: 44px; border-radius: 7px;
+                    background: Colors.inset; border-width: 1px; border-color: Colors.border;
+                    Text { x: 10px; y: 0px; width: parent.width - 20px; height: 100%;
+                        text: root.install-folder; font-size: 14px; color: Colors.text;
+                        vertical-alignment: center; overflow: elide;
+                        accessible-role: text; accessible-label: root.install-folder;
+                    }
+                }
+                Note { x: 21px; y: parent.height < 300px ? 143px : 149px; width: parent.width - 42px; height: 28px;
+                    text: "Versão " + root.install-tag + "   ·   Download: " + root.install-size;
+                    overflow: elide; color: Colors.text; }
+                if parent.height > 292px: Note {
+                    x: 21px; y: 179px; width: parent.width - 42px; height: 32px;
+                    text: "O jogo descompactado ocupa mais espaço. O launcher verifica antes de instalar.";
+                    overflow: elide;
+                }
+                Rectangle {
+                    x: 20px; y: parent.height - 107px; width: parent.width - 40px; height: 43px;
+                    border-radius: 7px; background: Colors.inset;
+                    Image { x: 8px; y: 7px; width: 27px; height: 28px; source: @image-url("../assets/costa-livre-2.png"); }
+                    Action { x: 42px; width: parent.width - 48px; height: 43px; modal: true;
+                        label: (root.install-shortcut ? "✓  " : "") + "Criar atalho: Costa Livre 2 Launcher";
+                        active: root.install-shortcut; pad-focused: root.pad-focus == "install-shortcut";
+                        activated => { root.install-shortcut = !root.install-shortcut; } }
+                }
+                HorizontalLayout {
+                    x: parent.width * 0.34; y: parent.height - 51px; width: parent.width - self.x - 21px; height: 38px; spacing: 9px;
+                    Action { modal: true; label: "Cancelar"; height: 38px;
+                        pad-focused: root.pad-focus == "install-back"; activated => { root.install-open = false; } }
+                    Action { modal: true; primary: true; label: root.install-verb; height: 38px;
+                        pad-focused: root.pad-focus == "install-confirm"; activated => { root.install-confirmed(); } }
+                }
             }
         }
     }
@@ -1032,7 +1154,7 @@ export component Launcher inherits Window {
                     activated => { root.manage-open = false; } }
                 if root.launcher-mode == 2: Tag {
                     x: 154px; y: parent.height - 33px; width: parent.width - 170px; color: Colors.muted;
-                    text: "↑↓ Selecionar  ·  A Confirmar  ·  B Voltar"; horizontal-alignment: right; }
+                    text: "↑↓ Selecionar  ·  " + root.pad-confirm-glyph + " Confirmar  ·  " + root.pad-back-glyph + " Voltar"; horizontal-alignment: right; }
             }
         }
     }

@@ -407,6 +407,87 @@ pub fn toggle_desktop() -> Result<&'static str> {
     }
 }
 
+/// A user-requested desktop shortcut to the launcher, not to a versioned game executable.
+pub fn create_desktop_shortcut() -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::{ffi::OsString, os::windows::ffi::{OsStrExt, OsStringExt}};
+        use windows::{
+            core::{Interface, PCWSTR, w},
+            Win32::{System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, CoCreateInstance,
+                CLSCTX_INPROC_SERVER, CoTaskMemFree, IPersistFile},
+                UI::Shell::{FOLDERID_Desktop, IShellLinkW, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath, ShellLink}},
+        };
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?; }
+        struct Com;
+        impl Drop for Com { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
+        let _com = Com;
+        let home = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KNOWN_FOLDER_FLAG(0), None)? };
+        let path = PathBuf::from(unsafe { OsString::from_wide(home.as_wide()) });
+        unsafe { CoTaskMemFree(Some(home.0.cast())); }
+        let target = path.join("Costa Livre 2 Launcher.lnk");
+        match fs::symlink_metadata(&target) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+            Err(e) => return Err(e.into()),
+        }
+        let exe = std::env::current_exe()?;
+        let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(std::iter::once(0)).collect() };
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(PCWSTR(wide(&exe).as_ptr()))?;
+            link.SetIconLocation(PCWSTR(wide(&exe).as_ptr()), 0)?;
+            link.SetDescription(w!("Costa Livre 2 Launcher"))?;
+            link.cast::<IPersistFile>()?.Save(PCWSTR(wide(&target).as_ptr()), true)?;
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME").context("HOME ausente")?);
+        let desktop = std::process::Command::new("xdg-user-dir").arg("DESKTOP").output().ok()
+            .filter(|r| r.status.success())
+            .and_then(|r| String::from_utf8(r.stdout).ok()).map(|r| PathBuf::from(r.trim()))
+            .filter(|p| p.is_absolute()).unwrap_or_else(|| home.join("Desktop"));
+        ensure!(desktop.is_absolute() && desktop != home && desktop.is_dir(), "área de trabalho indisponível");
+        let exe = if std::env::var_os("APPIMAGE").is_some() { app_image()? } else { std::env::current_exe()? };
+        let (_, data) = desktop_paths()?;
+        let icon = data.join("icons/hicolor/256x256/apps/costalivre2-launcher.png");
+        put(&icon, include_bytes!("../assets/costa-livre-2.png"))?;
+        let target = desktop.join("Costa Livre 2 Launcher.desktop");
+        let body = desktop_shortcut_body(&exe)?;
+        let mut staging = NamedTempFile::new_in(&desktop)?;
+        staging.write_all(body.as_bytes())?;
+        seal_executable(staging.as_file())?;
+        match staging.persist_noclobber(&target) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        bail!("atalho de desktop não disponível neste sistema")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_shortcut_body(exe: &Path) -> Result<String> {
+    let dest = exe.to_str().context("caminho não é UTF-8")?;
+    ensure!(exe.is_absolute() && !dest.chars().any(char::is_control), "caminho inválido");
+    let mut escaped = String::new();
+    for ch in dest.chars() {
+        match ch {
+            '\\' => escaped.push_str(r"\\\\"),
+            '"' | '$' | '`' => { escaped.push_str(r"\\"); escaped.push(ch); }
+            '%' => escaped.push_str("%%"),
+            _ => escaped.push(ch),
+        }
+    }
+    Ok(format!("[Desktop Entry]\nType=Application\nName=Costa Livre 2 Launcher\nIcon=costalivre2-launcher\nCategories=Game;\nTerminal=false\nExec=\"{escaped}\"\n"))
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,6 +498,15 @@ mod tests {
             {"name":asset, "state":"uploaded", "size":4096, "digest":digest,
              "browser_download_url":"https://example.invalid/untrusted.exe"}
         ]})
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_shortcut_quotes_filename_and_never_accepts_a_new_field() {
+        let body = desktop_shortcut_body(Path::new("/home/test/Downloads/Costa Livre 100%.AppImage")).unwrap();
+        assert!(body.contains("Exec=\"/home/test/Downloads/Costa Livre 100%%.AppImage\""));
+        assert!(desktop_shortcut_body(Path::new("/tmp/game\nTerminal=true")).is_err());
+        assert!(desktop_shortcut_body(Path::new("game")).is_err());
     }
 
     #[test]
