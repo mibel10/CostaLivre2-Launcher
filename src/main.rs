@@ -355,7 +355,7 @@ impl Model {
         ui.set_recovery_message(self.recovery.as_deref().unwrap_or_default().into());
         ui.set_runtime_help(self.missing_runtime.map_or("", compat::MissingRuntime::button).into());
         ui.set_launcher_update_status(self.launcher_update_message.clone().into());
-        ui.set_launcher_can_check(self.launcher_update_supported && distribution::configured()
+        ui.set_launcher_can_check(self.launcher_update_supported
             && !self.launcher_update_busy && self.launcher_update.is_none());
         ui.set_launcher_can_apply(self.can_apply_launcher_update());
         ui.set_launcher_update_ready(self.launcher_update.is_some());
@@ -681,7 +681,7 @@ impl Model {
     }
 
     fn check_launcher_update(&mut self, tx: mpsc::Sender<Notification>) {
-        if !self.launcher_update_supported || !distribution::configured()
+        if !self.launcher_update_supported
             || self.launcher_update_busy || self.launcher_update.is_some() {
             return;
         }
@@ -1815,6 +1815,13 @@ fn main() -> Result<()> {
         println!("{}", distribution::VERSION);
         return Ok(());
     }
+    if std::env::args().any(|a| a == "--check-launcher-update") {
+        match distribution::check_version()? {
+            Some(v) => println!("Atualização do launcher disponível: {v}"),
+            None => println!("Nenhuma atualização disponível para o launcher."),
+        }
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--check-release") {
         match release::check(&release::client()?, true)? {
             Some(v) => println!(
@@ -1853,7 +1860,7 @@ fn main() -> Result<()> {
     let update_error_file = root.join("launcher-update-error.txt");
     let previous_update_error = fs::read_to_string(&update_error_file).ok();
     if previous_update_error.is_some() { let _ = fs::remove_file(update_error_file); }
-    ui.set_launcher_auto_available(launcher_update_supported && distribution::configured());
+    ui.set_launcher_auto_available(launcher_update_supported);
     ui.set_desktop_launcher_action(distribution::desktop_mode().into());
     ui.set_background_downloads(prefs.background_downloads);
     ui.set_download_rate(prefs.download_rate.min(10240) as i32);
@@ -1884,8 +1891,6 @@ fn main() -> Result<()> {
             format!("A atualização anterior falhou: {error}")
         } else if !launcher_update_supported {
             "Abra o AppImage ou instale usando o Setup para atualizar.".into()
-        } else if !distribution::configured() {
-            "Este pacote não tem um canal de atualização assinado configurado.".into()
         } else {
             "Confira se há uma nova versão do launcher.".into()
         },

@@ -1,7 +1,6 @@
 //! Distribution of this application, not the game or its saves.
 use anyhow::{Context, Result, bail, ensure};
 use costa_livre_launcher::release;
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,23 +12,33 @@ use std::{
 use tempfile::NamedTempFile;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const UPDATE_KEY: Option<&str> = option_env!("CL2_LAUNCHER_UPDATE_PUBLIC_KEY");
+const API: &str = "https://api.github.com/repos/mibel10/CostaLivre2-Launcher/releases?per_page=30";
 const RELEASES: &str = "https://github.com/mibel10/CostaLivre2-Launcher/releases";
 const MAX_PACKAGE: u64 = 128 * 1024 * 1024;
 #[cfg(windows)]
 const PACKAGE: &str = "CostaLivre2-Launcher-Setup-x64.exe";
 #[cfg(not(windows))]
 const PACKAGE: &str = "CostaLivre2-Launcher-Linux-x64.AppImage";
-#[cfg(windows)]
-const FEED: &str = "launcher-windows-x64.json";
-#[cfg(not(windows))]
-const FEED: &str = "launcher-linux-x64.json";
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<GithubAsset>,
+}
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
+#[derive(Deserialize)]
+struct GithubAsset {
+    name: String,
+    state: String,
+    size: u64,
+    digest: Option<String>,
+}
+
+#[derive(Debug)]
+struct Update {
     version: String,
-    file: String,
+    url: String,
     size: u64,
     sha256: String,
 }
@@ -57,24 +66,58 @@ fn version(s: &str) -> Result<[u32; 3]> {
     Ok(parsed)
 }
 
-fn signed_manifest(raw: &[u8], sig: &str, key: &str) -> Result<Manifest> {
-    let public: [u8; 32] = hex::decode(key.trim())?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("chave de publicação inválida"))?;
-    let key = VerifyingKey::from_bytes(&public)?;
-    let sig = Signature::from_slice(&hex::decode(sig.trim())?)?;
-    key.verify_strict(raw, &sig)
-        .context("assinatura da atualização inválida")?;
-    let m: Manifest = serde_json::from_slice(raw)?;
-    version(&m.version)?;
-    ensure!(
-        m.file == PACKAGE
-            && (4096..=MAX_PACKAGE).contains(&m.size)
-            && m.sha256.len() == 64
-            && hex::decode(&m.sha256).is_ok(),
-        "arquivo da atualização inválido"
-    );
-    Ok(m)
+fn choose_update(
+    releases: Vec<GithubRelease>,
+    installed: &str,
+    filename: &str,
+) -> Result<Option<Update>> {
+    let installed = version(installed)?;
+    let mut chosen = None;
+    let mut highest = installed;
+    for release in releases {
+        if release.draft || release.prerelease {
+            continue;
+        }
+        let number = release
+            .tag_name
+            .strip_prefix('v')
+            .unwrap_or(&release.tag_name);
+        let Ok(key) = version(number) else { continue };
+        if key < highest || key <= installed {
+            continue;
+        }
+        let mut assets = release
+            .assets
+            .into_iter()
+            .filter(|asset| asset.name == filename && asset.state == "uploaded");
+        let Some(asset) = assets.next() else { continue };
+        if key == highest || assets.next().is_some() {
+            bail!("duas opções para a mesma versão do launcher");
+        }
+        highest = key;
+        chosen = Some((number.to_owned(), release.tag_name, asset));
+    }
+    chosen
+        .map(|(version, tag, asset)| {
+            let sha256 = asset
+                .digest
+                .as_deref()
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .context("GitHub ainda não publicou o SHA-256 deste arquivo")?;
+            ensure!(
+                (4096..=MAX_PACKAGE).contains(&asset.size)
+                    && sha256.len() == 64
+                    && hex::decode(sha256).is_ok(),
+                "tamanho ou SHA-256 inválido para a atualização"
+            );
+            Ok(Update {
+                version,
+                url: format!("{RELEASES}/download/{tag}/{filename}"),
+                size: asset.size,
+                sha256: sha256.to_owned(),
+            })
+        })
+        .transpose()
 }
 
 fn bounded(r: impl Read, max: u64) -> Result<Vec<u8>> {
@@ -84,7 +127,7 @@ fn bounded(r: impl Read, max: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn verify_copy(mut from: impl Read, mut to: impl Write, manifest: &Manifest) -> Result<()> {
+fn verify_copy(mut from: impl Read, mut to: impl Write, manifest: &Update) -> Result<()> {
     let mut hash = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
@@ -101,47 +144,40 @@ fn verify_copy(mut from: impl Read, mut to: impl Write, manifest: &Manifest) -> 
     ensure!(
         total == manifest.size
             && hex::encode(hash.finalize()).eq_ignore_ascii_case(&manifest.sha256),
-        "o pacote baixado não corresponde à assinatura"
+        "o pacote baixado não corresponde ao SHA-256 publicado pelo GitHub"
     );
     Ok(())
 }
 
-pub fn configured() -> bool {
-    UPDATE_KEY.is_some_and(|key| key.len() == 64 && hex::decode(key).is_ok())
+fn find_update(net: &reqwest::blocking::Client) -> Result<Option<Update>> {
+    let response = net
+        .get(API)
+        .header("Accept", "application/vnd.github+json")
+        .send()?
+        .error_for_status()?;
+    let raw = bounded(response, 2 * 1024 * 1024)?;
+    choose_update(serde_json::from_slice(&raw)?, VERSION, PACKAGE)
+}
+
+pub fn check_version() -> Result<Option<String>> {
+    Ok(find_update(&release::client()?)?.map(|update| update.version))
 }
 
 pub fn prepare(root: &Path) -> Result<Option<Prepared>> {
-    let key = UPDATE_KEY
-        .filter(|_| configured())
-        .context("Canal de atualização ainda não configurado")?;
     ensure!(
         updates_supported(),
         "instale o launcher pelo Setup ou abra pelo AppImage"
     );
     let net = release::client()?;
-    let url = format!("{RELEASES}/latest/download/{FEED}");
-    let data = net.get(&url).send()?;
-    if data.status() == reqwest::StatusCode::NOT_FOUND {
+    let Some(update) = find_update(&net)? else {
         return Ok(None);
-    }
-    let raw = bounded(data.error_for_status()?, 8192)?;
-    let sig = bounded(
-        net.get(format!("{url}.sig")).send()?.error_for_status()?,
-        512,
-    )?;
-    let m = signed_manifest(&raw, std::str::from_utf8(&sig)?, key)?;
-    if version(&m.version)? <= version(VERSION)? {
-        return Ok(None);
-    }
-    let download = net
-        .get(format!("{RELEASES}/download/v{}/{PACKAGE}", m.version))
-        .send()?
-        .error_for_status()?;
+    };
+    let response = net.get(&update.url).send()?.error_for_status()?;
     let mut file = NamedTempFile::new_in(root)?;
-    verify_copy(download, file.as_file_mut(), &m)?;
+    verify_copy(response, file.as_file_mut(), &update)?;
     file.as_file().sync_all()?;
     Ok(Some(Prepared {
-        version: m.version,
+        version: update.version,
         package: file,
     }))
 }
@@ -372,28 +408,50 @@ pub fn toggle_desktop() -> Result<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
+    use serde_json::{Value, json};
+
+    fn fixture(tag: &str, asset: &str, digest: Option<String>) -> Value {
+        json!({"tag_name":tag, "draft":false, "prerelease":false, "assets":[
+            {"name":asset, "state":"uploaded", "size":4096, "digest":digest,
+             "browser_download_url":"https://example.invalid/untrusted.exe"}
+        ]})
+    }
 
     #[test]
-    fn update_requires_project_signature_exact_package_and_bytes() {
-        let sk = SigningKey::from_bytes(&[93; 32]);
-        let key = hex::encode(sk.verifying_key().as_bytes());
-        let bin = vec![48u8; 4096];
-        let hash = hex::encode(Sha256::digest(&bin));
-        let raw =
-            format!(r#"{{"version":"0.2.1","file":"{PACKAGE}","size":4096,"sha256":"{hash}"}}"#);
-        let sig = hex::encode(sk.sign(raw.as_bytes()).to_bytes());
-        let m = signed_manifest(raw.as_bytes(), &sig, &key).unwrap();
+    fn checks_the_right_platform_and_only_downloads_from_the_official_repo() {
+        let data = vec![48u8; 4096];
+        let digest = Some(format!("sha256:{}", hex::encode(Sha256::digest(&data))));
+        let mut pre = fixture("v10.0.0", PACKAGE, digest.clone());
+        pre["prerelease"] = json!(true);
+        let releases = json!([
+            pre,
+            fixture("v5.1.0", "other.zip", digest.clone()),
+            fixture("v0.1.0", PACKAGE, digest.clone()),
+            fixture("v0.10.0", PACKAGE, digest.clone()),
+            fixture("v0.9.0", PACKAGE, digest)
+        ]);
+        let u = choose_update(serde_json::from_value(releases).unwrap(), "0.2.0", PACKAGE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(u.version, "0.10.0");
+        assert_eq!(u.url, format!("{RELEASES}/download/v0.10.0/{PACKAGE}"));
         let mut out = Vec::new();
-        verify_copy(bin.as_slice(), &mut out, &m).unwrap();
-        assert_eq!(out, bin);
-        assert!(signed_manifest(raw.replace("0.2.1", "0.2.2").as_bytes(), &sig, &key).is_err());
-        assert!(verify_copy(&bin[..20], io::sink(), &m).is_err());
-        assert!(verify_copy(vec![0; 4096].as_slice(), io::sink(), &m).is_err());
-        let other = raw.replace(PACKAGE, "other.exe");
-        let sig = hex::encode(sk.sign(other.as_bytes()).to_bytes());
-        assert!(signed_manifest(other.as_bytes(), &sig, &key).is_err());
+        verify_copy(data.as_slice(), &mut out, &u).unwrap();
+        assert_eq!(out, data);
+        assert!(verify_copy(&data[..20], io::sink(), &u).is_err());
+        assert!(verify_copy(vec![0; 4096].as_slice(), io::sink(), &u).is_err());
     }
+
+    #[test]
+    fn rejects_missing_digest_and_ignores_older_builds() {
+        for digest in [None, Some("sha256:not-a-digest".into())] {
+            let r = vec![serde_json::from_value(fixture("v0.2.1", PACKAGE, digest)).unwrap()];
+            assert!(choose_update(r, "0.2.0", PACKAGE).is_err());
+        }
+        let r = vec![serde_json::from_value(fixture("v0.2.0", PACKAGE, None)).unwrap()];
+        assert!(choose_update(r, "0.2.0", PACKAGE).unwrap().is_none());
+    }
+
     #[test]
     fn orders_versions_numerically_and_rejects_urls_or_beta() {
         assert!(version("0.10.0").unwrap() > version("0.2.0").unwrap());

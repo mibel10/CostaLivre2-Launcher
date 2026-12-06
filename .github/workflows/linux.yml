@@ -19,7 +19,6 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CL2_RELEASE_PUBLIC_KEY: ${{ vars.CL2_RELEASE_PUBLIC_KEY }}
-      CL2_LAUNCHER_UPDATE_PUBLIC_KEY: ${{ vars.CL2_LAUNCHER_UPDATE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
       - name: Preparar Rust e dependências nativas
