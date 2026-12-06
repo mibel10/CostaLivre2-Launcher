@@ -102,3 +102,16 @@ Feito com [Slint](https://slint.dev/). Consulte as licenças das dependências a
 ### Visual do launcher
 
 A tela inicial usa uma ilustração local da cidade selecionada, marca em SVG e navegação lateral. As outras abas usam cabeçalhos estáticos sem carregar a ilustração de fundo. O visual não exige efeito de blur, vídeo, dependências novas ou outra consulta de rede. Os testes de interface conferem navegação, instalação, atalhos e recuperação com a janela normal e compacta.
+
+## Instalar e atualizar o próprio launcher
+
+- **Windows x64:** rode `CostaLivre2-Launcher-Setup-x64.exe` (Inno Setup). Escolha a pasta; o atalho no menu Iniciar é criado e o atalho na área de trabalho é opcional. Para remover, use **Aplicativos instalados** do Windows. O desinstalador não apaga a pasta de dados do jogo.
+- **Linux x64:** dê permissão de execução para `CostaLivre2-Launcher-Linux-x64.AppImage` e abra. Para integrá-lo ao menu, vá em **Configurações → Launcher → Instalar neste PC**. Depois abra pelo atalho; na versão instalada, a mesma seção permite remover o AppImage e o atalho sem tocar no jogo, saves ou prefixo Wine/Proton.
+- **Atualizar o launcher** é independente da atualização do jogo. Pode consultar e baixar em segundo plano ao iniciar (opcional). **Reiniciar e atualizar** só é liberado com o jogo fechado e sem operação ativa. No Linux, a cópia anterior do AppImage fica como arquivo oculto ao lado da nova; no Windows, o Setup reaproveita a instalação registrada. A versão portátil em ZIP/TAR continua disponível, sem auto-update próprio.
+- Se a build não tiver a chave pública do canal, ela informa que o canal ainda não está configurado. O instalador e o atualizador do jogo continuam normais. O Setup não tem Authenticode por padrão; o Windows pode mostrar um aviso.
+
+### Publicar uma atualização assinada
+
+1. Uma vez, gere uma chave **Ed25519** fora do repositório (`openssl genpkey -algorithm Ed25519 -out launcher-update.pem`). Guarde a privada offline. Converta apenas a pública em 32 bytes hex (`openssl pkey -in launcher-update.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32`). Cadastre esses 64 caracteres na variável GitHub Actions **CL2_LAUNCHER_UPDATE_PUBLIC_KEY** e gere de novo os pacotes para incluir a chave.
+2. A cada nova versão, atualize o número em `Cargo.toml` e `Cargo.lock` e baixe o Setup e o AppImage dos workflows. Para cada um, rode `python packaging/sign-launcher-feed.py X.Y.Z CAMINHO_DO_PACOTE CAMINHO_DA_CHAVE_PEM feeds/`.
+3. Publique os dois pacotes e os pares de manifesto/assinatura gerados numa **Release estável** do repo do launcher, tag `vX.Y.Z`, marcada como mais recente. Não mande a chave privada ao GitHub. Pacotes mais velhos, outros nomes, hashes incorretos e assinaturas inválidas não podem substituir o launcher. Artefatos de Actions sozinhos não alimentam este canal.

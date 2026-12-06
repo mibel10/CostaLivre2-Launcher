@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Costa Livre 2 Launcher
+Comment=Central de instalação e atualizações do Costa Livre 2
+Type=Application
+Categories=Game;
+Exec=costa-livre-2-launcher
+Icon=costalivre2-launcher
+Terminal=false

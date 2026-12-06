@@ -27,6 +27,8 @@ use std::{
 };
 
 mod low_profile;
+mod launcher_distribution;
+use launcher_distribution as distribution;
 
 slint::include_modules!();
 
@@ -42,6 +44,8 @@ struct Preferences {
     low_profile: bool,
     #[serde(default)]
     reduce_motion: bool,
+    #[serde(default)]
+    auto_launcher_update: bool,
     #[serde(default)]
     background_downloads: bool,
     #[serde(default)]
@@ -77,6 +81,11 @@ struct Model {
     prepared: Option<install::PreparedInstall>,
     recovery: Option<String>,
     missing_runtime: Option<compat::MissingRuntime>,
+    launcher_update: Option<distribution::Prepared>,
+    launcher_update_busy: bool,
+    launcher_update_supported: bool,
+    launcher_update_message: String,
+    apply_launcher_on_exit: bool,
     busy: Busy,
     close_pending: bool,
     launch_pending: bool,
@@ -134,6 +143,7 @@ enum Notification {
     Restored(Result<(Installed, Option<PathBuf>)>),
     Friends(u64, Result<costa_livre_launcher::social::Snapshot>),
     BrowserOpened { report: bool, result: Result<()> },
+    LauncherUpdate(Result<Option<distribution::Prepared>>),
 }
 
 enum ReleaseDiagnostic {
@@ -344,6 +354,11 @@ impl Model {
         );
         ui.set_recovery_message(self.recovery.as_deref().unwrap_or_default().into());
         ui.set_runtime_help(self.missing_runtime.map_or("", compat::MissingRuntime::button).into());
+        ui.set_launcher_update_status(self.launcher_update_message.clone().into());
+        ui.set_launcher_can_check(self.launcher_update_supported && distribution::configured()
+            && !self.launcher_update_busy && self.launcher_update.is_none());
+        ui.set_launcher_can_apply(self.can_apply_launcher_update());
+        ui.set_launcher_update_ready(self.launcher_update.is_some());
         ui.set_runtime_proton(self.missing_runtime == Some(compat::MissingRuntime::Proton));
         ui.set_runtime_hint(self.missing_runtime.map_or("", compat::MissingRuntime::next_step).into());
         ui.set_confirm_recovery(
@@ -665,8 +680,39 @@ impl Model {
         });
     }
 
+    fn check_launcher_update(&mut self, tx: mpsc::Sender<Notification>) {
+        if !self.launcher_update_supported || !distribution::configured()
+            || self.launcher_update_busy || self.launcher_update.is_some() {
+            return;
+        }
+        self.launcher_update_busy = true;
+        self.launcher_update_message = "Consultando atualizações do launcher…".into();
+        let folder = self.folder.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Notification::LauncherUpdate(distribution::prepare(&folder)));
+        });
+    }
+
+    fn can_apply_launcher_update(&self) -> bool {
+        !self.close_pending && !self.launch_pending && !self.friends_loading
+            && self.busy == Busy::Idle && !self.game_running()
+            && self.launcher_update.is_some()
+    }
+
     fn handle(&mut self, event: Notification, tx: &mpsc::Sender<Notification>) {
         match event {
+            Notification::LauncherUpdate(result) => {
+                self.launcher_update_busy = false;
+                self.launcher_update_message = match result {
+                    Ok(Some(update)) => {
+                        let msg = format!("Versão {} pronta. Reinicie para aplicar.", update.version);
+                        self.launcher_update = Some(update);
+                        msg
+                    }
+                    Ok(None) => "Nenhuma atualização publicada para esta versão.".into(),
+                    Err(e) => format!("Atualização não aplicada: {e:#}"),
+                };
+            }
             Notification::BrowserOpened { report, result } => match (report, result) {
                 (true, result) => self.report_browser_message = Some(match result {
                     Ok(()) => "Link entregue ao navegador. Nada foi enviado.".into(),
@@ -1116,11 +1162,68 @@ fn sync_preferences_controls(ui: &Launcher, persisted: &Preferences) {
     ui.set_invite_notifications(persisted.invite_notifications);
     ui.set_low_profile(persisted.low_profile);
     ui.set_reduce_motion(persisted.reduce_motion);
+    ui.set_auto_launcher_update(persisted.auto_launcher_update);
     ui.set_background_downloads(persisted.background_downloads);
     ui.set_download_rate(persisted.download_rate.min(10240) as i32);
 }
 
 fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notification>) {
+    {
+        let model = Rc::clone(state);
+        let weak = ui.as_weak();
+        let tx = tx.clone();
+        ui.on_check_launcher_update(move || {
+            let mut m = model.borrow_mut();
+            m.check_launcher_update(tx.clone());
+            if let Some(ui) = weak.upgrade() { m.paint(&ui); }
+        });
+    }
+    {
+        let model = Rc::clone(state);
+        let weak = ui.as_weak();
+        ui.on_apply_launcher_update(move || {
+            if let Some(w) = weak.upgrade() {
+                let mut m = model.borrow_mut();
+                if m.can_apply_launcher_update() && w.get_report_draft().as_str() == m.report_baseline {
+                    m.apply_launcher_on_exit = true;
+                    drop(m);
+                    if w.hide().is_err() {
+                        model.borrow_mut().apply_launcher_on_exit = false;
+                    }
+                } else {
+                    m.launcher_update_message = "Feche o jogo, aguarde a tarefa atual ou salve o rascunho primeiro.".into();
+                    m.paint(&w);
+                }
+            }
+        });
+    }
+    {
+        let model = Rc::clone(state);
+        let weak = ui.as_weak();
+        ui.on_toggle_desktop_launcher(move || {
+            if let Some(w) = weak.upgrade() {
+                let m = model.borrow();
+                if m.close_pending || m.launch_pending || m.busy != Busy::Idle || m.game_running() {
+                    w.set_desktop_launcher_status("Aguarde a operação atual e feche o jogo antes de continuar.".into());
+                    return;
+                }
+                // Removal touches only the installed AppImage, icon and application-menu entry.
+                if distribution::desktop_mode() == "Remover launcher do menu" && !w.get_confirm_desktop_removal() {
+                    w.set_confirm_desktop_removal(true);
+                    return;
+                }
+                let result = distribution::toggle_desktop();
+                w.set_confirm_desktop_removal(false);
+                match result {
+                    Ok(message) => {
+                        w.set_desktop_launcher_status(message.into());
+                        w.set_desktop_launcher_action("".into());
+                    }
+                    Err(e) => w.set_desktop_launcher_status(format!("{e:#}").into()),
+                }
+            }
+        });
+    }
     {
         let w = ui.as_weak();
         let m = Rc::clone(state);
@@ -1268,6 +1371,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                 proposed.auto = ui.get_auto_update();
                 proposed.low_profile = ui.get_low_profile();
                 proposed.reduce_motion = ui.get_reduce_motion();
+                proposed.auto_launcher_update = ui.get_auto_launcher_update();
                 proposed.background_downloads = ui.get_background_downloads();
                 proposed.download_rate = ui.get_download_rate().clamp(0, 10240) as u64;
                 let beta_changed = m.prefs.beta != proposed.beta;
@@ -1277,7 +1381,9 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                     ui.set_preferences_status(format!("Preferências não alteradas: {e:#}").into());
                     return;
                 }
+                let check_launcher = proposed.auto_launcher_update && !m.prefs.auto_launcher_update;
                 m.prefs = proposed;
+                if check_launcher { m.check_launcher_update(tx.clone()); }
                 ui.set_preferences_status("".into());
                 if update_changed {
                     m.auto_declined = None;
@@ -1447,6 +1553,9 @@ fn action_focus_key(label: &str) -> &'static str {
         "Testar aviso de convite" => "settings-invite-test",
         "Alternar modo leve" => "settings-light",
         "Reduzir animações" => "settings-motion",
+        "Auto-update do launcher" => "settings-launcher-auto",
+        "Buscar update do launcher" | "Reiniciar launcher" => "settings-launcher-update",
+        "Instalação no menu" => "settings-launcher-desktop",
         "Voltar ao jogo" => "runtime-back",
         "Documentação Wine/Proton" => "runtime-docs",
         "Alternar downloads em segundo plano" => "settings-background",
@@ -1528,6 +1637,21 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             if !ui.get_invite_test_pending() {
                 a.push(("Testar aviso de convite", Launcher::invoke_test_invite));
             }
+            if ui.get_launcher_auto_available() {
+                a.push(("Auto-update do launcher", |w| {
+                    w.set_auto_launcher_update(!w.get_auto_launcher_update());
+                    w.invoke_preferences_changed();
+                }));
+                if ui.get_launcher_can_check() {
+                    a.push(("Buscar update do launcher", Launcher::invoke_check_launcher_update));
+                }
+                if ui.get_launcher_can_apply() {
+                    a.push(("Reiniciar launcher", Launcher::invoke_apply_launcher_update));
+                }
+            }
+            if !ui.get_desktop_launcher_action().is_empty() {
+                a.push(("Instalação no menu", Launcher::invoke_toggle_desktop_launcher));
+            }
             a.push(("Reduzir animações", |w| {
                 w.set_reduce_motion(!w.get_reduce_motion());
                 w.invoke_preferences_changed();
@@ -1570,7 +1694,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
 struct PadUi {
     tab: i32,
     focus: Option<&'static str>,
-    hint_key: Option<(i32, u16, Option<&'static str>, &'static str)>,
+    hint_key: Option<(i32, u32, Option<&'static str>, &'static str)>,
 }
 fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
     let focused = ui
@@ -1641,11 +1765,14 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             ui.get_can_cancel_transfer(),
             ui.get_runtime_guide_open(),
             !ui.get_runtime_help().is_empty(),
+            ui.get_launcher_can_check(),
+            ui.get_launcher_can_apply(),
+            !ui.get_desktop_launcher_action().is_empty(),
         ];
         let availability = flags
             .into_iter()
             .enumerate()
-            .fold(0u16, |bits, (i, enabled)| bits | (u16::from(enabled) << i));
+            .fold(0u32, |bits, (i, enabled)| bits | (u32::from(enabled) << i));
         let action = primary_action_id(ui);
         let key = (ui.get_page(), availability, nav.focus, action);
         if nav.hint_key == Some(key) {
@@ -1684,6 +1811,10 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
 
 fn main() -> Result<()> {
     let platform = Platform::current()?;
+    if std::env::args().any(|a| a == "--launcher-version") {
+        println!("{}", distribution::VERSION);
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--check-release") {
         match release::check(&release::client()?, true)? {
             Some(v) => println!(
@@ -1716,6 +1847,14 @@ fn main() -> Result<()> {
     ui.set_invite_notifications(prefs.invite_notifications);
     ui.set_low_profile(prefs.low_profile);
     ui.set_reduce_motion(prefs.reduce_motion);
+    ui.set_auto_launcher_update(prefs.auto_launcher_update);
+    ui.set_launcher_version(distribution::VERSION.into());
+    let launcher_update_supported = distribution::updates_supported();
+    let update_error_file = root.join("launcher-update-error.txt");
+    let previous_update_error = fs::read_to_string(&update_error_file).ok();
+    if previous_update_error.is_some() { let _ = fs::remove_file(update_error_file); }
+    ui.set_launcher_auto_available(launcher_update_supported && distribution::configured());
+    ui.set_desktop_launcher_action(distribution::desktop_mode().into());
     ui.set_background_downloads(prefs.background_downloads);
     ui.set_download_rate(prefs.download_rate.min(10240) as i32);
     ui.set_city(i32::from(prefs.city.min(2)));
@@ -1738,6 +1877,19 @@ fn main() -> Result<()> {
         prepared: None,
         recovery: None,
         missing_runtime: None,
+        launcher_update: None,
+        launcher_update_busy: false,
+        launcher_update_supported,
+        launcher_update_message: if let Some(error) = previous_update_error {
+            format!("A atualização anterior falhou: {error}")
+        } else if !launcher_update_supported {
+            "Abra o AppImage ou instale usando o Setup para atualizar.".into()
+        } else if !distribution::configured() {
+            "Este pacote não tem um canal de atualização assinado configurado.".into()
+        } else {
+            "Confira se há uma nova versão do launcher.".into()
+        },
+        apply_launcher_on_exit: false,
         busy: Busy::Idle,
         close_pending: false,
         launch_pending: false,
@@ -1819,6 +1971,9 @@ fn main() -> Result<()> {
     {
         let mut state = state.borrow_mut();
         state.check(tx.clone());
+        if state.prefs.auto_launcher_update {
+            state.check_launcher_update(tx.clone());
+        }
         state.paint(&ui);
     }
     let state_timer = Rc::clone(&state);
@@ -1903,11 +2058,29 @@ fn main() -> Result<()> {
         });
     }
     ui.run()?;
-    let mut state = state.borrow_mut();
-    if state.busy == Busy::Downloading && claim_transfer(&state.transfer_phase, TRANSFER_CANCELLED) {
-        state.cancel.store(true, Ordering::Relaxed);
+    drop(timer);
+    drop(ui);
+    let pending = {
+        let mut m = state.borrow_mut();
+        if m.busy == Busy::Downloading && claim_transfer(&m.transfer_phase, TRANSFER_CANCELLED) {
+            m.cancel.store(true, Ordering::Relaxed);
+        }
+        m.cancel_pending_friends();
+        if m.apply_launcher_on_exit {
+            let folder = m.folder.clone();
+            m.launcher_update.take().map(|update| (folder, update))
+        } else {
+            None
+        }
+    };
+    drop(state);
+    if let Some((folder, update)) = pending {
+        if let Err(e) = distribution::apply(update, &folder) {
+            // Store only the error, never a token or signing key.
+            let _ = fs::write(folder.join("launcher-update-error.txt"), format!("{e:#}"));
+            return Err(e);
+        }
     }
-    state.cancel_pending_friends();
     Ok(())
 }
 

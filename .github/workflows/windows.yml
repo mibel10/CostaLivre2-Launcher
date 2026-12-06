@@ -19,6 +19,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CL2_RELEASE_PUBLIC_KEY: ${{ vars.CL2_RELEASE_PUBLIC_KEY }}
+      CL2_LAUNCHER_UPDATE_PUBLIC_KEY: ${{ vars.CL2_LAUNCHER_UPDATE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
       - name: Preparar Rust
@@ -50,4 +51,19 @@ jobs:
         with:
           name: CostaLivre2-Launcher-Windows-x64
           path: CostaLivre2-Launcher-Windows-x64.zip
+          if-no-files-found: error
+      - name: Montar instalador Inno Setup
+        shell: pwsh
+        run: |
+          $line = Select-String -Path Cargo.toml -Pattern '^version = "(\d+\.\d+\.\d+)"$' | Select-Object -First 1
+          $env:CL2_PACKAGING_VERSION = $line.Matches[0].Groups[1].Value
+          if ($env:CL2_PACKAGING_VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "Versão inválida" }
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (!(Test-Path $iscc)) { throw "Inno Setup 6 não está neste runner" }
+          & $iscc packaging/Launcher.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup falhou" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CostaLivre2-Launcher-Setup-x64
+          path: CostaLivre2-Launcher-Setup-x64.exe
           if-no-files-found: error

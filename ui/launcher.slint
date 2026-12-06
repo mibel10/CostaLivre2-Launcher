@@ -187,6 +187,7 @@ export component Launcher inherits Window {
     }
     changed page => {
         if root.page != 0 { root.runtime-guide-open = false; }
+        root.confirm-desktop-removal = false;
         if root.page == 5 && root.report-draft == "" { root.generate-report(); }
     }
     in-out property <bool> beta: false;
@@ -206,6 +207,19 @@ export component Launcher inherits Window {
     in property <bool> runtime-proton;
     in-out property <bool> runtime-guide-open: false;
     in-out property <bool> reduce-motion: false;
+    in-out property <bool> auto-launcher-update: false;
+    in property <bool> launcher-auto-available;
+    in property <bool> launcher-can-check;
+    in property <bool> launcher-can-apply;
+    in property <bool> launcher-update-ready;
+    in property <string> launcher-version;
+    in property <string> launcher-update-status;
+    in-out property <string> desktop-launcher-action;
+    in-out property <string> desktop-launcher-status;
+    in-out property <bool> confirm-desktop-removal;
+    callback check-launcher-update();
+    callback apply-launcher-update();
+    callback toggle-desktop-launcher();
     in-out property <bool> splash-visible: false;
     changed reduce-motion => { Colors.reduced-motion = root.reduce-motion; }
     changed runtime-help => { if root.runtime-help == "" { root.runtime-guide-open = false; } }
@@ -537,6 +551,28 @@ export component Launcher inherits Window {
                         activated => { root.test-invite(); }
                     }
                     if root.invite-test-status != "": Note { text: root.invite-test-status; }
+                    Tag { text: "LAUNCHER  /  v" + root.launcher-version; }
+                    if root.launcher-auto-available: PadCheck {
+                        pad-focused: root.pad-focus == "settings-launcher-auto"; reveal(y, h) => { settings.reveal-row(y, h); }
+                        text: "Baixar atualização do launcher automaticamente";
+                        checked <=> root.auto-launcher-update; toggled => { root.preferences-changed(); }
+                    }
+                    Note { text: root.launcher-update-status; }
+                    if root.launcher-auto-available: Action {
+                        label: root.launcher-update-ready ? "Reiniciar e atualizar" : "Buscar atualização do launcher";
+                        available: root.launcher-update-ready ? root.launcher-can-apply : root.launcher-can-check;
+                        pad-focused: root.pad-focus == "settings-launcher-update"; reveal(y, h) => { settings.reveal-row(y, h); }
+                        activated => {
+                            if root.launcher-update-ready { root.apply-launcher-update(); }
+                            else { root.check-launcher-update(); }
+                        }
+                    }
+                    if root.desktop-launcher-action != "": Action {
+                        label: root.confirm-desktop-removal ? "Confirmar remoção do launcher" : root.desktop-launcher-action;
+                        pad-focused: root.pad-focus == "settings-launcher-desktop"; reveal(y, h) => { settings.reveal-row(y, h); }
+                        activated => { root.toggle-desktop-launcher(); }
+                    }
+                    if root.desktop-launcher-status != "": Note { text: root.desktop-launcher-status; }
                     Tag { text: "APARÊNCIA"; }
                     PadCheck { pad-focused: root.pad-focus == "settings-motion"; reveal(y, h) => { settings.reveal-row(y, h); } text: "Reduzir animações do launcher"; checked <=> root.reduce-motion; toggled => { root.preferences-changed(); } }
                     Tag { text: "DESEMPENHO"; }
