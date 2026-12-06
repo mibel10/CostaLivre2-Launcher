@@ -59,6 +59,8 @@ cargo build --release --locked
 
 O workflow **Build launcher Linux** gera um TAR.GZ portátil x64. Extraia-o e execute `./CostaLivre2-Launcher` em uma sessão gráfica. O artefato CI tem ambiente-base Ubuntu 24.04; versões anteriores de glibc e outras distribuições não tiveram compatibilidade verificada.
 
+A abertura tem uma apresentação breve, que não espera o GitHub responder. Em **Configurações → Aparência**, ative **Reduzir animações do launcher** para pular a apresentação nas próximas aberturas e desativar as transições.
+
 ## Jogar no Linux
 
 Instale **Proton via [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher)** (com `umu-run` no PATH) ou **Wine** (com `wine` ou `wine64` no PATH). Clique em **Instalar** e depois **Jogar**. Na primeira abertura, o launcher prefere Proton se detectar `umu-run`; caso contrário, usa Wine. O Proton pode baixar o próprio runtime na primeira abertura. O launcher não instala Wine, não altera o prefixo global e mantém o mesmo prefixo nas próximas aberturas.
@@ -67,12 +69,12 @@ O perfil fica em `proton-prefix` ou `wine-prefix` dentro da pasta do launcher e 
 
 ### Instalar Wine
 
-Se você tentar **Jogar** sem um runtime compatível, o launcher mostra **Instalar Wine** e abre este guia. Ele não instala pacotes sozinho nem altera a instalação do jogo.
+Se você tentar **Jogar** sem um runtime compatível, o launcher mostra **Instalar Wine** e abre as instruções dentro da aba **Jogar**. O botão **Documentação** do painel abre este guia no navegador, se você quiser. Ele não instala pacotes sozinho nem altera a instalação do jogo.
 
 - No **CachyOS** ou **Arch Linux**, em um sistema atualizado, rode `sudo pacman -S wine` no terminal. Veja o [guia do CachyOS](https://wiki.cachyos.org/pt/configuration/gaming/#wine-cachyos).
 - Em outras distribuições, procure por **Wine** no gerenciador de aplicativos ou instale o pacote pelo repositório oficial da sua distribuição.
 - Depois de instalar, feche e reabra o launcher e clique **Jogar**. Não precisa baixar o jogo de novo. Steam e Proton não são obrigatórios se você instalou o Wine.
-- Se você já jogava com Proton e falta o `umu-run`, o botão **Guia do Proton** abre as instruções do [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher), preservando seu perfil anterior.
+- Se você já jogava com Proton e falta o `umu-run`, o botão **Guia do Proton** mostra no launcher como restaurar o perfil existente e dá acesso à documentação do [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher), preservando seu perfil anterior.
 
 ## Publicar a primeira build jogável no launcher
 

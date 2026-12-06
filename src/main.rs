@@ -41,6 +41,8 @@ struct Preferences {
     #[serde(default)]
     low_profile: bool,
     #[serde(default)]
+    reduce_motion: bool,
+    #[serde(default)]
     background_downloads: bool,
     #[serde(default)]
     download_rate: u64,
@@ -342,6 +344,7 @@ impl Model {
         );
         ui.set_recovery_message(self.recovery.as_deref().unwrap_or_default().into());
         ui.set_runtime_help(self.missing_runtime.map_or("", compat::MissingRuntime::button).into());
+        ui.set_runtime_proton(self.missing_runtime == Some(compat::MissingRuntime::Proton));
         ui.set_runtime_hint(self.missing_runtime.map_or("", compat::MissingRuntime::next_step).into());
         ui.set_confirm_recovery(
             self.rollback_until
@@ -1112,6 +1115,7 @@ fn sync_preferences_controls(ui: &Launcher, persisted: &Preferences) {
     ui.set_auto_update(persisted.auto);
     ui.set_invite_notifications(persisted.invite_notifications);
     ui.set_low_profile(persisted.low_profile);
+    ui.set_reduce_motion(persisted.reduce_motion);
     ui.set_background_downloads(persisted.background_downloads);
     ui.set_download_rate(persisted.download_rate.min(10240) as i32);
 }
@@ -1263,6 +1267,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                 proposed.beta = ui.get_beta();
                 proposed.auto = ui.get_auto_update();
                 proposed.low_profile = ui.get_low_profile();
+                proposed.reduce_motion = ui.get_reduce_motion();
                 proposed.background_downloads = ui.get_background_downloads();
                 proposed.download_rate = ui.get_download_rate().clamp(0, 10240) as u64;
                 let beta_changed = m.prefs.beta != proposed.beta;
@@ -1379,7 +1384,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
     {
         let m = Rc::clone(state);
         let tx = tx.clone();
-        ui.on_runtime_guide(move || {
+        ui.on_runtime_docs(move || {
             if let Some(runtime) = m.borrow().missing_runtime {
                 open_browser(runtime.guide().into(), false, tx.clone());
             }
@@ -1441,6 +1446,9 @@ fn action_focus_key(label: &str) -> &'static str {
         "Alternar alertas de convite" => "settings-invites",
         "Testar aviso de convite" => "settings-invite-test",
         "Alternar modo leve" => "settings-light",
+        "Reduzir animações" => "settings-motion",
+        "Voltar ao jogo" => "runtime-back",
+        "Documentação Wine/Proton" => "runtime-docs",
         "Alternar downloads em segundo plano" => "settings-background",
         "Alternar limite de download" => "settings-rate",
         "Trocar cidade do fundo" => "settings-city",
@@ -1455,6 +1463,12 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
     let mut a: Vec<UiAction> = Vec::new();
     match ui.get_page() {
         0 => {
+            if ui.get_runtime_guide_open() {
+                return vec![
+                    ("Voltar ao jogo", |w| w.set_runtime_guide_open(false)),
+                    ("Documentação Wine/Proton", Launcher::invoke_runtime_docs),
+                ];
+            }
             if ui.get_action_enabled() {
                 a.push((primary_action_id(ui), Launcher::invoke_primary));
             }
@@ -1465,7 +1479,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 a.push(("Cancelar download", Launcher::invoke_cancel_transfer));
             } else if !ui.get_busy() && !ui.get_runtime_help().is_empty() {
                 let label = if ui.get_runtime_help() == "Instalar Wine" { "Instalar Wine" } else { "Guia do Proton" };
-                a.push((label, Launcher::invoke_runtime_guide));
+                a.push((label, |w| w.set_runtime_guide_open(true)));
             } else if ui.get_recovery_message() != "" && ui.get_can_rollback() {
                 a.push(("Recuperar instalação", |w| w.set_page(3)));
             } else if !ui.get_busy() && ui.get_has_release_link() {
@@ -1514,6 +1528,10 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             if !ui.get_invite_test_pending() {
                 a.push(("Testar aviso de convite", Launcher::invoke_test_invite));
             }
+            a.push(("Reduzir animações", |w| {
+                w.set_reduce_motion(!w.get_reduce_motion());
+                w.invoke_preferences_changed();
+            }));
             a.push(("Alternar modo leve", |w| {
                 w.set_low_profile(!w.get_low_profile());
                 w.invoke_preferences_changed();
@@ -1567,6 +1585,7 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
         match ev {
             PadAction::PreviousTab => ui.set_page((ui.get_page() - 1).rem_euclid(6)),
             PadAction::NextTab => ui.set_page((ui.get_page() + 1).rem_euclid(6)),
+            PadAction::Back if ui.get_runtime_guide_open() => ui.set_runtime_guide_open(false),
             PadAction::Back => ui.set_page(0),
             PadAction::ScrollPrevious | PadAction::ScrollNext if matches!(ui.get_page(), 1..=3) => {
                 ui.set_pad_scroll_direction(if ev == PadAction::ScrollNext { 1 } else { -1 });
@@ -1620,6 +1639,8 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             ui.get_restoring(),
             ui.get_confirm_recovery(),
             ui.get_can_cancel_transfer(),
+            ui.get_runtime_guide_open(),
+            !ui.get_runtime_help().is_empty(),
         ];
         let availability = flags
             .into_iter()
@@ -1694,6 +1715,7 @@ fn main() -> Result<()> {
     ui.set_auto_update(prefs.auto);
     ui.set_invite_notifications(prefs.invite_notifications);
     ui.set_low_profile(prefs.low_profile);
+    ui.set_reduce_motion(prefs.reduce_motion);
     ui.set_background_downloads(prefs.background_downloads);
     ui.set_download_rate(prefs.download_rate.min(10240) as i32);
     ui.set_city(i32::from(prefs.city.min(2)));
@@ -1871,6 +1893,15 @@ fn main() -> Result<()> {
             poll_pad(&ui, &mut pad.borrow_mut(), &mut nav.borrow_mut());
         }
     });
+    if !ui.get_reduce_motion() {
+        ui.set_splash_visible(true);
+        let splash_view = ui.as_weak();
+        Timer::single_shot(Duration::from_millis(480), move || {
+            if let Some(ui) = splash_view.upgrade() {
+                ui.set_splash_visible(false);
+            }
+        });
+    }
     ui.run()?;
     let mut state = state.borrow_mut();
     if state.busy == Busy::Downloading && claim_transfer(&state.transfer_phase, TRANSFER_CANCELLED) {
