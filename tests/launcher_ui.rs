@@ -80,12 +80,21 @@ fn native_views_render_and_route_actions() {
     });
     ui.show().unwrap();
     render(&window, 1120, 740, "01-inicio");
+    ui.set_page(2);
+    slint::platform::update_timers_and_animations();
+    render(&window, 1120, 740, "14-amigos-entrada");
+    std::thread::sleep(std::time::Duration::from_millis(35));
+    slint::platform::update_timers_and_animations();
+    std::thread::sleep(std::time::Duration::from_millis(380));
+    slint::platform::update_timers_and_animations();
+    render(&window, 1120, 740, "15-amigos-estavel");
+    ui.set_page(0);
     ui.set_splash_visible(true);
     slint::platform::update_timers_and_animations();
     std::thread::sleep(std::time::Duration::from_millis(250));
     slint::platform::update_timers_and_animations();
     render(&window, 1120, 740, "00-abertura");
-    click(&ui, 335.0, 520.0);
+    click(&ui, 120.0, 290.0);
     assert_eq!(
         launched.get(),
         0,
@@ -95,14 +104,14 @@ fn native_views_render_and_route_actions() {
     ui.set_reduce_motion(true);
     slint::platform::update_timers_and_animations();
 
-    click(&ui, 335.0, 520.0);
+    click(&ui, 120.0, 290.0);
     assert_eq!(launched.get(), 1);
     ui.set_action_enabled(false);
-    click(&ui, 335.0, 520.0);
+    click(&ui, 120.0, 290.0);
     assert_eq!(launched.get(), 1, "cannot activate disabled install action");
     ui.set_can_play_installed(true);
     ui.set_action_text("Atualizar".into());
-    click(&ui, 552.0, 520.0);
+    click(&ui, 310.0, 290.0);
     assert_eq!(
         launched.get(),
         3,
@@ -116,15 +125,15 @@ fn native_views_render_and_route_actions() {
     ui.set_version_text("Versão instalada".into());
     render(&window, 1120, 740, "06-inicio-jogar");
 
-    click(&ui, 970.0, 561.0);
+    click(&ui, 172.0, 663.0);
     assert_eq!(ui.get_city(), 1);
     render(&window, 1120, 740, "02-calado");
-    click(&ui, 1055.0, 561.0);
+    click(&ui, 257.0, 663.0);
     assert_eq!(ui.get_city(), 2);
     render(&window, 1120, 740, "03-antutu");
     for page in 1..=5 {
-        // Rows start below the brand lockup and remain inside the rail.
-        click(&ui, 87.0, 119.0 + 51.0 * page as f32 + 21.0);
+        // The top bar retains every page, including those reordered by pins.
+        click(&ui, 99.0 + 118.0 * page as f32, 31.0);
         assert_eq!(ui.get_page(), page);
         render(&window, 1120, 740, &format!("04-aba-{page}"));
         if page == 3 {
@@ -141,14 +150,14 @@ fn native_views_render_and_route_actions() {
     }
     assert_eq!(ui.get_report_draft(), "Rascunho local de diagnóstico");
     window.set_size(PhysicalSize::new(784, 630));
-    click(&ui, 82.0, 140.0);
+    click(&ui, 74.0, 31.0);
     assert_eq!(ui.get_page(), 0);
     render(&window, 784, 630, "05-inicio-compacto");
     let opened = launched.clone();
     ui.on_releases(move || opened.set(opened.get() + 100));
     ui.set_has_release_link(true);
     ui.set_release_diagnostic("Beta encontrada, mas nenhum pacote foi reconhecido.".into());
-    click(&ui, 685.0, 535.0);
+    click(&ui, 685.0, 255.0);
     assert_eq!(
         launched.get(),
         113,
@@ -158,7 +167,7 @@ fn native_views_render_and_route_actions() {
     let guide = guide_count.clone();
     ui.on_runtime_docs(move || guide.set(guide.get() + 1));
     ui.set_runtime_help("Instalar Wine".into());
-    click(&ui, 685.0, 535.0);
+    click(&ui, 685.0, 255.0);
     assert!(
         ui.get_runtime_guide_open(),
         "Wine guidance opens inside the home tab"
@@ -180,22 +189,22 @@ fn native_views_render_and_route_actions() {
     assert!(!ui.get_runtime_guide_open());
     ui.set_runtime_proton(true);
     ui.set_runtime_help("Guia do Proton".into());
-    click(&ui, 685.0, 535.0);
+    click(&ui, 685.0, 255.0);
     assert!(ui.get_runtime_guide_open());
     assert_eq!(guide_count.get(), 1);
     window.set_size(PhysicalSize::new(590, 520));
     render(&window, 590, 520, "09-proton-minimo");
     click(&ui, 460.0, 329.0);
     assert_eq!(guide_count.get(), 2);
-    click(&ui, 85.0, 190.0);
+    click(&ui, 138.0, 31.0);
     assert_eq!(ui.get_page(), 1);
     assert!(
         !ui.get_runtime_guide_open(),
         "changing tabs closes the guide"
     );
-    click(&ui, 82.0, 140.0);
+    click(&ui, 74.0, 31.0);
     window.set_size(PhysicalSize::new(784, 630));
-    click(&ui, 685.0, 535.0);
+    click(&ui, 685.0, 255.0);
     assert!(ui.get_runtime_guide_open());
     let cancel_count = Rc::new(Cell::new(0));
     let cancel = cancel_count.clone();
@@ -208,21 +217,24 @@ fn native_views_render_and_route_actions() {
         "transfers restore the home panel"
     );
     ui.set_can_cancel_transfer(true);
-    click(&ui, 685.0, 535.0);
+    click(&ui, 685.0, 255.0);
     assert_eq!(cancel_count.get(), 1);
     ui.set_can_cancel_transfer(false);
     ui.set_committing_transfer(true);
-    click(&ui, 685.0, 535.0);
+    click(&ui, 685.0, 255.0);
     assert_eq!(cancel_count.get(), 1, "commit cannot be cancelled");
     ui.set_committing_transfer(false);
+    ui.set_progress(0.62);
+    render(&window, 784, 630, "16-download-real");
     ui.set_download_running(false);
+    ui.set_progress(0.0);
     ui.set_busy(false);
     assert_eq!(
         guide_count.get(),
         2,
         "downloads take priority over runtime help"
     );
-    click(&ui, 685.0, 535.0);
+    click(&ui, 685.0, 255.0);
     assert!(ui.get_runtime_guide_open());
     ui.set_runtime_help("".into());
     slint::platform::update_timers_and_animations();
@@ -232,7 +244,7 @@ fn native_views_render_and_route_actions() {
     );
     ui.set_recovery_message("Falha ao iniciar o jogo.".into());
     ui.set_can_rollback(true);
-    click(&ui, 685.0, 535.0);
+    click(&ui, 685.0, 255.0);
     assert_eq!(
         ui.get_page(),
         3,
@@ -264,7 +276,7 @@ fn native_views_render_and_route_actions() {
     ui.window()
         .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
     window.set_size(PhysicalSize::new(1120, 740));
-    click(&ui, 82.0, 119.0 + 51.0 * 6.0 + 21.0);
+    click(&ui, 807.0, 31.0);
     assert_eq!(ui.get_page(), 6);
     render(&window, 1120, 740, "10-ferramentas");
 
@@ -275,11 +287,11 @@ fn native_views_render_and_route_actions() {
         .map(|index| ui.invoke_ordered_page(index))
         .collect::<Vec<_>>();
     assert_eq!(order, vec![3, 6, 2, 0, 1, 4, 5]);
-    click(&ui, 82.0, 119.0 + 51.0 + 21.0);
+    click(&ui, 217.0, 31.0);
     assert_eq!(
         ui.get_page(),
         6,
-        "second pinned tab moves into the second rail slot"
+        "second pinned tab moves into the second top-bar slot"
     );
 
     ui.set_city(0);
@@ -294,7 +306,7 @@ fn native_views_render_and_route_actions() {
     let modes = Rc::new(Cell::new(0));
     let callback = modes.clone();
     ui.on_mode_changed(move || callback.set(callback.get() + 1));
-    click(&ui, 270.0, 719.0);
+    click(&ui, 95.0, 719.0);
     assert_eq!(ui.get_launcher_mode(), 1);
     assert_eq!(modes.get(), 1);
     window.set_size(PhysicalSize::new(420, 290));
@@ -304,7 +316,7 @@ fn native_views_render_and_route_actions() {
     assert_eq!(modes.get(), 2);
 
     window.set_size(PhysicalSize::new(1120, 740));
-    click(&ui, 385.0, 719.0);
+    click(&ui, 215.0, 719.0);
     assert_eq!(ui.get_launcher_mode(), 2);
     render(&window, 1120, 740, "13-modo-sofa");
     let before = launched.get();

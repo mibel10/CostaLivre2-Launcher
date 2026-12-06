@@ -4,16 +4,18 @@ import { Maintenance } from "maintenance.slint";
 
 global Colors {
     in-out property <bool> reduced-motion: false;
+    in-out property <bool> light-mode: false;
+    out property <bool> animate-ui: !reduced-motion && !light-mode;
     in-out property <bool> high-contrast: false;
     in-out property <float> panel-opacity: 1;
-    out property <color> background: high-contrast ? #070c13 : #0c1323;
-    out property <color> surface: high-contrast ? #111c2a : #111d31;
-    out property <color> inset: high-contrast ? #1b3049 : #172844;
-    out property <color> border: high-contrast ? #8499b1 : #283955;
+    out property <color> background: high-contrast ? #070c13 : #0a1320;
+    out property <color> surface: high-contrast ? #111c2a : #101e2c;
+    out property <color> inset: high-contrast ? #1b3049 : #172a39;
+    out property <color> border: high-contrast ? #8499b1 : #263a48;
     out property <color> text: #f0f5ff;
     out property <color> muted: high-contrast ? #e2ecf9 : #a6b6cf;
     out property <color> mint: #8fe6bd;
-    in-out property <color> accent: #6bbbff;
+    in-out property <color> accent: #94dec5;
 }
 
 component Tag inherits Text {
@@ -60,8 +62,14 @@ component Action inherits Rectangle {
     border-radius: 8px;
     border-width: pad-focused || focus.has-focus ? 2px : 1px;
     border-color: pad-focused || focus.has-focus || active ? Colors.accent : primary && available ? Colors.accent : Colors.border;
-    background: !available ? Colors.surface : primary ? (touch.pressed ? #095bc5 : touch.has-hover ? #2479eb : #1265dc) : active || touch.has-hover ? Colors.inset : Colors.surface;
-    animate background { duration: Colors.reduced-motion ? 0ms : 135ms; }
+    background: !available ? Colors.surface : primary ? (touch.pressed ? #73b9a5 : touch.has-hover ? #b0edda : #94dec5) : active || touch.has-hover ? Colors.inset : Colors.surface;
+    animate background { duration: !Colors.animate-ui ? 0ms : 155ms; easing: ease-out; }
+    if root.primary: Rectangle {
+        x: 13px; y: parent.height - 4px; height: 1px; border-radius: 1px;
+        width: root.available && touch.has-hover ? parent.width - 26px : 0px;
+        background: #275849; opacity: touch.pressed ? 0.65 : 0.35;
+        animate width { duration: !Colors.animate-ui ? 0ms : 220ms; easing: ease-out; }
+    }
     accessible-role: button;
     accessible-label: root.label;
     accessible-enabled: root.available;
@@ -75,7 +83,7 @@ component Action inherits Rectangle {
             return reject;
         }
     }
-    Text { width: parent.width - 12px; x: 6px; height: 100%; text: root.label; color: !root.available ? Colors.muted : root.primary ? #ffffff : root.active ? Colors.accent : Colors.text; font-size: root.prominent ? 21px : 13px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+    Text { width: parent.width - 12px; x: 6px; height: 100%; text: root.label; color: !root.available ? Colors.muted : root.primary ? #092620 : root.active ? Colors.accent : Colors.text; font-size: root.prominent ? 21px : 13px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
     touch := TouchArea { enabled: root.available; clicked => { root.activated(); } }
 }
 
@@ -115,12 +123,12 @@ component Nav inherits Rectangle {
     in property <int> count;
     in property <bool> pinned;
     callback activated;
-    height: 45px;
-    border-radius: 9px;
-    border-width: f.has-focus || selected ? 1px : 0px;
-    border-color: f.has-focus ? #c4e5ff : #367bcc;
-    background: selected ? #15417a : t.has-hover ? Colors.inset : transparent;
-    animate background { duration: Colors.reduced-motion ? 0ms : 135ms; }
+    height: 39px;
+    border-radius: 6px;
+    border-width: f.has-focus ? 1px : 0px;
+    border-color: Colors.accent;
+    background: t.has-hover || f.has-focus ? Colors.inset : transparent;
+    animate background { duration: !Colors.animate-ui ? 0ms : 140ms; easing: ease-out; }
     accessible-role: tab;
     accessible-item-selectable: true;
     accessible-item-selected: root.selected;
@@ -136,12 +144,10 @@ component Nav inherits Rectangle {
             return reject;
         }
     }
-    Image { x: 9px; y: 12px; width: 20px; height: 20px; source: root.icon; }
-    Text { x: 34px; width: parent.width - (root.pinned ? 54px : 40px); height: 100%; text: root.label;
-        color: root.selected ? #ffffff : Colors.muted; vertical-alignment: center; overflow: elide;
-        font-size: 13px; font-weight: 700; }
-    if root.pinned: Text { x: parent.width - 17px; width: 13px; height: 100%; text: "◆";
-        color: Colors.accent; font-size: 10px; vertical-alignment: center; }
+    Text { x: 3px; width: parent.width - 6px; height: 100%; text: root.label;
+        color: root.selected ? Colors.text : Colors.muted; vertical-alignment: center; horizontal-alignment: center;
+        overflow: elide; font-size: parent.width < 91px ? 11px : 13px; font-weight: root.selected ? 750 : 550; }
+    if root.pinned: Rectangle { x: 4px; y: 5px; width: 3px; height: 3px; border-radius: 2px; background: Colors.accent; }
     t := TouchArea { clicked => { root.activated(); } }
 }
 
@@ -155,7 +161,9 @@ component ProgressRail inherits Rectangle {
     accessible-value: clamp(root.amount, 0, 1);
     accessible-value-minimum: 0.0;
     accessible-value-maximum: 1.0;
-    Rectangle { x: 0px; y: 0px; width: parent.width * clamp(root.amount, 0, 1); height: 100%; border-radius: 3px; background: Colors.accent; }
+    Rectangle { x: 0px; y: 0px; width: parent.width * clamp(root.amount, 0, 1); height: 100%; border-radius: 3px; background: Colors.accent;
+        animate width { duration: !Colors.animate-ui || root.amount <= 0 ? 0ms : 180ms; easing: ease-out; }
+    }
 }
 
 export struct FriendRow { label: string, detail: string, online: bool }
@@ -194,7 +202,7 @@ export component Launcher inherits Window {
     }
     function update-colors() {
         Colors.accent = root.theme-accent == 1 ? #83ccff : root.theme-accent == 2 ? #94eed4
-            : root.theme-accent == 3 ? #d9c7ff : root.city == 1 ? #85e2d8 : root.city == 2 ? #c8bcff : #6bbbff;
+            : root.theme-accent == 3 ? #d9c7ff : root.city == 1 ? #85e2d8 : root.city == 2 ? #c8bcff : #94dec5;
         Colors.high-contrast = root.theme-contrast;
         Colors.panel-opacity = root.theme-contrast || root.theme-opacity == 0 ? 1 : clamp(root.theme-opacity, 80, 100) / 100;
     }
@@ -256,6 +264,7 @@ export component Launcher inherits Window {
         root.city-changed();
     }
     changed page => {
+        root.begin-reveal();
         if root.page != 0 { root.runtime-guide-open = false; }
         root.confirm-desktop-removal = false;
         if root.page == 5 && root.report-draft == "" { root.generate-report(); }
@@ -292,6 +301,18 @@ export component Launcher inherits Window {
     callback toggle-desktop-launcher();
     in-out property <bool> splash-visible: false;
     changed reduce-motion => { Colors.reduced-motion = root.reduce-motion; }
+    changed low-profile => { Colors.light-mode = root.low-profile; }
+    changed splash-visible => { if !root.splash-visible { root.begin-reveal(); } }
+    private property <bool> revealing: false;
+    function begin-reveal() {
+        if !Colors.animate-ui { return; }
+        root.revealing = true;
+    }
+    reveal-timer := Timer {
+        running: root.revealing;
+        interval: 22ms;
+        triggered => { root.revealing = false; }
+    }
     changed runtime-help => { if root.runtime-help == "" { root.runtime-guide-open = false; } }
     changed download-running => { if root.download-running { root.runtime-guide-open = false; } }
     in property <bool> confirm-recovery;
@@ -346,7 +367,7 @@ export component Launcher inherits Window {
     }
 
     private property <[string]> tabs: ["Jogar", "Notícias", "Amigos", "Atualizações", "Configurações", "Reportar bug", "Ferramentas"];
-    private property <[image]> tab-icons: [@image-url("../assets/coast-play.svg"), @image-url("../assets/coast-news.svg"), @image-url("../assets/coast-friends.svg"), @image-url("../assets/coast-update.svg"), @image-url("../assets/coast-settings.svg"), @image-url("../assets/coast-report.svg"), @image-url("../assets/coast-settings.svg")];
+    private property <[string]> bar-labels: ["Jogo", "Notícias", "Amigos", "Atualizações", "Opções", "Denúncias", "Ferramentas"];
     private property <[string]> subtitles: [
         "", "Veja o que mudou na versão disponível.", "Presença e convites sincronizados com o jogo.",
         "Acompanhe transferências e gerencie a instalação.", "Personalize o launcher e o canal de atualizações.",
@@ -354,85 +375,83 @@ export component Launcher inherits Window {
     ];
     private property <[string]> cities: ["Santa Luz", "Calado", "Antutu City"];
     private property <[string]> districts: ["Orla de Santa Luz", "Mercado do Cais", "Distrito tecnológico"];
-    private property <[string]> descriptions: [
-        "A orla encontra as ruas do interior.", "Entre os barcos do cais e as ruas de Calado.",
-        "Prédios altos, luzes acesas e a costa logo ali."
-    ];
     private property <bool> compact: root.width < 920px;
-    private property <length> rail-width: root.width < 760px ? 154px : root.compact ? 178px : 208px;
-    private property <length> content-x: root.rail-width + 16px;
-    private property <length> content-top: 17px;
-    private property <length> bottom-space: 40px;
+    private property <length> content-x: root.compact ? 20px : 40px;
+    private property <length> content-top: 67px;
+    private property <length> bottom-space: 47px;
+    private property <length> tab-width: min(118px, (root.width - 2 * root.content-x) / root.tabs.length);
+    private property <length> update-width: min(270px, max(185px, (root.width - 2 * root.content-x) * 0.28));
 
     if root.launcher-mode == 0: Rectangle {
-        x: 0px; y: 0px; width: root.rail-width; height: 100%;
-        background: Colors.high-contrast ? Colors.surface : #101a2c;
-        Rectangle { x: parent.width - 1px; y: 0px; width: 1px; height: 100%; background: Colors.border; }
-        Image { x: 16px; y: 23px; width: 49px; height: 49px; source: @image-url("../assets/coast-badge.svg"); }
-        Text { x: 72px; y: 30px; width: parent.width - 80px; text: "COSTA"; color: Colors.text;
-            font-size: 15px; font-weight: 850; overflow: elide; }
-        Text { x: 72px; y: 48px; width: parent.width - 80px; text: "LIVRE 2"; color: Colors.accent;
-            font-size: 15px; font-weight: 850; overflow: elide; }
-        Tag { x: 17px; y: 91px; text: "CENTRAL DO JOGO"; color: Colors.muted; }
-        Rectangle {
-            x: 12px; y: 119px; width: parent.width - 24px; height: root.tabs.length * 51px - 6px;
-            accessible-role: tab-list;
-            accessible-label: "Abas do launcher";
-            VerticalLayout {
-                width: 100%; height: 100%; spacing: 6px; alignment: start;
-                for _entry[idx] in root.tabs: Nav {
-                    private property <int> target: root.ordered-page(idx);
-                    label: root.tabs[target]; icon: root.tab-icons[target];
-                    index: idx; count: root.tabs.length; selected: root.page == target;
-                    pinned: idx < root.pin-count; activated => { root.page = target; }
-                }
-            }
-            Rectangle {
-                x: 0px; y: 12px + root.nav-position(clamp(root.page, 0, root.tabs.length - 1)) * 51px;
-                width: 3px; height: 21px; border-radius: 1px; background: Colors.accent;
-                animate y { duration: Colors.reduced-motion ? 0ms : 190ms; easing: ease-out; }
-            }
+        x: root.content-x; y: 11px; width: parent.width - 2 * self.x; height: 42px;
+        accessible-role: tab-list;
+        accessible-label: "Abas do launcher";
+        for _entry[idx] in root.tabs: Nav {
+            private property <int> target: root.ordered-page(idx);
+            x: idx * root.tab-width; y: 0px; width: root.tab-width;
+            label: root.bar-labels[target]; index: idx; count: root.tabs.length;
+            selected: root.page == target; pinned: idx < root.pin-count; activated => { root.page = target; }
         }
-
+        Rectangle { x: 0px; y: parent.height - 1px; width: 100%; height: 1px; background: Colors.border; }
+        Rectangle {
+            x: (root.nav-position(clamp(root.page, 0, root.tabs.length - 1)) + 0.14) * root.tab-width;
+            y: parent.height - 2px; width: 0.72 * root.tab-width; height: 2px; border-radius: 1px; background: Colors.accent;
+            animate x { duration: !Colors.animate-ui ? 0ms : 260ms; easing: ease-in-out; }
+        }
     }
 
     if root.launcher-mode == 0 && root.page == 0: Rectangle {
-        x: root.content-x; y: root.content-top; width: parent.width - root.content-x - 16px; height: parent.height - root.content-top - root.bottom-space;
-        if !root.runtime-guide-open: Panel {
-            x: 0px; y: 0px; width: 100%; height: parent.height - 117px; clip: true;
-            background: #161e34;
-            CityArt { city: root.art-city; width: 100%; height: 100%; }
-            Rectangle { width: 100%; height: 100%;
-                background: @linear-gradient(180deg, #0c142143 0%, #0c14218e 42%, #0c142119 57%, #0c1421 100%); }
-            Rectangle { x: 0px; y: 0px; width: 100%; height: 72px;
-                background: @linear-gradient(180deg, #0c1421c5 0%, #0c142100 100%); }
-            Tag { x: 20px; y: 19px; width: parent.width * 0.65; text: "GUIA DA COSTA  /  0" + (root.art-city + 1); color: #e2efff; }
-            Tag { x: parent.width * 0.54; y: 19px; width: parent.width * 0.46 - 20px; horizontal-alignment: right;
-                text: root.districts[root.art-city]; color: #e2efff; }
-            Image { x: parent.width / 2 - 25px; y: parent.height < 400px ? 46px : parent.height * 0.17; width: 50px; height: 50px;
-                source: @image-url("../assets/coast-badge.svg"); }
-            Text { x: 16px; y: parent.height < 400px ? 82px : parent.height * 0.17 + 52px; width: parent.width - 32px; height: 78px;
-                horizontal-alignment: center; text: "COSTA"; font-size: parent.height < 400px ? 38px : root.compact ? 50px : 70px;
-                color: #f4f8ff; font-weight: 900; }
-            Text { x: 16px; y: parent.height < 400px ? 120px : parent.height * 0.17 + (root.compact ? 103px : 117px); width: parent.width - 32px; height: 83px;
-                horizontal-alignment: center; text: "LIVRE 2"; font-size: parent.height < 400px ? 38px : root.compact ? 50px : 70px;
-                color: #83ccff; font-weight: 900; }
-            Note { x: 20px; y: parent.height - 134px; width: parent.width - 40px; text: root.descriptions[root.art-city]; color: #f0f5ff; }
-            Action { x: 20px; y: parent.height - 100px; width: root.compact ? 175px : 246px; height: 58px;
-                pad-focused: root.pad-focus == "play"; label: root.action-text == "Jogar" ? "▶  Jogar" : root.action-text;
-                available: root.action-enabled; prominent: true; primary: true; activated => { root.primary(); } }
-            if root.can-play-installed && root.action-text != "Jogar": Action {
-                x: root.compact ? 203px : 275px; y: parent.height - 92px; width: 133px;
-                pad-focused: root.pad-focus == "play-installed"; label: "Jogar instalada"; activated => { root.play-installed(); } }
+        x: root.content-x; y: root.content-top; width: parent.width - 2 * self.x; height: parent.height - root.content-top - root.bottom-space;
+        if !root.runtime-guide-open: Rectangle {
+            x: 0px; y: 0px; width: parent.width - root.update-width - 16px; height: 100%; clip: true;
+            if !Colors.high-contrast: Rectangle {
+                y: parent.height * 0.43; width: 100%; height: parent.height * 0.43; clip: true;
+                Image { x: 18px; y: 0px; width: parent.width - 18px; height: 100%;
+                    source: @image-url("../assets/costa-horizonte.svg"); image-fit: contain;
+                    opacity: root.revealing && Colors.animate-ui ? 0.22 : 0.91;
+                    animate opacity { duration: !Colors.animate-ui || root.revealing ? 0ms : 690ms; easing: ease-out; }
+                }
+                // Cover selection is a subtle accent behind the skyline, never a competing hero.
+                if root.cover-choice > 0 && !root.low-profile: Rectangle { width: 100%; height: 100%; clip: true;
+                    CityArt { city: root.art-city; x: -root.art-city * 6px; width: parent.width + 12px; height: 100%;
+                        opacity: 0.12; animate x { duration: !Colors.animate-ui ? 0ms : 420ms; easing: ease-out; } }
+                    Rectangle { width: 100%; height: 100%;
+                        background: @linear-gradient(180deg, #0a1320 0%, #0a132000 43%, #0a1320 100%); }
+                }
+            }
+            Rectangle {
+                x: 10px; y: parent.height * 0.20; width: parent.width - 20px; height: 165px;
+                Name { x: 0px; y: (!root.revealing || !Colors.animate-ui) ? -10px : 4px; width: 100%; height: 87px;
+                    vertical-alignment: center; text: "Costa Livre 2";
+                    font-size: clamp(parent.width / 10, 31px, 56px); font-weight: 700;
+                    opacity: (!root.revealing || !Colors.animate-ui) ? 1 : 0.24;
+                    animate y { duration: !Colors.animate-ui || root.revealing ? 0ms : 425ms; easing: ease-out; }
+                    animate opacity { duration: !Colors.animate-ui || root.revealing ? 0ms : 340ms; easing: ease-out; }
+                }
+                Action { x: 0px; y: 80px; width: min(175px, parent.width * 0.62); height: 50px;
+                    pad-focused: root.pad-focus == "play"; label: root.action-text;
+                    available: root.action-enabled; prominent: true; primary: true; activated => { root.primary(); } }
+                if root.can-play-installed && root.action-text != "Jogar": Action {
+                    x: min(183px, parent.width * 0.62 + 8px); y: 85px; width: parent.width - self.x; height: 40px;
+                    pad-focused: root.pad-focus == "play-installed"; label: "Jogar instalada"; activated => { root.play-installed(); } }
+                if root.has-game && !root.busy && root.runtime-help == "" && root.action-text == "Jogar": Rectangle {
+                    x: 1px; y: 144px; width: 6px; height: 6px; border-radius: 3px; background: Colors.accent;
+                }
+                if root.has-game && !root.busy && root.runtime-help == "" && root.action-text == "Jogar": Tag {
+                    x: 15px; y: 138px; width: parent.width - 15px; text: root.offline ? "Pronto · offline" : "Pronto para jogar";
+                    color: Colors.muted;
+                }
+            }
             HorizontalLayout {
-                x: parent.width - 248px; y: parent.height - 37px; width: 228px; height: 32px; spacing: 4px;
+                x: 10px; y: parent.height - 48px; width: min(parent.width - 20px, 254px); height: 30px; spacing: 5px;
                 for place[idx] in root.cities: Action { horizontal-stretch: 1; height: 30px;
-                    pad-focused: root.pad-focus == "play-city" && root.city == idx; label: idx == 0 ? "Santa Luz" : idx == 1 ? "Calado" : "Antutu";
+                    pad-focused: root.pad-focus == "play-city" && root.city == idx;
+                    label: idx == 0 ? "Santa Luz" : idx == 1 ? "Calado" : "Antutu";
                     active: root.city == idx; activated => { root.city = idx; } }
             }
         }
         if root.runtime-guide-open: Panel {
-            x: 0px; y: 0px; width: 100%; height: parent.height - 117px; clip: true;
+            x: 0px; y: 0px; width: 100%; height: parent.height - 111px; clip: true;
             Rectangle {
                 y: 0px; height: 104px; width: 100%;
                 background: @linear-gradient(115deg, #14233c 0%, #203958 100%);
@@ -473,18 +492,32 @@ export component Launcher inherits Window {
                     activated => { root.runtime-docs(); } }
             }
         }
-        Panel {
-            y: parent.height - 105px; width: 100%; height: 105px;
-            Tag { x: 16px; y: 13px; text: "ESTADO DA INSTALAÇÃO"; width: parent.width - 174px; }
-            Text { x: 16px; y: 33px; width: parent.width - 175px; overflow: elide; accessible-role: text; accessible-label: root.status-text; text: root.status-text;
-                color: Colors.text; font-size: 15px; font-weight: 700; }
-            if root.download-running || root.progress > 0.0: ProgressRail {
-                x: 16px; y: 58px; width: parent.width - 175px; amount: root.progress; }
-            Tag { x: 16px; y: 77px; width: parent.width - 174px;
-                text: root.runtime-help != "" && !root.download-running ? root.runtime-hint : root.version-text + "   ·   " + root.available-text + "   ·   " + (root.beta ? "Estável + beta" : "Estável");
-                color: Colors.muted; }
-            if !root.runtime-guide-open || root.download-running: Action { x: parent.width - 151px; y: 33px; width: 135px;
-                pad-focused: root.pad-focus == "status"; label: root.committing-transfer ? "Consolidando" : root.download-running ? (root.can-cancel-transfer ? "Cancelar" : "Cancelando") : root.runtime-help != "" ? root.runtime-help : root.recovery-message != "" && root.can-rollback ? "Recuperar" : root.has-release-link ? "Ver release" : "Buscar atualização";
+        Rectangle {
+            x: root.runtime-guide-open ? 0px : parent.width - root.update-width;
+            y: root.runtime-guide-open ? parent.height - 103px : 24px;
+            width: root.runtime-guide-open ? parent.width : root.update-width;
+            height: root.runtime-guide-open ? 103px : parent.height - 43px;
+            Rectangle { x: 0px; y: 0px; width: root.runtime-guide-open ? parent.width : 1px;
+                height: root.runtime-guide-open ? 1px : parent.height; background: Colors.border; }
+            Name { x: 18px; y: 10px; width: parent.width - 26px; height: 29px;
+                vertical-alignment: center; text: "Atualizações"; font-size: 17px; }
+            Text { x: 18px; y: 47px; width: parent.width - 27px; height: 38px;
+                wrap: word-wrap; overflow: elide; accessible-role: text; accessible-label: root.status-text;
+                text: root.status-text; color: Colors.text; font-size: 13px; }
+            if !root.runtime-guide-open: ProgressRail {
+                x: 18px; y: 94px; width: parent.width - 30px; amount: root.download-running || root.committing-transfer ? root.progress : 0;
+                opacity: root.download-running || root.committing-transfer ? 1 : 0.40;
+                animate opacity { duration: !Colors.animate-ui ? 0ms : 200ms; }
+            }
+            if !root.runtime-guide-open: Tag {
+                x: 18px; y: 111px; width: parent.width - 28px;
+                text: root.runtime-help != "" && !root.download-running ? root.runtime-hint : root.version-text;
+                color: Colors.muted;
+            }
+            if !root.runtime-guide-open: Action {
+                x: 18px; y: 145px; width: parent.width - 30px;
+                pad-focused: root.pad-focus == "status";
+                label: root.committing-transfer ? "Consolidando" : root.download-running ? (root.can-cancel-transfer ? "Cancelar" : "Cancelando") : root.runtime-help != "" ? root.runtime-help : root.recovery-message != "" && root.can-rollback ? "Recuperar" : root.has-release-link ? "Notas da versão ↗" : "Buscar atualização";
                 available: !root.busy || root.can-cancel-transfer; activated => {
                     if root.can-cancel-transfer { root.cancel-transfer(); }
                     else if root.runtime-help != "" { root.show-runtime-guide(); }
@@ -493,22 +526,28 @@ export component Launcher inherits Window {
                     else { root.refresh(); }
                 }
             }
+            if !root.runtime-guide-open: Action {
+                x: 18px; y: 194px; width: parent.width - 30px; height: 38px;
+                label: "Central de atualizações"; activated => { root.page = 3; }
+            }
         }
     }
 
     if root.launcher-mode == 0 && root.page != 0: Rectangle {
-        x: root.content-x; y: root.content-top; width: parent.width - root.content-x - 16px; height: parent.height - root.content-top - root.bottom-space;
-        Panel {
-            x: 0px; y: 0px; width: 100%; height: 102px; clip: true;
-            Rectangle { x: parent.width * 0.54; width: parent.width * 0.46; height: 100%;
-                background: @linear-gradient(90deg, #111d3100 0%, #214368 100%); }
-            Image { x: parent.width - 77px; y: 20px; width: 59px; height: 59px; source: @image-url("../assets/coast-badge.svg"); }
-            Tag { x: 20px; y: 12px; width: parent.width * 0.54; text: "COSTA LIVRE 2   ∕   0" + (root.page + 1); }
-            Name { x: 19px; y: 27px; width: parent.width * 0.57; font-size: 34px; text: root.tabs[root.page]; }
-            Note { x: 21px; y: 73px; width: parent.width * 0.56; text: root.subtitles[root.page]; }
+        x: root.content-x; y: root.content-top; width: parent.width - 2 * self.x; height: parent.height - root.content-top - root.bottom-space;
+        Rectangle {
+            x: 0px; y: root.revealing && Colors.animate-ui ? 9px : 0px; width: 100%; height: 92px;
+            opacity: root.revealing && Colors.animate-ui ? 0.27 : 1;
+            animate y { duration: !Colors.animate-ui || root.revealing ? 0ms : 340ms; easing: ease-out; }
+            animate opacity { duration: !Colors.animate-ui || root.revealing ? 0ms : 270ms; easing: ease-out; }
+            Name { x: 9px; y: 14px; width: parent.width - 18px; font-size: 32px; text: root.tabs[root.page]; }
+            Note { x: 10px; y: 58px; width: parent.width - 20px; text: root.subtitles[root.page]; }
+            Rectangle { x: 9px; y: parent.height - 1px; width: parent.width - 18px; height: 1px; background: Colors.border; }
         }
         Panel {
-            y: 114px; width: 100%; height: parent.height - 114px; clip: true;
+            y: 101px; width: 100%; height: parent.height - 101px; clip: true;
+            opacity: root.revealing && Colors.animate-ui ? 0.52 : 1;
+            animate opacity { duration: !Colors.animate-ui || root.revealing ? 0ms : 340ms; easing: ease-out; }
             if root.page == 6: Maintenance {
                 width: 100%; height: 100%;
                 status: root.maintenance-status; history: root.maintenance-history; fingerprint: root.maintenance-fingerprint;
@@ -749,7 +788,7 @@ export component Launcher inherits Window {
     }
 
     if root.launcher-mode == 0: Rectangle {
-        x: root.content-x; y: parent.height - 28px; width: parent.width - root.content-x - 16px; height: 20px;
+        x: root.content-x; y: parent.height - 28px; width: parent.width - 2 * self.x; height: 20px;
         Action { x: 0px; y: -4px; width: 110px; height: 27px;
             label: "Miniplayer"; pad-focused: root.pad-focus == "mode-mini"; activated => { root.set-mode(1); } }
         Action { x: 118px; y: -4px; width: 110px; height: 27px;
@@ -812,23 +851,24 @@ export component Launcher inherits Window {
     }
     Rectangle {
         width: 100%; height: 100%;
-        opacity: root.splash-visible && !root.reduce-motion ? 1 : 0;
-        visible: !root.reduce-motion && self.opacity > 0;
-        animate opacity { duration: Colors.reduced-motion ? 0ms : 220ms; easing: ease-out; }
-        background: @linear-gradient(135deg, #0b1222 0%, #152948 56%, #152336 100%);
+        opacity: root.splash-visible && Colors.animate-ui ? 1 : 0;
+        visible: Colors.animate-ui && self.opacity > 0;
+        animate opacity { duration: !Colors.animate-ui ? 0ms : 220ms; easing: ease-out; }
+        background: @linear-gradient(180deg, #08111e 0%, #162e3e 54%, #08111e 100%);
         Rectangle {
             x: parent.width * 0.5 - 144px; y: parent.height * 0.5 - 114px; width: 288px; height: 228px;
             Image {
                 x: 108px; y: root.splash-visible ? 8px : 0px; width: 72px; height: 72px;
                 source: @image-url("../assets/coast-badge.svg");
-                animate y { duration: Colors.reduced-motion ? 0ms : 240ms; easing: ease-out; }
+                animate y { duration: !Colors.animate-ui ? 0ms : 240ms; easing: ease-out; }
             }
             Text { x: 0px; y: 93px; width: 100%; horizontal-alignment: center;
                 text: "COSTA LIVRE 2"; color: Colors.text; font-size: 34px; font-weight: 850; }
             Tag { x: 0px; y: 143px; width: 100%; horizontal-alignment: center; text: "CENTRAL DO JOGO   /   DESKTOP"; }
             Rectangle {
                 x: 100px; y: 183px; width: 88px; height: 3px; border-radius: 2px; background: Colors.border;
-                Rectangle { width: parent.width * 0.60; x: 18px; height: 100%; border-radius: 2px; background: Colors.accent; }
+                Rectangle { width: root.splash-visible ? parent.width : 0px; x: 0px; height: 100%; border-radius: 2px; background: Colors.accent;
+                    animate width { duration: !Colors.animate-ui ? 0ms : 420ms; easing: ease-out; } }
             }
         }
         TouchArea { enabled: root.splash-visible; clicked => { root.splash-visible = false; } }

@@ -2729,7 +2729,7 @@ fn main() -> Result<()> {
             poll_pad(&ui, &mut pad.borrow_mut(), &mut nav.borrow_mut());
         }
     });
-    if !ui.get_reduce_motion() {
+    if !ui.get_reduce_motion() && !ui.get_low_profile() {
         ui.set_splash_visible(true);
         let splash_view = ui.as_weak();
         Timer::single_shot(Duration::from_millis(480), move || {
