@@ -1,3 +1,4 @@
+pub mod compat;
 pub mod game_process;
 #[cfg(feature = "desktop")]
 pub mod gamepad;

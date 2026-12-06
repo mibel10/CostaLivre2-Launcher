@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use costa_livre_launcher::{
     gamepad::{GamepadInput, PadAction, PadStatus},
-    invites, reports, saves,
+    compat, game_process, invites, reports, saves,
 };
 use costa_livre_launcher::{
     install::{self, Installed},
@@ -26,7 +26,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod game_process;
 mod low_profile;
 
 slint::include_modules!();
@@ -209,9 +208,15 @@ impl Model {
             self.active.as_ref().is_none_or(|v| {
                 r.asset_id != v.asset_id
                     && (r.published > v.published
-                        || (r.published == v.published && r.asset_id > v.asset_id))
+                        || (r.published == v.published && (r.asset_id > v.asset_id
+                            || install::platform_for_executable(&v.executable) == Some(Platform::Linux))))
             })
         })
+    }
+
+    fn switching_to_compat(&self) -> bool {
+        self.platform == Platform::Linux && self.active.as_ref().is_some_and(|v|
+            install::platform_for_executable(&v.executable) == Some(Platform::Linux))
     }
 
     fn repairable(&self) -> bool {
@@ -391,7 +396,7 @@ impl Model {
         let diagnostic = self.release_diagnostic.as_ref();
         ui.set_release_diagnostic(
             diagnostic
-                .map(|d| d.detail(self.platform))
+                .map(|d| d.detail(Platform::Windows))
                 .unwrap_or_default()
                 .into(),
         );
@@ -464,6 +469,7 @@ impl Model {
             return;
         }
         self.friends_loading = true;
+        let allow_helper = allow_helper && !self.active.as_ref().is_some_and(|v| compat::uses_compat(&v.executable));
         self.friends_helper = allow_helper && !self.game_running();
         let cancel = Arc::new(AtomicBool::new(false));
         self.friends_cancel = Some(Arc::clone(&cancel));
@@ -623,7 +629,10 @@ impl Model {
         std::thread::spawn(move || {
             let result = (|| -> Result<_> {
                 let candidate = if let Some(installed) = repair_target {
-                    let candidate = release::check_repair_asset(&release::client()?, &installed.tag, installed.asset_id)?;
+                    let candidate = release::check_repair_asset(
+                        &release::client()?, &installed.tag, installed.asset_id,
+                        install::platform_for_executable(&installed.executable).context("formato do jogo instalado desconhecido")?,
+                    )?;
                     if candidate.asset_id != installed.asset_id {
                         let _ = events.send(Notification::Progress(0.0,
                             format!("Reparando {} com o pacote oficial republicado.", installed.tag)));
@@ -775,6 +784,8 @@ impl Model {
                         self.blocked_newer = data.blocked_newer;
                         self.message = if let Some(problem) = &self.blocked_newer {
                             format!("{problem}. O pacote estável anterior pode ser selecionado manualmente.")
+                        } else if self.newer() && self.switching_to_compat() {
+                            "Atualizar troca para a edição Windows via Proton/Wine. Os saves Linux antigos ficam onde estão.".into()
                         } else if self.newer() {
                             format!("{} está disponível.", self.remote.as_ref().unwrap().tag)
                         } else {
@@ -816,7 +827,7 @@ impl Model {
                     }
                 };
                 if let Some(d) = &diagnostic {
-                    self.message = d.detail(self.platform);
+                    self.message = d.detail(Platform::Windows);
                 }
                 self.release_diagnostic = diagnostic;
             }
@@ -1044,6 +1055,7 @@ impl Model {
             return true;
         }
         if self.prefs.auto
+            && !self.switching_to_compat()
             && self.active.is_some()
             && !matches!(self.release_diagnostic, Some(ReleaseDiagnostic::CheckFailed(_)))
             && self.blocked_newer.is_none()
@@ -1178,7 +1190,10 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                     let old = install::validate_previous(&folder)?;
                     anyhow::ensure!(old.asset_id == previous.asset_id && old.directory == previous.directory,
                         "a versão anterior mudou; confirme novamente");
-                    let backup = saves::backup(&folder, &saves::profile()?)?;
+                    let selected = install::selected(&folder).context("versão atual não selecionada")?;
+                    let backup = saves::profile_for_game(&folder, &selected.executable)?
+                        .map(|profile| saves::backup(&folder, &profile))
+                        .transpose()?.flatten();
                     Ok((old, backup, lease))
                 })();
                 let _ = tx.send(Notification::RollbackReady(rollback));
@@ -1627,12 +1642,12 @@ fn main() -> Result<()> {
             Some(v) => println!(
                 "{}: pacote {} selecionado ({:.0} MB)",
                 v.tag,
-                platform.name(),
+                Platform::game_download()?.name(),
                 v.size as f64 / 1e6
             ),
             None => println!(
                 "Nenhum pacote {} publicado em {}.",
-                platform.name(),
+                Platform::game_download()?.name(),
                 release::REPO
             ),
         }
@@ -1643,7 +1658,11 @@ fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
     let _ = invites::set_desktop_identity();
     let ui = Launcher::new().context("abrir interface Slint")?;
-    ui.set_platform_label(platform.name().into());
+    ui.set_platform_label(if platform == Platform::Linux {
+        "Linux · jogo Windows"
+    } else {
+        platform.name()
+    }.into());
     let prefs = read_preferences(&root);
     ui.set_beta(prefs.beta);
     ui.set_auto_update(prefs.auto);

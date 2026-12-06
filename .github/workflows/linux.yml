@@ -34,7 +34,7 @@ jobs:
         run: cargo test --release --locked --lib gamepad::tests
       - name: Testar interface Slint sem janela
         run: cargo test --release --locked --test launcher_ui
-      - name: Consultar pacotes Linux (sonda externa)
+      - name: Consultar o ZIP Windows compartilhado (sonda externa)
         continue-on-error: true
         run: target/release/costa-livre-launcher --check-release
       - name: Empacotar

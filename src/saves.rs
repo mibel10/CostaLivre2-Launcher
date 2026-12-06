@@ -25,6 +25,15 @@ pub fn profile() -> Result<PathBuf> {
     Ok(path.join("DefaultCompany").join("Costa Livre 2"))
 }
 
+pub fn profile_for_game(root: &Path, exe: &Path) -> Result<Option<PathBuf>> {
+    #[cfg(target_os = "linux")]
+    if crate::compat::uses_compat(exe) {
+        return crate::compat::linux::profile_path(root, "AppData/LocalLow/DefaultCompany/Costa Livre 2");
+    }
+    let _ = (root, exe);
+    profile().map(Some)
+}
+
 fn is_save(name: &str) -> bool {
     let base = name
         .strip_suffix(".0")

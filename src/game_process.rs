@@ -12,6 +12,9 @@ const MARKER: &str = "game-process.json";
 struct ManagedGame {
     pid: u32,
     executable: PathBuf,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    compat_start: Option<(String, u64)>,
 }
 
 pub fn record(root: &Path, pid: u32, executable: &Path) -> Result<()> {
@@ -21,7 +24,17 @@ pub fn record(root: &Path, pid: u32, executable: &Path) -> Result<()> {
         "executável fora da instalação"
     );
     let temp = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer(temp.as_file(), &ManagedGame { pid, executable })?;
+    #[cfg(target_os = "linux")]
+    let compat_start = if crate::compat::uses_compat(&executable) {
+        Some(process_start(pid)?.context("o runtime de compatibilidade já encerrou")?)
+    } else {
+        None
+    };
+    serde_json::to_writer(temp.as_file(), &ManagedGame {
+        pid, executable,
+        #[cfg(target_os = "linux")]
+        compat_start,
+    })?;
     temp.persist(root.join(MARKER))?;
     Ok(())
 }
@@ -57,6 +70,12 @@ pub fn running(root: &Path) -> Result<bool> {
     let Some(game) = marker(root)? else {
         return Ok(false);
     };
+    // Wine/umu are the spawned process, not the PE executable from the ZIP.
+    // Match both the boot and the kernel start time instead of trusting the PID.
+    #[cfg(target_os = "linux")]
+    if crate::compat::uses_compat(&game.executable) {
+        return Ok(game.compat_start.is_some() && process_start(game.pid)? == game.compat_start);
+    }
     match executable_for(game.pid)? {
         Some(actual) => Ok(same_path(&actual, &game.executable)),
         None => Ok(false),
@@ -78,6 +97,24 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy()
         .trim_start_matches(r"\\?\")
         .eq_ignore_ascii_case(b.to_string_lossy().trim_start_matches(r"\\?\"))
+}
+
+#[cfg(target_os = "linux")]
+fn process_start(pid: u32) -> Result<Option<(String, u64)>> {
+    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("não consegui consultar o runtime de compatibilidade"),
+    };
+    // The comm field can contain spaces and parentheses. Everything after
+    // the last closing parenthesis begins at field 3 (state).
+    let mut fields = stat.rsplit_once(") ").context("registro de processo inválido")?.1.split_whitespace();
+    if matches!(fields.next(), Some("Z" | "X")) {
+        return Ok(None);
+    }
+    let ticks = fields.nth(18).context("hora de início ausente")?.parse()?;
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    Ok(Some((boot.trim().to_owned(), ticks)))
 }
 
 #[cfg(target_os = "linux")]
@@ -157,13 +194,43 @@ mod tests {
     }
 
     #[test]
+    fn compat_process_reopens_with_start_identity_not_pe_path() {
+        let root = tempfile::tempdir().unwrap();
+        let versions = root.path().join("versions");
+        fs::create_dir(&versions).unwrap();
+        let executable = versions.join("Costa Livre 2.exe");
+        fs::write(&executable, b"fixture").unwrap();
+        let mut child = std::process::Command::new("/usr/bin/sleep").arg("10").spawn().unwrap();
+        record(root.path(), child.id(), &executable).unwrap();
+        assert!(running(root.path()).unwrap());
+        let mut recorded = marker(root.path()).unwrap().unwrap();
+        recorded.compat_start.as_mut().unwrap().1 += 1;
+        fs::write(root.path().join(MARKER), serde_json::to_vec(&recorded).unwrap()).unwrap();
+        assert!(!running(root.path()).unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!running(root.path()).unwrap());
+    }
+
+    #[test]
     fn identifies_the_same_process_without_trusting_pid_alone() {
         let root = tempfile::tempdir().unwrap();
         let versions = root.path().join("versions");
         fs::create_dir(&versions).unwrap();
         let exe = versions.join("sample");
         fs::copy("/usr/bin/sleep", &exe).unwrap();
-        let mut child = std::process::Command::new(&exe).arg("15").spawn().unwrap();
+        let mut attempts = 0;
+        let mut child = loop {
+            match std::process::Command::new(&exe).arg("15").spawn() {
+                Ok(child) => break child,
+                // A parallel test can briefly inherit the writing fd before exec.
+                Err(e) if e.raw_os_error() == Some(26) && attempts < 10 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) => panic!("could not start test player: {e}"),
+            }
+        };
         record(root.path(), child.id(), &exe).unwrap();
         assert!(running(root.path()).unwrap());
         let unrelated = versions.join("not-the-same");

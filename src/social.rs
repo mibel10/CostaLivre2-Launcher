@@ -171,7 +171,17 @@ pub fn refresh(
 ) -> Result<Snapshot> {
     ensure!(!cancel.load(Ordering::Relaxed), "sincronização cancelada");
     crate::release::Platform::current()?;
-    let folder = root.join("social");
+    #[cfg(target_os = "linux")]
+    let bridge_root = if installed.is_some_and(|v| crate::compat::uses_compat(&v.executable)) {
+        ensure!(in_game, "Abra o jogo pelo launcher para sincronizar Amigos no Linux.");
+        crate::compat::linux::profile_path(root, "AppData/Local/CostaLivre2Launcher")?
+            .context("Abra Online → Amigos no jogo e tente sincronizar novamente.")?
+    } else {
+        root.to_owned()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let bridge_root = root.to_owned();
+    let folder = bridge_root.join("social");
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -183,7 +193,7 @@ pub fn refresh(
     }
     #[cfg(not(unix))]
     fs::create_dir_all(&folder)?;
-    for p in [root, folder.as_path()] {
+    for p in [bridge_root.as_path(), folder.as_path()] {
         let m = fs::symlink_metadata(p)?;
         #[cfg(windows)]
         {

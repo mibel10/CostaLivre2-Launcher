@@ -28,6 +28,12 @@ impl Platform {
             _ => bail!("este launcher é para Windows e Linux x64"),
         }
     }
+    /// Desktop hosts share the official Windows game archive.
+    pub fn game_download() -> Result<Self> {
+        Self::current()?;
+        Ok(Self::Windows)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Windows => "Windows",
@@ -510,22 +516,21 @@ pub fn check_availability(client: &Client, allow_beta: bool) -> Result<ReleaseAv
             .context("não consegui consultar o GitHub Releases")?;
         Ok(serde_json::from_slice(&response)?)
     })?;
-    select(&releases, allow_beta, client, Platform::current()?)
+    select(&releases, allow_beta, client, Platform::game_download()?)
 }
 
 /// Looks up the exact installed asset regardless of channel or recency; public only.
 pub fn check_installed_asset(client: &Client, tag: &str, asset_id: u64) -> Result<Candidate> {
     let release = get_published_tag(client, tag)?;
-    let platform = Platform::current()?;
+    let platform = Platform::game_download()?;
     let (asset, archive) = installed_asset(&release, tag, asset_id, platform)?;
     checked_candidate(&release, asset, archive, client, platform)
 }
 
 /// An explicitly requested repair can use a republished, verified package of
 /// the same tag and platform. A normal stale download cannot silently do this.
-pub fn check_repair_asset(client: &Client, tag: &str, asset_id: u64) -> Result<Candidate> {
+pub fn check_repair_asset(client: &Client, tag: &str, asset_id: u64, platform: Platform) -> Result<Candidate> {
     let release = get_published_tag(client, tag)?;
-    let platform = Platform::current()?;
     let (asset, archive) = repair_asset(&release, tag, asset_id, platform)?;
     checked_candidate(&release, asset, archive, client, platform)
 }

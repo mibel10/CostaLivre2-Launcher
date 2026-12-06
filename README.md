@@ -6,7 +6,7 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 
 - Abas **Início**, **Novidades**, **Amigos**, **Downloads**, **Configurações** e **Reportar bug**.
 - Consulta automaticamente ao abrir e a cada 10 minutos enquanto está aberto. O botão **Buscar update** faz uma consulta manual.
-- Instala, atualiza e abre a build da plataforma atual. Atualização automática é opcional; a primeira instalação sempre exige clicar em **Instalar**. Uma versão mais antiga só entra por ação explícita de voltar.
+- Instala, atualiza e abre o mesmo ZIP Windows do jogo nos dois sistemas. No Linux, o launcher continua nativo e abre o jogo via Proton (com `umu-run`) ou Wine. Atualização automática é opcional; a primeira instalação sempre exige clicar em **Instalar**. Uma versão mais antiga só entra por ação explícita de voltar.
 - Mostra progresso, cancela transferências, pode reinstalar a release disponível e volta para a instalação anterior. Baixa o pacote completo, não usa atualizações diferenciais e não retoma um download interrompido.
 - Instala em `%LOCALAPPDATA%\CostaLivre2Launcher` no Windows e `$XDG_DATA_HOME/costa-livre-2-launcher` no Linux (normalmente `~/.local/share/costa-livre-2-launcher`). Cada instalação usa uma pasta diferente e só se torna ativa depois da verificação e extração. Não move nem altera os saves do Unity, nem apaga as versões anteriores automaticamente.
 - **Amigos** mostra a lista e a presença reais do Unity Friends usando uma build compatível do jogo. A V1 atualiza o jogo, não o próprio launcher.
@@ -27,10 +27,10 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 
 ## Sincronizar amigos
 
-1. Instale uma build do Costa Livre 2 para seu sistema que inclua o protocolo local `cl2-friends-v1`.
+1. Instale uma build do Costa Livre 2 que inclua o protocolo local `cl2-friends-v1`.
 2. Abra o jogo e acesse **Online → Amigos**, aguardando a conexão com Unity Friends.
 3. Na aba **Amigos** do launcher, clique em **Sincronizar**. O sufixo da conta corresponde ao ID mostrado no jogo. O launcher mostra os contatos reais e atualiza automaticamente a aba enquanto o jogo aberto por ele estiver rodando.
-4. Depois da primeira sincronização bem-sucedida naquela instalação, **Sincronizar** também pode consultar explicitamente um modo discreto do mesmo executável com o jogo fechado. Uma versão antiga nunca é iniciada nesse modo.
+4. Depois da primeira sincronização bem-sucedida naquela instalação, **Sincronizar** também pode consultar explicitamente um modo discreto do mesmo executável com o jogo fechado. Uma versão antiga nunca é iniciada nesse modo. Com Proton/Wine, sincronize com o jogo aberto; não é iniciada uma segunda sessão em segundo plano.
 
 O jogo é o único a autenticar no Unity: o launcher não lê tokens do Unity, não cria um segundo usuário e não publica sua própria presença. A troca local usa apenas uma resposta temporária com ID de conta, nomes e presença (apagada após leitura). Fechar o launcher não desconecta o jogo. A aba é somente leitura; pedidos e convites continuam no jogo.
 
@@ -59,11 +59,17 @@ cargo build --release --locked
 
 O workflow **Build launcher Linux** gera um TAR.GZ portátil x64. Extraia-o e execute `./CostaLivre2-Launcher` em uma sessão gráfica. O artefato CI tem ambiente-base Ubuntu 24.04; versões anteriores de glibc e outras distribuições não tiveram compatibilidade verificada.
 
+## Jogar no Linux
+
+Instale **Proton via [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher)** (com `umu-run` no PATH) ou **Wine** (com `wine` ou `wine64` no PATH). Clique em **Instalar** e depois **Jogar**. Na primeira abertura, o launcher prefere Proton se detectar `umu-run`; caso contrário, usa Wine. O Proton pode baixar o próprio runtime na primeira abertura. O launcher não instala Wine, não altera o prefixo global e mantém o mesmo prefixo nas próximas aberturas.
+
+O perfil fica em `proton-prefix` ou `wine-prefix` dentro da pasta do launcher e não é substituído quando o jogo atualiza. Builds Linux antigas já instaladas ainda abrem direto. A primeira troca de uma instalação Linux nativa para a edição Windows exige clicar em **Atualizar**, mesmo com atualização automática ligada. Essa troca preserva os saves Linux antigos no perfil original, mas **não os importa** para o perfil Windows.
+
 ## Publicar a primeira build jogável no launcher
 
 1. Abra [mibel10/CostaLivre2-Downloads → Releases](https://github.com/mibel10/CostaLivre2-Downloads/releases).
 2. Anexe **um** ZIP de Windows x64 à release, por exemplo `CostaLivre2-Windows-x64.zip`. Ele precisa conter `Costa Livre 2.exe` (ou `CostaLivre2.exe`), `UnityPlayer.dll` e a pasta `_Data` correspondente; uma pasta externa no ZIP é aceita. Inclua também as demais DLLs e arquivos que a Unity gerou. A primeira beta também é reconhecida com o nome legado `CostaLivre2Windows.zip`.
-3. Para Linux, anexe `CostaLivre2-Linux.tar.gz`, com `CostaLivre2.x86_64`, `UnityPlayer.so` e `CostaLivre2_Data`. O arquivo Linux que o Actions do jogo já empacota segue esse padrão. Pode colocar Windows e Linux na mesma release: cada launcher escolhe seu próprio pacote.
+3. Não precisa anexar um pacote Linux: o launcher atualizado escolhe o ZIP Windows nos dois sistemas. A build do launcher em si continua separada para cada sistema.
 4. Publique a release. **Rascunho não aparece para jogadores**. Se marcada como pré-release, habilite **Incluir versões beta já publicadas** no launcher. Se faltarem pacotes para sua plataforma, o Radar do Patch explica e oferece o link direto da release.
 5. Atualize a consulta no launcher. Sem pacote compatível, o app informa que não há release para o sistema atual e não substitui uma versão instalada.
 
@@ -76,7 +82,7 @@ Para exigir assinatura da equipe além do SHA-256 do GitHub, configure a variáv
 - `windows-update.json` com os campos exatos `release` (tag), `filename` (nome do ZIP), `bytes` e `sha256` (64 dígitos hex sem prefixo).
 - `windows-update.sig` com a assinatura Ed25519 dos bytes exatos de `windows-update.json`, em hex.
 
-Para Linux, use `linux-update.json` e `linux-update.sig` com os mesmos campos, mas apontando para o TAR.GZ.
+Os dois sistemas usam o manifesto Windows acima. Os arquivos `linux-update.json` e `linux-update.sig` só são necessários para reparar instalações Linux nativas antigas distribuídas com assinatura.
 
 Mantenha a chave privada apenas no ambiente de assinatura e não a inclua no repositório nem no launcher. Com o modo assinado ativo, ausência de manifesto, assinatura inválida ou digest divergente impede a instalação.
 

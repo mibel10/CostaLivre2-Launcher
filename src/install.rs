@@ -8,7 +8,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
-    process::{Child, Command},
+    process::Child,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -234,7 +234,9 @@ pub fn previous(root: &Path) -> Option<Installed> {
     ordered_markers(root)
         .into_iter()
         .filter_map(|p| read_marker(root, &p))
-        .find(|v| v.asset_id != active.asset_id && v.tag != active.tag && complete(root, v))
+        .find(|v| v.asset_id != active.asset_id
+            && (v.tag != active.tag || platform_for_executable(&v.executable) != platform_for_executable(&active.executable))
+            && complete(root, v))
 }
 
 fn read_marker(root: &Path, p: &Path) -> Option<Installed> {
@@ -258,7 +260,7 @@ pub fn executable_path(root: &Path, v: &Installed) -> Result<PathBuf> {
     Ok(root.join("versions").join(dir).join(&v.executable))
 }
 
-fn platform_for_executable(exe: &Path) -> Option<Platform> {
+pub fn platform_for_executable(exe: &Path) -> Option<Platform> {
     let extension = exe.extension()?.to_str()?;
     if extension.eq_ignore_ascii_case("exe") {
         Some(Platform::Windows)
@@ -304,7 +306,8 @@ pub(crate) fn valid_unity_player(exe: &Path) -> bool {
 }
 
 pub fn valid_local_unity_player(exe: &Path) -> bool {
-    Platform::current().is_ok_and(|p| platform_for_executable(exe) == Some(p))
+    (Platform::current().is_ok_and(|p| platform_for_executable(exe) == Some(p))
+        || crate::compat::uses_compat(exe))
         && valid_unity_player(exe)
 }
 
@@ -681,10 +684,21 @@ pub fn launch(root: &Path, version: &Installed) -> Result<Child> {
 }
 
 pub fn launch_with_args(root: &Path, version: &Installed, args: &[&str]) -> Result<Child> {
+    launch_using(root, version, args, crate::compat::game_command)
+}
+
+fn launch_using(
+    root: &Path,
+    version: &Installed,
+    args: &[&str],
+    command_for: impl FnOnce(&Path, &Path) -> Result<std::process::Command>,
+) -> Result<Child> {
     verify_installed(root, version)?;
     let exe = executable_path(root, version)?;
-    let work = exe.parent().context("pasta do jogo inválida")?;
-    Ok(Command::new(&exe).args(args).current_dir(work).spawn()?)
+    command_for(root, &exe)?
+        .args(args)
+        .spawn()
+        .context("não consegui iniciar o executável ou runtime de compatibilidade")
 }
 
 async fn until_cancel<F: std::future::Future>(future: F, cancel: &AtomicBool) -> Result<F::Output> {
@@ -1473,6 +1487,43 @@ mod tests {
         server.join().unwrap();
         assert_eq!(installed(root.path()).unwrap().tag, "v4");
         assert!(root.path().join("versions").join(v1.directory).is_dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn windows_zip_download_launch_and_legacy_rollback_on_linux() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let binary = runtime.path().join("wine");
+        fs::write(&binary, br#"#!/bin/sh
+printf '%s\n' "$WINEPREFIX" "$PWD" "$@" > compat-proof.txt
+"#).unwrap();
+        fs::set_permissions(binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let client = Client::builder().timeout(Duration::from_secs(4)).build().unwrap();
+        let cancel = AtomicBool::new(false);
+        let (mut linux, server) = serve_zip(build_linux(false), 10, "v1");
+        linux.archive = Archive::LinuxTarGz;
+        install(root.path(), &client, &linux, &cancel, 0, |_, _| {}).unwrap();
+        server.join().unwrap();
+
+        let (windows, server) = serve_zip(build_zip(), 9, "v1");
+        assert_eq!(windows.archive.platform(), Platform::game_download().unwrap());
+        let v = install(root.path(), &client, &windows, &cancel, 0, |_, _| {}).unwrap();
+        server.join().unwrap();
+        verify_installed_full(root.path(), &v).unwrap();
+        let exe = executable_path(root.path(), &v).unwrap();
+        let mut player = launch_using(root.path(), &v, &["-screen-width", "960"], |root, exe| {
+            crate::compat::linux::make_command(root, exe, exe.parent().unwrap(), runtime.path().as_os_str())
+        }).unwrap();
+        assert!(player.wait().unwrap().success());
+        let working = exe.parent().unwrap();
+        let proof = fs::read_to_string(working.join("compat-proof.txt")).unwrap();
+        assert_eq!(proof.lines().collect::<Vec<_>>(), [
+            root.path().join("wine-prefix").to_str().unwrap(), working.to_str().unwrap(),
+            exe.to_str().unwrap(), "-screen-width", "960",
+        ]);
+        assert_eq!(validate_previous(root.path()).unwrap().asset_id, 10);
     }
 
     #[cfg(target_os = "linux")]
