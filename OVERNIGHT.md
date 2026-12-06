@@ -14,3 +14,5 @@
 - Verificação desta rodada: 49 testes Linux, incluindo interface; sem teste de falha física de I/O ou execução Windows.
 
 - Ativação/restauração: os registros são ordenados pelo identificador numérico, mesmo se um registro antigo tiver nome sem zeros à esquerda. Empates preferem o nome canônico. Teste de regressão Linux, além da suíte do launcher; execução Windows pendente.
+
+- Backup antes da restauração: recusa perfil, saves e destino redirecionados detectáveis; confere o tamanho antes de abrir, no descritor e durante a cópia. Arquivo crescente não passa do limite por arquivo mais um byte, e tamanho divergente aborta a restauração em vez de ativar outra versão com backup parcial. Regressões Linux para arquivos de tamanho variável e destino simbólico. Não substitui a proteção do perfil do próprio jogo; Windows ainda precisa de teste nativo.
