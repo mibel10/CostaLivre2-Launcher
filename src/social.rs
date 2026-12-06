@@ -61,10 +61,26 @@ struct Request {
     child: Option<Child>,
 }
 
+impl Request {
+    fn create(folder: &Path, nonce: &str) -> Result<Self> {
+        let stub = folder.join(format!("{nonce}.req"));
+        let response = folder.join(format!("{nonce}.json"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        // Only install the cleanup guard after owning this request file.
+        drop(opts.open(&stub)?);
+        Ok(Self { stub, response, child: None })
+    }
+}
+
 impl Drop for Request {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.stub);
-        let _ = fs::remove_file(&self.response);
         if let Some(p) = &mut self.child {
             // This can only refer to the short-lived child this request created.
             if !p.try_wait().is_ok_and(|s| s.is_some()) {
@@ -72,6 +88,9 @@ impl Drop for Request {
             }
             let _ = p.wait();
         }
+        // Reap our helper before removing its result so a late write can't
+        // immediately recreate this response.
+        let _ = fs::remove_file(&self.response);
     }
 }
 
@@ -150,6 +169,7 @@ pub fn refresh(
     allow_helper: bool,
     cancel: &AtomicBool,
 ) -> Result<Snapshot> {
+    ensure!(!cancel.load(Ordering::Relaxed), "sincronização cancelada");
     crate::release::Platform::current()?;
     let folder = root.join("social");
     #[cfg(unix)]
@@ -187,19 +207,7 @@ pub fn refresh(
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|e| anyhow!("não consegui gerar um pedido local: {e}"))?;
     let nonce = hex::encode(random);
-    let mut request = Request {
-        stub: folder.join(format!("{nonce}.req")),
-        response: folder.join(format!("{nonce}.json")),
-        child: None,
-    };
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(&request.stub)?;
+    let mut request = Request::create(&folder, &nonce)?;
     let now = Instant::now();
     let deadline = now + Duration::from_secs(20);
     let mut evaluated_helper = false;
@@ -228,7 +236,9 @@ pub fn refresh(
                 "resposta de amigos acima do limite"
             );
             let utc = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-            return decode(&bytes, &nonce, utc);
+            let snapshot = decode(&bytes, &nonce, utc)?;
+            ensure!(!cancel.load(Ordering::Relaxed), "sincronização cancelada");
+            return Ok(snapshot);
         }
         if let Some(child) = request.child.as_mut()
             && let Some(status) = child.try_wait().context("não consegui consultar o leitor de amigos")?
@@ -286,6 +296,7 @@ pub fn refresh(
                 use std::os::windows::process::CommandExt;
                 command.creation_flags(0x0800_0000);
             }
+            ensure!(!cancel.load(Ordering::Relaxed), "sincronização cancelada");
             request.child = Some(
                 command
                     .spawn()
@@ -340,6 +351,34 @@ mod tests {
         let error = br#"{"schema":"cl2-friends-v1","nonce":"abc","owner":"","status":"open_game","utc":200,"friends":[]}"#;
         assert!(decode(error, "abc", 210).is_err());
     }
+    #[test]
+    fn request_collision_preserves_the_existing_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path();
+        let stub = folder.join("existing.req");
+        let response = folder.join("existing.json");
+        fs::write(&stub, b"keep stub").unwrap();
+        fs::write(&response, b"keep response").unwrap();
+        assert!(Request::create(folder, "existing").is_err());
+        assert_eq!(fs::read(stub).unwrap(), b"keep stub");
+        assert_eq!(fs::read(response).unwrap(), b"keep response");
+
+        let request = Request::create(folder, "owned").unwrap();
+        fs::write(&request.response, b"owned response").unwrap();
+        drop(request);
+        assert!(!folder.join("owned.req").exists());
+        assert!(!folder.join("owned.json").exists());
+    }
+
+    #[test]
+    fn cancelled_refresh_creates_no_social_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let error = refresh(directory.path(), None, false, true, &AtomicBool::new(true))
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelada"));
+        assert!(!directory.path().join("social").exists());
+    }
+
     #[test]
     fn real_status_is_read_without_overwriting_presence() {
         let raw = br#"{"schema":"cl2-friends-v1","nonce":"abc","owner":"player123","status":"ok","utc":200,"friends":[{"name":"B","state":"Offline","online":false},{"name":"A","state":"Santa Luz","online":true}]}"#;
