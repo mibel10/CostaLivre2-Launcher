@@ -23,6 +23,53 @@ pub fn uses_compat(exe: &Path) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
 }
 
+/// User-selected Linux runtime. Each runtime owns a distinct save prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runner {
+    Wine,
+    Proton,
+}
+
+impl Runner {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Wine => "Wine",
+            Self::Proton => "Proton",
+        }
+    }
+}
+
+pub fn selected_runner(root: &Path) -> Result<Runner> {
+    #[cfg(target_os = "linux")]
+    return linux::selected_runner(root);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        anyhow::bail!("Wine e Proton só são usados no Linux");
+    }
+}
+
+pub fn set_runner(root: &Path, runner: Runner) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    return linux::set_runner(root, runner);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root, runner);
+        anyhow::bail!("Wine e Proton só são usados no Linux");
+    }
+}
+
+/// Verify the selected runtime and its prefix without creating files or
+/// starting Wine, Proton, or the game.
+pub(crate) fn check_runtime(root: &Path, exe: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if uses_compat(exe) {
+        return linux::check_runtime(root);
+    }
+    let _ = (root, exe);
+    Ok(())
+}
+
 /// An absent runner is not a damaged game installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingRuntime {
@@ -68,20 +115,17 @@ impl std::error::Error for MissingRuntime {}
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux {
-    use super::MissingRuntime;
+    use super::{MissingRuntime, Runner};
     use anyhow::{Context, Result, bail, ensure};
     use std::{
         env, fs,
+        io::{Read, Write},
         os::unix::fs::{DirBuilderExt, PermissionsExt},
         path::{Path, PathBuf},
         process::Command,
     };
 
-    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-    enum Runner {
-        Wine,
-        Proton,
-    }
+    const SELECTION: &str = "compat-runtime";
 
     impl Runner {
         fn prefix(self, root: &Path) -> PathBuf {
@@ -112,21 +156,101 @@ pub(crate) mod linux {
             })
     }
 
-    // Keep using the initialized prefix even when a second runtime is installed.
-    // Do not silently show an empty profile because a runtime disappeared.
+    fn is_prefix_dir(prefix: &Path) -> Result<bool> {
+        match fs::symlink_metadata(prefix) {
+            Ok(meta) if meta.is_dir() => Ok(true),
+            Ok(_) => bail!("perfil de compatibilidade redirecionado ou inválido"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).context("não consegui consultar o perfil de compatibilidade"),
+        }
+    }
+
+    fn configured(root: &Path) -> Result<Option<Runner>> {
+        let marker = root.join(SELECTION);
+        match fs::symlink_metadata(&marker) {
+            Ok(meta) => ensure!(
+                meta.is_file(),
+                "escolha de runtime inválida; selecione Wine ou Proton novamente"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).context("não consegui ler a escolha do runtime"),
+        }
+        let mut value = Vec::with_capacity(8);
+        fs::File::open(&marker)?.take(8).read_to_end(&mut value)?;
+        match value.as_slice() {
+            b"wine\n" => Ok(Some(Runner::Wine)),
+            b"proton\n" => Ok(Some(Runner::Proton)),
+            _ => bail!("escolha de runtime inválida; selecione Wine ou Proton novamente"),
+        }
+    }
+
+    // Honor legacy single-prefix installs. If both already exist without a
+    // saved preference, require explicit choice rather than guessing a save.
     fn choose(root: &Path, path: &std::ffi::OsStr) -> Result<Runner> {
+        if let Some(runner) = configured(root)? {
+            return Ok(runner);
+        }
         match (
-            Runner::Wine.prefix(root).exists(),
-            Runner::Proton.prefix(root).exists(),
+            is_prefix_dir(&Runner::Wine.prefix(root))?,
+            is_prefix_dir(&Runner::Proton.prefix(root))?,
         ) {
             (true, false) => Ok(Runner::Wine),
             (false, true) => Ok(Runner::Proton),
             (true, true) => bail!(
-                "dois perfis de compatibilidade encontrados; mantenha apenas o perfil escolhido na pasta da instalação (faça backup do outro)"
+                "dois perfis encontrados; escolha Wine ou Proton nas configurações. Os dois perfis serão preservados."
             ),
             (false, false) if Runner::Proton.binary(path).is_some() => Ok(Runner::Proton),
             (false, false) => Ok(Runner::Wine),
         }
+    }
+
+    pub(super) fn selected_runner(root: &Path) -> Result<Runner> {
+        choose(root, &env::var_os("PATH").unwrap_or_default())
+    }
+
+    pub(super) fn set_runner(root: &Path, runner: Runner) -> Result<()> {
+        ensure!(
+            !crate::game_process::running(root)?,
+            "feche o jogo antes de trocar o runtime"
+        );
+        let _lease = crate::install::lease_profile(root)
+            .context("feche o jogo antes de trocar o runtime")?;
+        ensure!(
+            !crate::game_process::running(root)?,
+            "feche o jogo antes de trocar o runtime"
+        );
+        is_prefix_dir(&runner.prefix(root))?;
+        let mut file = tempfile::NamedTempFile::new_in(root)?;
+        file.write_all(match runner {
+            Runner::Wine => b"wine\n",
+            Runner::Proton => b"proton\n",
+        })?;
+        file.as_file().sync_all()?;
+        file.persist(root.join(SELECTION))
+            .context("não consegui salvar a escolha do runtime")?;
+        fs::File::open(root)?.sync_all()?;
+        Ok(())
+    }
+
+    fn must_have_binary(runner: Runner, path: &std::ffi::OsStr) -> Result<PathBuf> {
+        runner
+            .binary(path)
+            .ok_or(match runner {
+                Runner::Wine => MissingRuntime::Wine,
+                Runner::Proton => MissingRuntime::Proton,
+            })
+            .map_err(Into::into)
+    }
+
+    fn check_runtime_with_path(root: &Path, path: &std::ffi::OsStr) -> Result<()> {
+        let runner = choose(root, path)?;
+        is_prefix_dir(&runner.prefix(root))?;
+        must_have_binary(runner, path)?;
+        Ok(())
+    }
+
+    pub(super) fn check_runtime(root: &Path) -> Result<()> {
+        check_runtime_with_path(root, &env::var_os("PATH").unwrap_or_default())
     }
 
     pub(crate) fn make_command(
@@ -136,22 +260,26 @@ pub(crate) mod linux {
         path: &std::ffi::OsStr,
     ) -> Result<Command> {
         let runner = choose(root, path)?;
-        let binary = runner.binary(path).ok_or(match runner {
-            Runner::Wine => MissingRuntime::Wine,
-            Runner::Proton => MissingRuntime::Proton,
-        })?;
+        let binary = must_have_binary(runner, path)?;
         let prefix = runner.prefix(root);
         match fs::DirBuilder::new().mode(0o700).create(&prefix) {
             Ok(()) => (),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
             Err(e) => return Err(e).context("não consegui preparar o perfil de compatibilidade"),
         }
-        ensure!(
-            fs::symlink_metadata(&prefix)?.is_dir(),
-            "perfil de compatibilidade redirecionado"
-        );
+        ensure!(is_prefix_dir(&prefix)?, "perfil de compatibilidade ausente");
         let mut command = Command::new(binary);
-        command.current_dir(work).env("WINEPREFIX", prefix).arg(exe);
+        // A launcher started from Steam or another Wine environment must not
+        // inherit another title's prefix or runner overrides.
+        command
+            .current_dir(work)
+            .env_remove("STEAM_COMPAT_DATA_PATH")
+            .env_remove("STEAM_COMPAT_INSTALL_PATH")
+            .env_remove("WINEARCH")
+            .env_remove("WINELOADER")
+            .env_remove("WINESERVER")
+            .env("WINEPREFIX", prefix)
+            .arg(exe);
         if runner == Runner::Proton {
             command
                 .env("GAMEID", "0")
@@ -176,6 +304,9 @@ pub(crate) mod linux {
     }
 
     fn find_profile(prefix: &Path, tail: &Path) -> Result<Option<PathBuf>> {
+        if !is_prefix_dir(prefix)? {
+            return Ok(None);
+        }
         let users = prefix.join("drive_c/users");
         let entries = match fs::read_dir(&users) {
             Ok(entries) => entries,
@@ -252,6 +383,64 @@ pub(crate) mod linux {
                     .downcast_ref(),
                 Some(&MissingRuntime::Proton),
             );
+        }
+
+        #[test]
+        fn explicit_switch_keeps_both_profiles_and_checks_without_creating_prefix() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let path = root.as_os_str();
+            let exe = root.join("Costa Livre 2.exe");
+            binary(root, "wine");
+            binary(root, "umu-run");
+            check_runtime_with_path(root, path).unwrap();
+            assert!(!root.join("wine-prefix").exists());
+            assert!(!root.join("proton-prefix").exists());
+
+            let tail = Path::new("AppData/LocalLow/DefaultCompany/Costa Livre 2");
+            let wine = root.join("wine-prefix/drive_c/users/wineuser").join(tail);
+            let proton = root
+                .join("proton-prefix/drive_c/users/steamuser")
+                .join(tail);
+            fs::create_dir_all(&wine).unwrap();
+            fs::create_dir_all(&proton).unwrap();
+            fs::write(wine.join("save"), b"wine").unwrap();
+            fs::write(proton.join("save"), b"proton").unwrap();
+            assert!(choose(root, path).is_err());
+            set_runner(root, Runner::Wine).unwrap();
+            assert_eq!(
+                profile_path(root, tail.to_str().unwrap()).unwrap(),
+                Some(wine.clone())
+            );
+            let lease = crate::install::lease_profile(root).unwrap();
+            assert!(set_runner(root, Runner::Proton).is_err());
+            drop(lease);
+            set_runner(root, Runner::Proton).unwrap();
+            let command = make_command(root, &exe, root, path).unwrap();
+            assert_eq!(command.get_program(), root.join("umu-run"));
+            assert_eq!(
+                profile_path(root, tail.to_str().unwrap()).unwrap(),
+                Some(proton.clone())
+            );
+            fs::remove_file(root.join("umu-run")).unwrap();
+            assert_eq!(
+                check_runtime_with_path(root, path)
+                    .unwrap_err()
+                    .downcast_ref(),
+                Some(&MissingRuntime::Proton)
+            );
+            assert_eq!(fs::read(wine.join("save")).unwrap(), b"wine");
+            assert_eq!(fs::read(proton.join("save")).unwrap(), b"proton");
+        }
+
+        #[test]
+        fn selected_symlink_prefix_cannot_redirect_to_another_profile() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let other = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(other.path(), root.join("wine-prefix")).unwrap();
+            assert!(set_runner(root, Runner::Wine).is_err());
+            assert!(find_profile(&root.join("wine-prefix"), Path::new("games")).is_err());
         }
 
         #[test]

@@ -1,3 +1,4 @@
+use crate::launcher_reliability::TransferDiagnosis;
 use crate::release::{Archive, Candidate, MAX_ARCHIVE, Platform};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
@@ -27,6 +28,14 @@ pub struct Installed {
     pub published: String,
     #[serde(default)]
     inventory_version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_sha256: Option<String>,
+}
+
+impl Installed {
+    pub fn has_hash_inventory(&self) -> bool {
+        self.inventory_version == 1
+    }
 }
 
 fn paths_for(root: &Path) -> Result<()> {
@@ -57,6 +66,12 @@ impl Drop for ProfileLease {
         // On Unix a fork briefly shares the open file description before exec.
         // Release explicitly rather than waiting for the last inherited fd.
         let _ = FileExt::unlock(&self._file);
+    }
+}
+
+impl LauncherLock {
+    pub(crate) fn covers(&self, root: &Path) -> bool {
+        self.root == root
     }
 }
 
@@ -369,13 +384,13 @@ fn next_id(root: &Path) -> Result<u128> {
 }
 
 #[cfg(unix)]
-fn sync_dir(path: &Path) -> Result<()> {
+pub(crate) fn sync_dir(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
 }
 
 #[cfg(windows)]
-fn sync_dir(_path: &Path) -> Result<()> {
+pub(crate) fn sync_dir(_path: &Path) -> Result<()> {
     // Directory handles have no portable FlushFileBuffers contract. Windows
     // uses write-through publication for both the payload and active marker.
     Ok(())
@@ -398,7 +413,7 @@ fn sync_tree_dirs(root: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn rename_write_through(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn rename_write_through(from: &Path, to: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -762,7 +777,7 @@ fn transfer_status(written: u64, total: u64, rate: Option<f64>) -> String {
     }
 }
 
-async fn transfer(
+pub(crate) async fn transfer(
     client: &Client,
     c: &Candidate,
     archive: &Path,
@@ -772,20 +787,20 @@ async fn transfer(
 ) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
     let free = fs2::available_space(archive.parent().context("pasta do download ausente")?)?;
-    ensure!(
-        c.size > 0 && c.size <= MAX_ARCHIVE && free > c.size + 96 * 1024 * 1024,
-        "espaço insuficiente para baixar"
-    );
-    let mut resp = until_cancel(client.get(c.url.clone()).send(), cancel)
-        .await??
-        .error_for_status()?;
-    ensure!(
-        resp.status() == reqwest::StatusCode::OK,
-        "o servidor não retornou o pacote completo (HTTP {})",
-        resp.status()
-    );
+    ensure!(c.size > 0 && c.size <= MAX_ARCHIVE, TransferDiagnosis::PackageMismatch);
+    ensure!(free > c.size + 96 * 1024 * 1024, TransferDiagnosis::Storage);
+    let mut resp = until_cancel(client.get(c.url.clone()).send(), cancel).await??;
+    let status = resp.status();
+    let headers = resp.headers();
+    if status.as_u16() == 429 || (status.as_u16() == 403 &&
+        (headers.get("x-ratelimit-remaining").is_some_and(|v| v == "0") ||
+            headers.contains_key("retry-after"))) {
+        bail!(TransferDiagnosis::RateLimited);
+    }
+    resp = resp.error_for_status()?;
+    ensure!(resp.status() == reqwest::StatusCode::OK, TransferDiagnosis::PackageMismatch);
     if let Some(n) = resp.content_length() {
-        ensure!(n == c.size, "tamanho da release não confere");
+        ensure!(n == c.size, TransferDiagnosis::PackageMismatch);
     }
     let mut out = File::create(archive)?;
     let mut sha = Sha256::new();
@@ -801,7 +816,7 @@ async fn transfer(
             break;
         };
         written += chunk.len() as u64;
-        ensure!(written <= c.size, "pacote maior que o anunciado");
+        ensure!(written <= c.size, TransferDiagnosis::PackageMismatch);
         pacer.pace(chunk.len(), cancel).await?;
         out.write_all(&chunk)?;
         sha.update(&chunk);
@@ -821,10 +836,8 @@ async fn transfer(
             last = now;
         }
     }
-    ensure!(
-        written == c.size && hex::encode(sha.finalize()) == c.sha256,
-        "pacote incompleto ou SHA-256 inválido; nada foi instalado"
-    );
+    ensure!(written == c.size, TransferDiagnosis::PackageMismatch);
+    ensure!(hex::encode(sha.finalize()) == c.sha256, TransferDiagnosis::PackageCorrupt);
     out.sync_all()?;
     Ok(())
 }
@@ -866,9 +879,10 @@ fn extract(
             .checked_add(bytes)
             .context("arquivo expandido grande demais")
     })?;
+    ensure!(required <= MAX_EXPANDED, TransferDiagnosis::PackageMismatch);
     ensure!(
-        required <= MAX_EXPANDED && fs2::available_space(target)? > required + 96 * 1024 * 1024,
-        "espaço insuficiente para instalar"
+        fs2::available_space(target)? > required + 96 * 1024 * 1024,
+        TransferDiagnosis::Storage
     );
     let mut player = None;
     let mut exe_candidates = Vec::new();
@@ -1034,6 +1048,7 @@ pub struct PreparedInstall {
     asset_id: u64,
     executable: PathBuf,
     published: String,
+    archive_sha256: String,
 }
 
 impl PreparedInstall {
@@ -1098,6 +1113,7 @@ impl PreparedInstall {
             executable: self.executable,
             published: self.published,
             inventory_version: 1,
+            archive_sha256: Some(self.archive_sha256),
         };
         // A visible pointer is never written before the payload's directory entry.
         // A flush failure takes the same cleanup path as a failed publication.
@@ -1128,7 +1144,24 @@ pub fn prepare(
     c: &Candidate,
     cancel: &AtomicBool,
     download_kib_per_second: u64,
-    mut notify: impl FnMut(f32, String),
+    notify: impl FnMut(f32, String),
+) -> Result<PreparedInstall> {
+    prepare_from_source(root, c, cancel, notify, |archive, notify| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(transfer(client, c, archive, cancel, download_kib_per_second, notify))
+    })
+}
+
+// Stage the authenticated bytes on the install volume before extraction.
+// The source callback must check the complete archive against the trusted candidate.
+pub(crate) fn prepare_from_source<N: FnMut(f32, String)>(
+    root: &Path,
+    c: &Candidate,
+    cancel: &AtomicBool,
+    mut notify: N,
+    source: impl FnOnce(&Path, &mut N) -> Result<()>,
 ) -> Result<PreparedInstall> {
     paths_for(root)?;
     let stage = Builder::new()
@@ -1139,18 +1172,7 @@ pub fn prepare(
     let archive = stage.path().join("game.package");
     let payload = stage.path().join("payload");
     fs::create_dir(&payload)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(transfer(
-        client,
-        c,
-        &archive,
-        cancel,
-        download_kib_per_second,
-        &mut notify,
-    ))?;
-    drop(runtime);
+    source(&archive, &mut notify)?;
     notify(0.73, "Integridade verificada. Preparando arquivos…".into());
     let mut inventory = Vec::new();
     let executable = match c.archive {
@@ -1175,6 +1197,7 @@ pub fn prepare(
         asset_id: c.asset_id,
         executable,
         published: c.published.clone(),
+        archive_sha256: c.sha256.clone(),
     })
 }
 
@@ -1315,6 +1338,7 @@ mod tests {
             tag: "test".into(),
             published: String::new(),
             inventory_version: 0,
+            archive_sha256: None,
         };
         verify_installed(root.path(), &version).unwrap(); // Legacy install.
         collect_fixture_inventory(&payload, &AtomicBool::new(false)).unwrap();
@@ -1376,6 +1400,7 @@ mod tests {
                     executable: "Costa Livre 2.exe".into(),
                     published: String::new(),
                     inventory_version: 0,
+                    archive_sha256: None,
                 },
                 id,
             )
@@ -1641,6 +1666,7 @@ printf '%s\n' "$WINEPREFIX" "$PWD" "$@" > compat-proof.txt
             executable: "CostaLivre2.exe".into(),
             published: "2026-11-10".into(),
             inventory_version: 0,
+            archive_sha256: None,
         };
         let mut b = a.clone();
         b.tag = "v2".into();

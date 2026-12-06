@@ -86,7 +86,11 @@ fn native_views_render_and_route_actions() {
     slint::platform::update_timers_and_animations();
     render(&window, 1120, 740, "00-abertura");
     click(&ui, 335.0, 520.0);
-    assert_eq!(launched.get(), 0, "dismissing splash must not install the game");
+    assert_eq!(
+        launched.get(),
+        0,
+        "dismissing splash must not install the game"
+    );
     assert!(!ui.get_splash_visible());
     ui.set_reduce_motion(true);
     slint::platform::update_timers_and_animations();
@@ -99,7 +103,11 @@ fn native_views_render_and_route_actions() {
     ui.set_can_play_installed(true);
     ui.set_action_text("Atualizar".into());
     click(&ui, 552.0, 520.0);
-    assert_eq!(launched.get(), 3, "existing game can be played when update is blocked");
+    assert_eq!(
+        launched.get(),
+        3,
+        "existing game can be played when update is blocked"
+    );
     ui.set_can_play_installed(false);
     ui.set_action_text("Jogar".into());
     ui.set_action_enabled(true);
@@ -123,8 +131,10 @@ fn native_views_render_and_route_actions() {
             // A pad-selected action also becomes the real Slint keyboard focus.
             ui.set_pad_focus("update-refresh".into());
             slint::platform::update_timers_and_animations();
-            ui.window().dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
-            ui.window().dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
             ui.set_pad_focus("".into());
             assert_eq!(launched.get(), 13);
         }
@@ -149,12 +159,23 @@ fn native_views_render_and_route_actions() {
     ui.on_runtime_docs(move || guide.set(guide.get() + 1));
     ui.set_runtime_help("Instalar Wine".into());
     click(&ui, 685.0, 535.0);
-    assert!(ui.get_runtime_guide_open(), "Wine guidance opens inside the home tab");
-    assert_eq!(guide_count.get(), 0, "opening guidance must not open the browser");
+    assert!(
+        ui.get_runtime_guide_open(),
+        "Wine guidance opens inside the home tab"
+    );
+    assert_eq!(
+        guide_count.get(),
+        0,
+        "opening guidance must not open the browser"
+    );
     assert_eq!(launched.get(), 113);
     render(&window, 784, 630, "08-wine-compacto");
     click(&ui, 660.0, 443.0);
-    assert_eq!(guide_count.get(), 1, "documentation opens only by explicit request");
+    assert_eq!(
+        guide_count.get(),
+        1,
+        "documentation opens only by explicit request"
+    );
     click(&ui, 315.0, 443.0);
     assert!(!ui.get_runtime_guide_open());
     ui.set_runtime_proton(true);
@@ -168,7 +189,10 @@ fn native_views_render_and_route_actions() {
     assert_eq!(guide_count.get(), 2);
     click(&ui, 85.0, 190.0);
     assert_eq!(ui.get_page(), 1);
-    assert!(!ui.get_runtime_guide_open(), "changing tabs closes the guide");
+    assert!(
+        !ui.get_runtime_guide_open(),
+        "changing tabs closes the guide"
+    );
     click(&ui, 82.0, 140.0);
     window.set_size(PhysicalSize::new(784, 630));
     click(&ui, 685.0, 535.0);
@@ -179,7 +203,10 @@ fn native_views_render_and_route_actions() {
     ui.set_busy(true);
     ui.set_download_running(true);
     slint::platform::update_timers_and_animations();
-    assert!(!ui.get_runtime_guide_open(), "transfers restore the home panel");
+    assert!(
+        !ui.get_runtime_guide_open(),
+        "transfers restore the home panel"
+    );
     ui.set_can_cancel_transfer(true);
     click(&ui, 685.0, 535.0);
     assert_eq!(cancel_count.get(), 1);
@@ -190,12 +217,19 @@ fn native_views_render_and_route_actions() {
     ui.set_committing_transfer(false);
     ui.set_download_running(false);
     ui.set_busy(false);
-    assert_eq!(guide_count.get(), 2, "downloads take priority over runtime help");
+    assert_eq!(
+        guide_count.get(),
+        2,
+        "downloads take priority over runtime help"
+    );
     click(&ui, 685.0, 535.0);
     assert!(ui.get_runtime_guide_open());
     ui.set_runtime_help("".into());
     slint::platform::update_timers_and_animations();
-    assert!(!ui.get_runtime_guide_open(), "the guide closes when the runtime warning clears");
+    assert!(
+        !ui.get_runtime_guide_open(),
+        "the guide closes when the runtime warning clears"
+    );
     ui.set_recovery_message("Falha ao iniciar o jogo.".into());
     ui.set_can_rollback(true);
     click(&ui, 685.0, 535.0);
@@ -204,15 +238,93 @@ fn native_views_render_and_route_actions() {
         3,
         "recovery opens Downloads, not a destructive action"
     );
-    ui.set_status_text("Uma mensagem de diagnóstico muito longa que precisa quebrar linhas. ".repeat(12).into());
+    ui.set_status_text(
+        "Uma mensagem de diagnóstico muito longa que precisa quebrar linhas. "
+            .repeat(12)
+            .into(),
+    );
     for (width, height, scale) in [(930, 795, 1.5), (1180, 1040, 2.0)] {
-        ui.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
+        ui.window().dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
         window.set_size(PhysicalSize::new(width, height));
-        render(&window, width as usize, height as usize, &format!("07-update-{}dpi", (scale * 100.0) as u32));
+        render(
+            &window,
+            width as usize,
+            height as usize,
+            &format!("07-update-{}dpi", (scale * 100.0) as u32),
+        );
         // Scroll detached panels without activating an unrelated action.
         ui.set_pad_scroll_direction(1);
         ui.set_pad_scroll_sequence(ui.get_pad_scroll_sequence().wrapping_add(1));
         ui.set_pad_focus("update-rollback".into());
         slint::platform::update_timers_and_animations();
     }
+    // Restore baseline size/scale before testing the alternate window layouts.
+    ui.window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    window.set_size(PhysicalSize::new(1120, 740));
+    click(&ui, 82.0, 119.0 + 51.0 * 6.0 + 21.0);
+    assert_eq!(ui.get_page(), 6);
+    render(&window, 1120, 740, "10-ferramentas");
+
+    ui.set_nav_pin_1(3);
+    ui.set_nav_pin_2(6);
+    ui.set_nav_pin_3(2);
+    let order = (0..7)
+        .map(|index| ui.invoke_ordered_page(index))
+        .collect::<Vec<_>>();
+    assert_eq!(order, vec![3, 6, 2, 0, 1, 4, 5]);
+    click(&ui, 82.0, 119.0 + 51.0 + 21.0);
+    assert_eq!(
+        ui.get_page(),
+        6,
+        "second pinned tab moves into the second rail slot"
+    );
+
+    ui.set_city(0);
+    ui.set_cover_choice(2);
+    ui.set_theme_accent(2);
+    ui.set_theme_opacity(85);
+    ui.set_theme_contrast(true);
+    assert_eq!(ui.get_city(), 0, "changing cover does not change city");
+    ui.set_page(0);
+    render(&window, 1120, 740, "11-tema-contraste-capa");
+
+    let modes = Rc::new(Cell::new(0));
+    let callback = modes.clone();
+    ui.on_mode_changed(move || callback.set(callback.get() + 1));
+    click(&ui, 270.0, 719.0);
+    assert_eq!(ui.get_launcher_mode(), 1);
+    assert_eq!(modes.get(), 1);
+    window.set_size(PhysicalSize::new(420, 290));
+    render(&window, 420, 290, "12-miniplayer");
+    click(&ui, 345.0, 32.0);
+    assert_eq!(ui.get_launcher_mode(), 0);
+    assert_eq!(modes.get(), 2);
+
+    window.set_size(PhysicalSize::new(1120, 740));
+    click(&ui, 385.0, 719.0);
+    assert_eq!(ui.get_launcher_mode(), 2);
+    render(&window, 1120, 740, "13-modo-sofa");
+    let before = launched.get();
+    ui.set_pad_focus("play".into());
+    slint::platform::update_timers_and_animations();
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+    assert_eq!(
+        launched.get(),
+        before + 1,
+        "couch Play supports real keyboard focus"
+    );
+    ui.set_pad_focus("mode-exit".into());
+    slint::platform::update_timers_and_animations();
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+    assert_eq!(ui.get_launcher_mode(), 0);
+    assert_eq!(modes.get(), 4);
 }

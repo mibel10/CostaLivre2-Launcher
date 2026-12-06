@@ -615,40 +615,97 @@ fn desktop_asset(release: &Release, platform: Platform) -> Result<Option<(&Asset
     }
 }
 
+fn asset_candidate(r: &Release, a: &Asset, archive: Archive) -> Result<Candidate> {
+    ensure!(
+        a.size > 0 && a.size <= MAX_ARCHIVE && a.id > 0,
+        "tamanho de pacote inválido"
+    );
+    let digest = a.digest.as_deref()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .context("o GitHub não informou um SHA-256 válido para esta release")?;
+    Ok(Candidate {
+        tag: r.tag_name.clone(),
+        archive,
+        asset_id: a.id,
+        size: a.size,
+        sha256: digest.to_ascii_lowercase(),
+        url: allowed_asset_url(a)?,
+        published: r.published_at.clone().unwrap(),
+    })
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BundleProof {
+    pub manifest: String,
+    pub signature: String,
+}
+
+fn signed_proof(
+    r: &Release,
+    client: &Client,
+    c: &Candidate,
+    platform: Platform,
+    filename: &str,
+    key: &str,
+) -> Result<BundleProof> {
+    let companion = |name| {
+        r.assets.iter()
+            .find(|b| b.name == name && b.state == "uploaded")
+            .with_context(|| format!("falta o arquivo assinado {name}"))
+            .and_then(allowed_asset_url)
+    };
+    let (manifest, signature) = platform.manifest();
+    let manifest = String::from_utf8(read_small(client, companion(manifest)?.as_str(), 32_768)?)?;
+    let signature = String::from_utf8(read_small(client, companion(signature)?.as_str(), 512)?)?;
+    verify_manifest(manifest.as_bytes(), &signature, key, c, filename)?;
+    Ok(BundleProof { manifest, signature })
+}
+
 fn checked_candidate(r: &Release, a: &Asset, archive: Archive, client: &Client, platform: Platform) -> Result<Candidate> {
-        ensure!(
-            a.size > 0 && a.size <= MAX_ARCHIVE && a.id > 0,
-            "tamanho de pacote inválido"
-        );
-        let digest = a
-            .digest
-            .as_deref()
-            .and_then(|s| s.strip_prefix("sha256:"))
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .context("o GitHub não informou um SHA-256 válido para esta release")?;
-        let c = Candidate {
-            tag: r.tag_name.clone(),
-            archive,
-            asset_id: a.id,
-            size: a.size,
-            sha256: digest.to_ascii_lowercase(),
-            url: allowed_asset_url(a)?,
-            published: r.published_at.clone().unwrap(),
-        };
-        if let Some(key) = SIGNING_KEY {
-            let companion = |name| {
-                r.assets
-                    .iter()
-                    .find(|b| b.name == name && b.state == "uploaded")
-                    .with_context(|| format!("falta o arquivo assinado {name}"))
-                    .and_then(allowed_asset_url)
-            };
-            let (manifest, signature) = platform.manifest();
-            let raw = read_small(client, companion(manifest)?.as_str(), 32_768)?;
-            let sig = read_small(client, companion(signature)?.as_str(), 512)?;
-            verify_manifest(&raw, std::str::from_utf8(&sig)?, key, &c, &a.name)?;
-        }
+    let c = asset_candidate(r, a, archive)?;
+    if let Some(key) = SIGNING_KEY {
+        signed_proof(r, client, &c, platform, &a.name, key)?;
+    }
     Ok(c)
+}
+
+/// Look up the package in the official repository, not in bundle metadata.
+pub(crate) fn bundle_release(client: &Client, tag: &str, asset_id: u64) -> Result<(Candidate, String, Option<BundleProof>)> {
+    let r = get_published_tag(client, tag)?;
+    let asset = r.assets.iter()
+        .find(|asset| asset.id == asset_id && asset.state == "uploaded")
+        .context("o pacote exato não está mais publicado")?;
+    let archive = bundle_archive(&asset.name)?;
+    let c = asset_candidate(&r, asset, archive)?;
+    let proof = SIGNING_KEY
+        .map(|key| signed_proof(&r, client, &c, archive.platform(), &asset.name, key))
+        .transpose()?;
+    Ok((c, asset.name.clone(), proof))
+}
+
+pub(crate) fn bundle_archive(filename: &str) -> Result<Archive> {
+    ensure!(
+        !filename.is_empty() && filename.len() <= 240
+            && !filename.chars().any(|c| matches!(c, '/' | '\\' | ':') || c.is_control()),
+        "nome de arquivo inválido no pacote"
+    );
+    let host = Platform::current()?;
+    archive_for(filename, Platform::Windows)
+        .or_else(|| (host == Platform::Linux).then(|| archive_for(filename, Platform::Linux)).flatten())
+        .context("o pacote não é compatível com este sistema")
+}
+
+pub(crate) fn authenticate_bundle_proof(proof: &BundleProof, c: &Candidate, filename: &str) -> Result<bool> {
+    let Some(key) = SIGNING_KEY else { return Ok(false) };
+    check_bundle_proof(proof, c, filename, key)?;
+    Ok(true)
+}
+
+fn check_bundle_proof(proof: &BundleProof, c: &Candidate, filename: &str, key: &str) -> Result<()> {
+    ensure!(proof.manifest.len() <= 32_768 && proof.signature.len() <= 512, "assinatura do pacote inválida");
+    verify_manifest(proof.manifest.as_bytes(), &proof.signature, key, c, filename)
 }
 
 fn select(
@@ -1067,5 +1124,37 @@ Descrição geral: novo HUD e um passeio por Santa Luz.
         assert!(verify_manifest(&raw, &signature, &key, &c, "Windows.zip").is_ok());
         assert!(verify_manifest(&raw, &signature, &key, &c, "Android.zip").is_err());
         assert!(verify_manifest(b"{}", &signature, &key, &c, "Windows.zip").is_err());
+    }
+}
+
+#[cfg(test)]
+mod transfer_signature_tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn transfer_proof_must_match_the_embedded_team_key_and_candidate() {
+        let key = SigningKey::from_bytes(&[73; 32]);
+        let trusted_key = hex::encode(key.verifying_key().as_bytes());
+        let filename = "CostaLivre2-Windows.zip";
+        let candidate = Candidate {
+            tag: "v1".into(), archive: Archive::WindowsZip, asset_id: 42, size: 3,
+            sha256: "a".repeat(64), url: Url::parse("https://api.github.com/").unwrap(),
+            published: String::new(),
+        };
+        let manifest = serde_json::json!({
+            "release": "v1", "filename": filename, "bytes": candidate.size, "sha256": &candidate.sha256
+        }).to_string();
+        let proof = BundleProof {
+            signature: hex::encode(key.sign(manifest.as_bytes()).to_bytes()),
+            manifest,
+        };
+        check_bundle_proof(&proof, &candidate, filename, &trusted_key).unwrap();
+        let mut forged = candidate.clone();
+        forged.sha256 = "b".repeat(64);
+        assert!(check_bundle_proof(&proof, &forged, filename, &trusted_key).is_err());
+        assert!(check_bundle_proof(&proof, &candidate, "different-win.zip", &trusted_key).is_err());
+        let different_key = hex::encode(SigningKey::from_bytes(&[39; 32]).verifying_key().as_bytes());
+        assert!(check_bundle_proof(&proof, &candidate, filename, &different_key).is_err());
     }
 }

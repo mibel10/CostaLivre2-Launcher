@@ -1,0 +1,73 @@
+import { Button, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
+
+export component Maintenance inherits Rectangle {
+    in property <string> status;
+    in property <string> fingerprint;
+    in property <string> history;
+    in property <string> location;
+    in property <string> runtime;
+    in property <bool> busy;
+    in property <bool> linux;
+    in property <bool> offline;
+    in property <bool> offline-toggle-available;
+    callback execute(string, string, string);
+    callback toggle-offline();
+
+    ScrollView {
+        x: 21px; y: 13px; width: parent.width - 42px; height: parent.height - 26px;
+        VerticalLayout {
+            spacing: 9px; padding-right: 10px;
+            Text { text: "PRONTIDÃO E CONEXÃO"; color: #83ccff; font-weight: 750; font-size: 12px; }
+            Text {
+                text: root.status; color: #eaf4ff; wrap: word-wrap; font-size: 14px;
+            }
+            CheckBox {
+                text: "Modo offline do launcher"; checked: root.offline; enabled: root.offline-toggle-available;
+                toggled => { root.toggle-offline(); }
+            }
+            Text { text: "Não consulta releases nem tenta sincronizar amigos. O jogo instalado continua disponível."; color: #a7b9d5; wrap: word-wrap; }
+            Button { text: "Verificar prontidão e saves"; enabled: !root.busy; clicked => { root.execute("verify", "", ""); } }
+            if root.linux: Text { text: root.runtime; color: #a7b9d5; wrap: word-wrap; }
+            if root.linux: HorizontalLayout {
+                spacing: 6px;
+                Button { text: "Usar Wine"; enabled: !root.busy; clicked => { root.execute("wine", "", ""); } }
+                Button { text: "Usar Proton"; enabled: !root.busy; clicked => { root.execute("proton", "", ""); } }
+            }
+            Text { text: "INSTALAÇÃO E BACKUPS"; color: #83ccff; font-weight: 750; font-size: 12px; }
+            Text { text: root.location; color: #a7b9d5; wrap: word-wrap; }
+            Button { text: "Criar backup dos saves locais"; enabled: !root.busy; clicked => { root.execute("backup", "", ""); } }
+            Text {
+                text: "Informe o caminho completo do arquivo do pacote, ou um diretório novo para a cópia da instalação.";
+                color: #a7b9d5; wrap: word-wrap;
+            }
+            path := LineEdit {
+                placeholder-text: "Caminho absoluto"; enabled: !root.busy;
+            }
+            proof := LineEdit {
+                placeholder-text: "Código SHA-256 do PC de origem (para importar sem internet)";
+                enabled: !root.busy;
+            }
+            if root.fingerprint != "": LineEdit {
+                text: root.fingerprint; read-only: true;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Button {
+                    text: "Exportar pacote"; enabled: !root.busy && !root.offline && path.text != "";
+                    clicked => { root.execute("export", path.text, ""); }
+                }
+                Button {
+                    text: "Importar pacote"; enabled: !root.busy && path.text != "";
+                    clicked => { root.execute("import", path.text, proof.text); }
+                }
+            }
+            Button {
+                text: "Copiar instalação e trocar de pasta"; enabled: !root.busy && path.text != "";
+                clicked => { root.execute("move", path.text, ""); }
+            }
+            Text { text: "A pasta antiga fica intacta. Após validar a cópia, o launcher passa a usar o novo local."; color: #a7b9d5; wrap: word-wrap; }
+            Text { text: "HISTÓRICO DE MANUTENÇÃO"; color: #83ccff; font-weight: 750; font-size: 12px; }
+            Text { text: root.history; color: #a7b9d5; wrap: word-wrap; }
+        }
+    }
+}
