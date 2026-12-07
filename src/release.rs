@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signature, VerifyingKey};
 use reqwest::{Url, blocking::Client, redirect::Policy};
 use serde::Deserialize;
-use std::{io::Read, time::Duration};
+use std::{io::Read, sync::Mutex, time::Duration};
 
 pub const REPO: &str = "mibel10/CostaLivre2-Downloads";
 pub const MAX_ARCHIVE: u64 = 2 * 1024 * 1024 * 1024;
@@ -312,12 +312,21 @@ struct Manifest {
 }
 
 pub fn client() -> Result<Client> {
-    Ok(Client::builder()
-        .user_agent("CostaLivre2-Launcher/0.1")
+    static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
+    cached_client(&CLIENT, || Ok(Client::builder()
+        .user_agent(concat!("CostaLivre2-Launcher/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(45))
         .redirect(redirect_policy())
-        .build()?)
+        .build()?))
+}
+
+fn cached_client<T: Clone>(slot: &Mutex<Option<T>>, build: impl FnOnce() -> Result<T>) -> Result<T> {
+    let mut slot = slot.lock().map_err(|_| anyhow::anyhow!("estado do cliente HTTP indisponível"))?;
+    if let Some(client) = slot.as_ref() { return Ok(client.clone()); }
+    let client = build()?;
+    *slot = Some(client.clone());
+    Ok(client)
 }
 
 pub(crate) fn redirect_policy() -> Policy {
@@ -325,6 +334,9 @@ pub(crate) fn redirect_policy() -> Policy {
         let host = a.url().host_str();
         if a.previous().len() < 6
             && a.url().scheme() == "https"
+            && a.url().port().is_none()
+            && a.url().username().is_empty()
+            && a.url().password().is_none()
             && matches!(
                 host,
                 Some(
@@ -342,12 +354,13 @@ pub(crate) fn redirect_policy() -> Policy {
 }
 
 pub fn download_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent("CostaLivre2-Launcher/0.1")
+    static CLIENT: Mutex<Option<reqwest::Client>> = Mutex::new(None);
+    cached_client(&CLIENT, || Ok(reqwest::Client::builder()
+        .user_agent(concat!("CostaLivre2-Launcher/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(8))
         .read_timeout(Duration::from_secs(30))
         .redirect(redirect_policy())
-        .build()?)
+        .build()?))
 }
 
 fn allowed_asset_url(asset: &Asset) -> Result<Url> {
@@ -383,15 +396,12 @@ fn windows_zip(name: &str) -> bool {
     let Some(stem) = n.strip_suffix(".zip") else {
         return false;
     };
-    let parts = stem
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .collect::<Vec<_>>();
-    parts
-        .iter()
-        .any(|s| matches!(*s, "win" | "win64" | "windows" | "windows64"))
-        && !parts.iter().enumerate().any(|(index, token)| {
-            matches!(
-                *token,
+    let mut parts = stem.split(|c: char| !c.is_ascii_alphanumeric()).peekable();
+    let mut windows = false;
+    while let Some(token) = parts.next() {
+        windows |= matches!(token, "win" | "win64" | "windows" | "windows64");
+        if matches!(
+                token,
                 "symbols"
                     | "debug"
                     | "pdb"
@@ -404,11 +414,20 @@ fn windows_zip(name: &str) -> bool {
                     | "arm"
                     | "armv7"
                     | "i686"
+                    | "i386"
+                    | "i586"
+                    | "x32"
                     | "win32"
+                    | "macos"
+                    | "osx"
                     | "launcher"
                     | "server"
-            ) || (*token == "x86" && parts.get(index + 1) != Some(&"64"))
-        })
+            ) || (token == "x86" && parts.peek().copied() != Some("64"))
+        {
+            return false;
+        }
+    }
+    windows
 }
 
 fn archive_for(name: &str, platform: Platform) -> Option<Archive> {
@@ -418,23 +437,34 @@ fn archive_for(name: &str, platform: Platform) -> Option<Archive> {
     let lower = name.to_ascii_lowercase();
     let stem = lower.strip_suffix(".tar.gz")?;
     let mut linux = false;
-    for token in stem.split(|c: char| !c.is_ascii_alphanumeric()) {
+    let mut tokens = stem.split(|c: char| !c.is_ascii_alphanumeric()).peekable();
+    while let Some(token) = tokens.next() {
         if matches!(
             token,
             "windows"
+                | "windows64"
                 | "win"
                 | "win64"
+                | "win32"
                 | "xbox"
+                | "uwp"
                 | "android"
                 | "macos"
+                | "osx"
                 | "arm64"
                 | "aarch64"
+                | "arm"
+                | "armv7"
                 | "i686"
+                | "i386"
+                | "i586"
+                | "x32"
+                | "pdb"
                 | "debug"
                 | "symbols"
                 | "server"
                 | "launcher"
-        ) || (token == "x86" && !stem.contains("x86_64"))
+        ) || (token == "x86" && tokens.peek().copied() != Some("64"))
         {
             return None;
         }
@@ -586,34 +616,28 @@ fn read_release_pages(
 }
 
 fn desktop_asset(release: &Release, platform: Platform) -> Result<Option<(&Asset, Archive)>> {
-    let matches = release
+    let mut matches = release
         .assets
         .iter()
         .filter(|asset| asset.state == "uploaded")
-        .filter_map(|asset| archive_for(&asset.name, platform).map(|archive| (asset, archive)))
-        .collect::<Vec<_>>();
-    match matches.as_slice() {
-        [] => Ok(None),
-        [only] => Ok(Some(*only)),
-        _ => {
-            let canonical = match platform {
-                Platform::Windows => "CostaLivre2-Windows-x64.zip",
-                Platform::Linux => "CostaLivre2-Linux-x64.tar.gz",
-            };
-            let mut exact = matches
-                .iter()
-                .filter(|(asset, _)| asset.name.eq_ignore_ascii_case(canonical));
-            let preferred = exact.next().copied();
-            if preferred.is_some() && exact.next().is_none() {
-                return Ok(preferred);
-            }
-            bail!(
-                "há mais de um pacote {} x64 na release {}; indique um único pacote canônico",
-                platform.name(),
-                release.tag_name
-            )
+        .filter_map(|asset| archive_for(&asset.name, platform).map(|archive| (asset, archive)));
+    let Some(first) = matches.next() else { return Ok(None) };
+    let Some(second) = matches.next() else { return Ok(Some(first)) };
+    let canonical = match platform {
+        Platform::Windows => "CostaLivre2-Windows-x64.zip",
+        Platform::Linux => "CostaLivre2-Linux-x64.tar.gz",
+    };
+    let mut preferred = None;
+    let mut duplicates = false;
+    for candidate in [first, second].into_iter().chain(matches) {
+        if candidate.0.name.eq_ignore_ascii_case(canonical) {
+            duplicates |= preferred.replace(candidate).is_some();
         }
     }
+    ensure!(preferred.is_some() && !duplicates,
+        "há mais de um pacote {} x64 na release {}; indique um único pacote canônico",
+        platform.name(), release.tag_name);
+    Ok(preferred)
 }
 
 fn asset_candidate(r: &Release, a: &Asset, archive: Archive) -> Result<Candidate> {
@@ -775,6 +799,18 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     #[test]
+    fn client_cache_reuses_success_and_does_not_cache_initialization_errors() {
+        let slot = Mutex::new(None);
+        let result: Result<std::sync::Arc<()>> = cached_client(&slot, || bail!("fixture"));
+        assert!(result.is_err());
+        let original = std::sync::Arc::new(());
+        let first = cached_client(&slot, || Ok(original.clone())).unwrap();
+        let second = cached_client(&slot, || bail!("must reuse existing pool")).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert!(std::sync::Arc::ptr_eq(&first, &original));
+    }
+
+    #[test]
     fn radar_keeps_hash_labels_and_ignores_code_and_nested_bullets() {
         let notes = "## Cidades ##\n- #1: Orla\n    - código de exemplo\n````md\n```\n## Missões\n- exemplo\n````\n- Porto\n## Missões\n1) Rota do Farol";
         let radar = PatchRadar::from_release_notes(Some(notes), 10);
@@ -858,6 +894,9 @@ Descrição geral: novo HUD e um passeio por Santa Luz.
             "Windows-symbols.zip",
             "Windows-ARM64.zip",
             "Windows-x86.zip",
+            "Windows-i386.zip",
+            "Windows-x32.zip",
+            "Windows-macos.zip",
             "Windows.apk",
             "Windows-Debug.zip",
         ] {
@@ -882,6 +921,13 @@ Descrição geral: novo HUD e um passeio por Santa Luz.
         for name in [
             "CostaLivre2-Windows-x64.zip",
             "CostaLivre2-Linux-ARM64.tar.gz",
+            "CostaLivre2-Linux-ARM.tar.gz",
+            "CostaLivre2-Linux-armv7.tar.gz",
+            "CostaLivre2-Linux-i386.tar.gz",
+            "CostaLivre2-Linux-win32.tar.gz",
+            "CostaLivre2-Linux-windows64.tar.gz",
+            "CostaLivre2-Linux-UWP.tar.gz",
+            "CostaLivre2-Linux-x86-x86_64.tar.gz",
             "CostaLivre2-Linux-x86.tar.gz",
             "CostaLivre2-Linux-Server.tar.gz",
             "CostaLivre2-Launcher-Linux.tar.gz",
