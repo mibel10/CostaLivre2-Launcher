@@ -16,6 +16,8 @@ use std::{
 use tempfile::{Builder, NamedTempFile, TempDir};
 use zip::ZipArchive;
 
+mod resume;
+
 const MAX_EXPANDED: u64 = 18 * 1024 * 1024 * 1024;
 const MAX_FILES: usize = 60_000;
 
@@ -87,18 +89,22 @@ impl ZipSizeReader<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InstallSpace {
     pub download: u64,
+    /// Bytes already stored for this exact package; not an integrity assertion.
+    pub cached: u64,
     /// ZIP central-directory estimate, checked after download before extraction.
     pub expanded: Option<u64>,
     pub available: Option<u64>,
 }
 impl InstallSpace {
     pub fn required(self) -> u64 {
-        self.download.saturating_add(self.expanded.unwrap_or(0)).saturating_add(INSTALL_RESERVE)
+        self.download.saturating_sub(self.cached).saturating_add(self.download)
+            .saturating_add(self.expanded.unwrap_or(0)).saturating_add(INSTALL_RESERVE)
     }
     pub fn can_confirm(self) -> bool {
         // The ZIP estimate never blocks a release: the real archive is checked
         // after its digest verifies. The unavoidable compressed minimum can block.
-        self.available.is_none_or(|free| free > self.download.saturating_add(INSTALL_RESERVE))
+        self.available.is_none_or(|free| free > self.download.saturating_sub(self.cached)
+            .saturating_add(self.download).saturating_add(INSTALL_RESERVE))
     }
 }
 pub fn estimate_install_space(root: &Path, candidate: &Candidate) -> InstallSpace {
@@ -107,7 +113,8 @@ pub fn estimate_install_space(root: &Path, candidate: &Candidate) -> InstallSpac
     let available = volume.and_then(|dir| fs2::available_space(dir).ok());
     let expanded = (candidate.archive == Archive::WindowsZip)
         .then(|| probe_zip_size(candidate).ok()).flatten();
-    InstallSpace { download: candidate.size, expanded, available }
+    let cached = resume::cached_bytes(&root.join("downloads"), candidate);
+    InstallSpace { download: candidate.size, cached, expanded, available }
 }
 fn probe_zip_size(candidate: &Candidate) -> Result<u64> {
     ensure!((1..=MAX_ARCHIVE).contains(&candidate.size), "tamanho fora do limite");
@@ -1052,32 +1059,11 @@ pub(crate) async fn transfer(
     download_kib_per_second: u64,
     notify: &mut impl FnMut(f32, String),
 ) -> Result<()> {
-    ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
-    ensure!(c.size > 0 && c.size <= MAX_ARCHIVE, TransferDiagnosis::PackageMismatch);
     let parent = archive.parent().context("pasta do download ausente")?;
-    let mut attempt = 0;
-    loop {
-        // Publish only verified bytes, never truncate an existing destination.
-        let temporary = Builder::new().prefix(".cl2-download-").suffix(".tmp").tempfile_in(parent)?;
-        match transfer_attempt(client, c, temporary.path(), cancel, download_kib_per_second, notify).await {
-            Ok(()) => {
-                ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
-                temporary.persist_noclobber(archive).map_err(|error| error.error)
-                    .context("não consegui publicar o pacote verificado")?;
-                return Ok(());
-            }
-            Err(error) => {
-                drop(temporary);
-                if cancel.load(Ordering::Relaxed) || attempt >= 2 || !retryable_transfer(&error) {
-                    return Err(error);
-                }
-                let wait = Duration::from_secs(1 << attempt);
-                attempt += 1;
-                notify(0.0, format!("Download interrompido. Nova tentativa {}/3 em {} s…", attempt + 1, wait.as_secs()));
-                until_cancel(tokio::time::sleep(wait), cancel).await?;
-            }
-        }
-    }
+    // Exportação avulsa não tem uma biblioteca estável. Compartilha a mesma
+    // validação/retry, mas não deixa parciais na pasta escolhida pelo usuário.
+    let cache = Builder::new().prefix(".cl2-transfer-").tempdir_in(parent)?;
+    resume::transfer(client, c, cache.path(), archive, cancel, download_kib_per_second, notify).await
 }
 
 fn retryable_transfer(error: &anyhow::Error) -> bool {
@@ -1086,76 +1072,6 @@ fn retryable_transfer(error: &anyhow::Error) -> bool {
         error.is_timeout() || error.is_connect() || error.is_body() || error.is_decode()
             || error.status().is_some_and(|status| matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504))
     })
-}
-
-async fn transfer_attempt(
-    client: &Client, c: &Candidate, archive: &Path, cancel: &AtomicBool,
-    download_kib_per_second: u64, notify: &mut impl FnMut(f32, String),
-) -> Result<()> {
-    use tokio::io::{AsyncWriteExt, BufWriter};
-    ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
-    let free = fs2::available_space(archive.parent().context("pasta do download ausente")?)?;
-    ensure!(free > c.size + 96 * 1024 * 1024, TransferDiagnosis::Storage);
-    let mut resp = until_cancel(client.get(c.url.clone()).send(), cancel).await??;
-    let status = resp.status();
-    let headers = resp.headers();
-    if status.as_u16() == 429 || (status.as_u16() == 403 &&
-        (headers.get("x-ratelimit-remaining").is_some_and(|v| v == "0") ||
-            headers.contains_key("retry-after"))) {
-        bail!(TransferDiagnosis::RateLimited);
-    }
-    resp = resp.error_for_status()?;
-    ensure!(resp.status() == reqwest::StatusCode::OK, TransferDiagnosis::PackageMismatch);
-    if let Some(n) = resp.content_length() {
-        ensure!(n == c.size, TransferDiagnosis::PackageMismatch);
-    }
-    let mut out = BufWriter::with_capacity(128 * 1024, tokio::fs::File::create(archive).await?);
-    let received: Result<()> = async {
-        let mut sha = Sha256::new();
-        let mut written = 0u64;
-        let mut last = Instant::now();
-        let mut last_sample = last;
-        let mut sampled_bytes = 0;
-        let mut speed: Option<f64> = None;
-        let mut pacer = DownloadPacer::new(download_kib_per_second);
-        loop {
-            ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
-            let Some(chunk) = until_cancel(resp.chunk(), cancel).await?? else {
-                break;
-            };
-            written += chunk.len() as u64;
-            ensure!(written <= c.size, TransferDiagnosis::PackageMismatch);
-            pacer.pace(chunk.len(), cancel).await?;
-            out.write_all(&chunk).await?;
-            sha.update(&chunk);
-            let now = Instant::now();
-            let span = now.duration_since(last_sample);
-            if span >= Duration::from_millis(700) {
-                let sample = (written - sampled_bytes) as f64 / span.as_secs_f64();
-                speed = Some(speed.map_or(sample, |previous| 0.65 * previous + 0.35 * sample));
-                sampled_bytes = written;
-                last_sample = now;
-            }
-            if now.duration_since(last) >= Duration::from_millis(150) {
-                notify(
-                    (written as f32 / c.size as f32) * 0.72,
-                    transfer_status(written, c.size, speed),
-                );
-                last = now;
-            }
-        }
-        ensure!(written == c.size, TransferDiagnosis::PackageMismatch);
-        notify(0.725, "Validando o SHA-256 do pacote…".into());
-        ensure!(hex::encode(sha.finalize()) == c.sha256, TransferDiagnosis::PackageCorrupt);
-        Ok(())
-    }.await;
-    // Drain in-flight filesystem work even on failure/cancellation so Windows
-    // staging cleanup never races a still-open Tokio filesystem worker.
-    let flushed = out.flush().await;
-    flushed?;
-    received?;
-    out.get_ref().sync_all().await?;
-    Ok(())
 }
 
 fn copy_cancel(
@@ -1608,7 +1524,8 @@ pub fn prepare(
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        runtime.block_on(transfer(client, c, archive, cancel, download_kib_per_second, notify))
+        runtime.block_on(resume::transfer(client, c, &root.join("downloads"), archive,
+            cancel, download_kib_per_second, notify))
     })
 }
 
@@ -2070,7 +1987,7 @@ printf '%s\n' "$WINEPREFIX" "$PWD" "$@" > compat-proof.txt
         bundle.into_inner().unwrap().finish().unwrap()
     }
 
-    fn build_zip() -> Vec<u8> {
+    pub(super) fn build_zip() -> Vec<u8> {
         let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for name in [
             "CostaLivre2.exe",
@@ -2082,7 +1999,7 @@ printf '%s\n' "$WINEPREFIX" "$PWD" "$@" > compat-proof.txt
         }
         zip.finish().unwrap().into_inner()
     }
-    fn serve_zip(
+    pub(super) fn serve_zip(
         bytes: Vec<u8>,
         asset_id: u64,
         tag: &str,
@@ -2314,12 +2231,14 @@ printf '%s\n' "$WINEPREFIX" "$PWD" "$@" > compat-proof.txt
 
     #[test]
     fn install_space_shows_package_plus_staging_and_checks_minimum() {
-        let space = InstallSpace { download: 14, expanded: Some(24), available: Some(INSTALL_RESERVE + 15) };
+        let space = InstallSpace { download: 14, cached: 0, expanded: Some(24), available: Some(INSTALL_RESERVE + 29) };
         assert!(space.can_confirm()); // estimate alone may be biased by unverified ZIP metadata
-        assert_eq!(space.required(), INSTALL_RESERVE + 38);
-        assert!(!InstallSpace { available: Some(INSTALL_RESERVE + 14), ..space }.can_confirm());
+        assert_eq!(space.required(), INSTALL_RESERVE + 52);
+        assert!(!InstallSpace { available: Some(INSTALL_RESERVE + 28), ..space }.can_confirm());
         assert!(InstallSpace { available: None, ..space }.can_confirm());
-        assert_eq!(InstallSpace { expanded: None, ..space }.required(), INSTALL_RESERVE + 14);
+        assert_eq!(InstallSpace { expanded: None, ..space }.required(), INSTALL_RESERVE + 28);
+        assert_eq!(InstallSpace { cached: 10, ..space }.required(), INSTALL_RESERVE + 42);
+        assert!(InstallSpace { cached: 14, available: Some(INSTALL_RESERVE + 15), ..space }.can_confirm());
     }
 
     #[test]

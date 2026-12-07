@@ -7,7 +7,7 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 - Abas **Início**, **Novidades**, **Amigos**, **Downloads**, **Configurações** e **Reportar bug**.
 - Consulta o jogo e o launcher ao abrir, exceto no modo offline. Enquanto a janela está aberta, o catálogo do jogo é revisto periodicamente. O botão **Buscar update** faz uma consulta manual.
 - Instala, atualiza e abre o mesmo ZIP Windows do jogo nos dois sistemas. No Linux, o launcher continua nativo e abre o jogo via Proton (com `umu-run`) ou Wine. Atualização automática é opcional; a primeira instalação sempre exige clicar em **Instalar**. Uma versão mais antiga só entra por ação explícita de voltar.
-- Mostra progresso, cancela transferências, pode reinstalar a release disponível e volta para a instalação anterior. Baixa o pacote completo, não usa atualizações diferenciais e não retoma um download interrompido.
+- Mostra progresso, cancela transferências, pode reinstalar a release disponível e volta para a instalação anterior. Retoma downloads interrompidos do mesmo pacote, inclusive após reabrir o launcher; não usa atualizações diferenciais.
 - Instala em `%LOCALAPPDATA%\CostaLivre2Launcher` no Windows e `$XDG_DATA_HOME/costa-livre-2-launcher` no Linux (normalmente `~/.local/share/costa-livre-2-launcher`). Cada instalação usa uma pasta diferente e só se torna ativa depois da verificação e extração. Não move nem altera os saves do Unity, nem apaga as versões anteriores automaticamente.
 - **Amigos** mostra a lista e a presença reais do Unity Friends usando uma build compatível do jogo. A V1 atualiza o jogo, não o próprio launcher.
 
@@ -16,7 +16,7 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 - Em **Novidades**, o Radar do Patch mostra o tamanho do pacote para seu sistema e as notas da release oficial. Para categorizar as mudanças, use cabeçalhos Markdown `## Cidades` e `## Missões` com listas. Quando elas não aparecem nas notas, o Radar informa que não há detalhes, sem presumir que nada mudou.
 - Em **Configurações**, o **Modo leve** solicita uma janela de 960 × 540 ao abrir o jogo, sem escrever nos saves. Ajustes internos de gráficos dependem de uma build do jogo compatível com a opção do launcher.
 - Após uma falha detectada ao abrir (ou um encerramento com código de erro), **Recuperar** abre Downloads se houver versão anterior. A restauração exige confirmação, copia o progresso transacional conhecido (incluindo o diário de contratos) e pausa o auto-update. Estado legado que só existe no registro/PlayerPrefs do sistema, credenciais e dados em nuvem não são copiados. A versão anterior pode não ler saves mais novos; não há restauração automática.
-- Opcionalmente, baixe a atualização em segundo plano enquanto joga a versão instalada. O pacote é validado e preparado em uma pasta separada; a troca só ocorre quando o jogo fecha. Fechar o launcher cancela a transferência. Escolha entre sem limite, 2, 5 ou 10 MiB/s antes de iniciar o download.
+- Opcionalmente, baixe a atualização em segundo plano enquanto joga a versão instalada. O pacote é validado e preparado em uma pasta separada; a troca só ocorre quando o jogo fecha. Fechar o launcher cancela a operação com segurança e preserva o parcial para uma nova tentativa. Escolha entre sem limite, 2, 5 ou 10 MiB/s antes de iniciar o download.
 
 ## Temas, controle, alertas e suporte
 
@@ -164,3 +164,12 @@ Para comparar a mesma cena, use uma build compatível, em sessão solo e resolu�
 ### Instalar e reparar
 
 O botão de instalação mantém o lugar enquanto baixa, verifica e instala. A confirmação mostra o download anunciado, a estimativa de espaço expandido quando disponível e a folga no disco; nunca trata uma estimativa como prova de espaço suficiente. Se os arquivos já conferem, o reparo evita o download; se algum precisa ser reposto, autentica o ZIP oficial e substitui só o que está danificado. Os releases atuais não oferecem hashes assinados de arquivos avulsos; quando há dano o ZIP ainda precisa ser baixado.
+
+### Retomada segura do pacote
+
+- `downloads/package.partial` e `downloads/package.json`, dentro da biblioteca, são staging separado das versões instaladas. O cache é limitado a **um pacote**, de até 2 GiB, vinculado à tag, asset, origem exata, formato, tamanho, publicação e SHA-256 esperados. Trocar de pacote invalida somente esse staging, nunca a instalação ou os saves.
+- Cancelar, fechar, perder a conexão ou falhar na extração/ativação preserva os bytes já escritos. Para continuar, inicie novamente a mesma instalação/atualização/reparação após consultar o catálogo. Um pacote completo também pode ser reutilizado; permanece no cache até selecionar outro pacote. Exportações avulsas de `.cl2bundle` usam staging temporário e não conservam parciais após encerrar a operação.
+- A retomada usa `Range` e `If-Range` com ETag forte ou Last-Modified quando disponíveis. Só aceita `206` com offset e tamanho total corretos. Um `200` reinicia o arquivo, sem concatenar; um `416` coerente reinicia de forma limitada. Respostas incompatíveis e SHA-256 incorreto invalidam os bytes do cache. Erros de rede têm no máximo três tentativas; rate limit não é contornado.
+- Antes de extrair, o launcher verifica o **SHA-256 de todos os bytes**, inclusive os recuperados do disco, em uma cópia publicada sem sobrescrever arquivos. Assinatura configurada e restrições de origem/redirecionamento continuam obrigatórias. Metadados locais não substituem a autenticação da release.
+- Velocidade e ETA contam apenas os bytes transferidos nesta tentativa; o progresso inclui o prefixo retomado. O orçamento considera os bytes ainda ausentes, uma cópia verificada do pacote, expansão e reserva de disco. Falta de espaço ou permissão mantém a versão ativa e o parcial recuperável.
+- Windows x64 e Linux x64 continuam usando o ZIP Windows, com Proton/umu ou Wine no Linux; reparo/rollback de TAR.GZ Linux legado continuam disponíveis.
