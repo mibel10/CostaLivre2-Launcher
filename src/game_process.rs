@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
+    fs, io::Read,
     path::{Path, PathBuf},
 };
 
@@ -49,11 +49,16 @@ fn marker(root: &Path) -> Result<Option<ManagedGame>> {
     if !meta.is_file() || meta.len() > 8192 {
         return Ok(None);
     }
-    let contents = match fs::read(&path) {
-        Ok(contents) => contents,
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).context("não consegui ler o registro de execução"),
     };
+    // The file may grow after the metadata check; never read it without a cap.
+    let mut contents = Vec::new();
+    file.take(8193).read_to_end(&mut contents)
+        .context("não consegui ler o registro de execução")?;
+    if contents.len() > 8192 { return Ok(None); }
     let Ok(game) = serde_json::from_slice::<ManagedGame>(&contents) else {
         // The profile lease remains authoritative for current Unity builds.
         // This auxiliary marker is only a restart hint for legacy builds.
@@ -142,8 +147,11 @@ fn executable_for(pid: u32) -> Result<Option<PathBuf>> {
             size: *mut u32,
         ) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
     }
-    let process = unsafe { OpenProcess(0x1000, 0, pid) }; // PROCESS_QUERY_LIMITED_INFORMATION
+    // Query access alone also succeeds for an exited process with an open handle.
+    // SYNCHRONIZE lets us reject its signaled kernel object without blocking.
+    let process = unsafe { OpenProcess(0x1000 | 0x00100000, 0, pid) };
     if process.is_null() {
         let error = std::io::Error::last_os_error();
         // A recycled PID can belong to a protected unrelated process. This
@@ -153,6 +161,16 @@ fn executable_for(pid: u32) -> Result<Option<PathBuf>> {
             Ok(None)
         } else {
             Err(error).context("não consegui consultar a instância anterior")
+        };
+    }
+    let wait = unsafe { WaitForSingleObject(process, 0) };
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+    if wait != WAIT_TIMEOUT {
+        let error = std::io::Error::last_os_error();
+        unsafe { CloseHandle(process) };
+        return if wait == WAIT_OBJECT_0 { Ok(None) } else {
+            Err(error).context("não consegui verificar se o processo já encerrou")
         };
     }
     let mut data = vec![0u16; 32768];
@@ -242,5 +260,45 @@ mod tests {
         assert!(!running(root.path()).unwrap());
         clear(root.path(), child.id());
         assert!(!root.path().join(MARKER).exists());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn current_process_is_still_identified() {
+        let path = executable_for(std::process::id()).unwrap().unwrap();
+        assert!(same_path(&path, &std::env::current_exe().unwrap()));
+    }
+
+    #[test]
+    fn exited_process_with_an_open_handle_is_not_running() {
+        let command = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/cmd.exe");
+        let mut child = std::process::Command::new(command)
+            .args(["/D", "/C", "exit", "0"])
+            .spawn().unwrap();
+        child.wait().unwrap();
+        // Child still owns a process handle, so Windows can still answer an
+        // image-path query even though the process has already terminated.
+        assert!(executable_for(child.id()).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_or_oversized_restart_hints_are_ignored() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("versions")).unwrap();
+        assert!(!running(root.path()).unwrap());
+        for bytes in [b"{partial".to_vec(), vec![b' '; 8193], br#"{"pid":0,"executable":"elsewhere"}"#.to_vec()] {
+            fs::write(root.path().join(MARKER), bytes).unwrap();
+            assert!(!running(root.path()).unwrap());
+        }
     }
 }
