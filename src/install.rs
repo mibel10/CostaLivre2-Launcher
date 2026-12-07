@@ -398,9 +398,19 @@ fn read_marker(root: &Path, p: &Path) -> Option<Installed> {
     if !meta.is_file() || meta.len() > 16384 {
         return None;
     }
-    let v: Installed = serde_json::from_slice(&fs::read(p).ok()?).ok()?;
+    let bytes = read_bounded(File::open(p).ok()?, 16384).ok()?;
+    let v: Installed = serde_json::from_slice(&bytes).ok()?;
     executable_path(root, &v).ok()?;
     Some(v)
+}
+
+fn read_bounded(reader: impl Read, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "registro acima do limite"));
+    }
+    Ok(bytes)
 }
 
 pub fn executable_path(root: &Path, v: &Installed) -> Result<PathBuf> {
@@ -776,7 +786,7 @@ fn check_uninstall_inventory(payload: &Path) -> Result<()> {
     let index = payload.join(INVENTORY);
     let meta = fs::symlink_metadata(&index)?;
     ensure!(meta.is_file() && !redirected(&meta) && meta.len() <= MAX_INVENTORY_BYTES, "inventário inválido");
-    let data = fs::read(&index)?;
+    let data = read_bounded(File::open(&index)?, MAX_INVENTORY_BYTES)?;
     let entries: Vec<InventoryEntry> = serde_json::from_slice(&data)?;
     ensure!(!entries.is_empty() && entries.len() <= MAX_FILES, "inventário vazio ou inválido");
     let mut files = std::collections::HashSet::new();
@@ -915,12 +925,7 @@ fn verify_inventory(root: &Path, version: &Installed, full: bool) -> Result<()> 
     let payload = root.join("versions").join(&version.directory);
     let list = File::open(payload.join(INVENTORY))
         .context("não consegui ler o inventário; use Reparar")?;
-    let mut data = Vec::new();
-    list.take(MAX_INVENTORY_BYTES + 1).read_to_end(&mut data)?;
-    ensure!(
-        data.len() as u64 <= MAX_INVENTORY_BYTES,
-        "inventário inválido; use Reparar"
-    );
+    let data = read_bounded(list, MAX_INVENTORY_BYTES).context("inventário inválido; use Reparar")?;
     let inventory: Vec<InventoryEntry> =
         serde_json::from_slice(&data).context("inventário inválido; use Reparar")?;
     ensure!(
@@ -1048,8 +1053,48 @@ pub(crate) async fn transfer(
     notify: &mut impl FnMut(f32, String),
 ) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
-    let free = fs2::available_space(archive.parent().context("pasta do download ausente")?)?;
     ensure!(c.size > 0 && c.size <= MAX_ARCHIVE, TransferDiagnosis::PackageMismatch);
+    let parent = archive.parent().context("pasta do download ausente")?;
+    let mut attempt = 0;
+    loop {
+        // Publish only verified bytes, never truncate an existing destination.
+        let temporary = Builder::new().prefix(".cl2-download-").suffix(".tmp").tempfile_in(parent)?;
+        match transfer_attempt(client, c, temporary.path(), cancel, download_kib_per_second, notify).await {
+            Ok(()) => {
+                ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
+                temporary.persist_noclobber(archive).map_err(|error| error.error)
+                    .context("não consegui publicar o pacote verificado")?;
+                return Ok(());
+            }
+            Err(error) => {
+                drop(temporary);
+                if cancel.load(Ordering::Relaxed) || attempt >= 2 || !retryable_transfer(&error) {
+                    return Err(error);
+                }
+                let wait = Duration::from_secs(1 << attempt);
+                attempt += 1;
+                notify(0.0, format!("Download interrompido. Nova tentativa {}/3 em {} s…", attempt + 1, wait.as_secs()));
+                until_cancel(tokio::time::sleep(wait), cancel).await?;
+            }
+        }
+    }
+}
+
+fn retryable_transfer(error: &anyhow::Error) -> bool {
+    error.chain().filter_map(|cause| cause.downcast_ref::<reqwest::Error>()).any(|error| {
+        // Response::chunk also classifies an interrupted raw body as Decode.
+        error.is_timeout() || error.is_connect() || error.is_body() || error.is_decode()
+            || error.status().is_some_and(|status| matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504))
+    })
+}
+
+async fn transfer_attempt(
+    client: &Client, c: &Candidate, archive: &Path, cancel: &AtomicBool,
+    download_kib_per_second: u64, notify: &mut impl FnMut(f32, String),
+) -> Result<()> {
+    use tokio::io::{AsyncWriteExt, BufWriter};
+    ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
+    let free = fs2::available_space(archive.parent().context("pasta do download ausente")?)?;
     ensure!(free > c.size + 96 * 1024 * 1024, TransferDiagnosis::Storage);
     let mut resp = until_cancel(client.get(c.url.clone()).send(), cancel).await??;
     let status = resp.status();
@@ -1064,44 +1109,52 @@ pub(crate) async fn transfer(
     if let Some(n) = resp.content_length() {
         ensure!(n == c.size, TransferDiagnosis::PackageMismatch);
     }
-    let mut out = File::create(archive)?;
-    let mut sha = Sha256::new();
-    let mut written = 0u64;
-    let mut last = Instant::now();
-    let mut last_sample = last;
-    let mut sampled_bytes = 0;
-    let mut speed: Option<f64> = None;
-    let mut pacer = DownloadPacer::new(download_kib_per_second);
-    loop {
-        ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
-        let Some(chunk) = until_cancel(resp.chunk(), cancel).await?? else {
-            break;
-        };
-        written += chunk.len() as u64;
-        ensure!(written <= c.size, TransferDiagnosis::PackageMismatch);
-        pacer.pace(chunk.len(), cancel).await?;
-        out.write_all(&chunk)?;
-        sha.update(&chunk);
-        let now = Instant::now();
-        let span = now.duration_since(last_sample);
-        if span >= Duration::from_millis(700) {
-            let sample = (written - sampled_bytes) as f64 / span.as_secs_f64();
-            speed = Some(speed.map_or(sample, |previous| 0.65 * previous + 0.35 * sample));
-            sampled_bytes = written;
-            last_sample = now;
+    let mut out = BufWriter::with_capacity(128 * 1024, tokio::fs::File::create(archive).await?);
+    let received: Result<()> = async {
+        let mut sha = Sha256::new();
+        let mut written = 0u64;
+        let mut last = Instant::now();
+        let mut last_sample = last;
+        let mut sampled_bytes = 0;
+        let mut speed: Option<f64> = None;
+        let mut pacer = DownloadPacer::new(download_kib_per_second);
+        loop {
+            ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
+            let Some(chunk) = until_cancel(resp.chunk(), cancel).await?? else {
+                break;
+            };
+            written += chunk.len() as u64;
+            ensure!(written <= c.size, TransferDiagnosis::PackageMismatch);
+            pacer.pace(chunk.len(), cancel).await?;
+            out.write_all(&chunk).await?;
+            sha.update(&chunk);
+            let now = Instant::now();
+            let span = now.duration_since(last_sample);
+            if span >= Duration::from_millis(700) {
+                let sample = (written - sampled_bytes) as f64 / span.as_secs_f64();
+                speed = Some(speed.map_or(sample, |previous| 0.65 * previous + 0.35 * sample));
+                sampled_bytes = written;
+                last_sample = now;
+            }
+            if now.duration_since(last) >= Duration::from_millis(150) {
+                notify(
+                    (written as f32 / c.size as f32) * 0.72,
+                    transfer_status(written, c.size, speed),
+                );
+                last = now;
+            }
         }
-        if now.duration_since(last) >= Duration::from_millis(150) {
-            notify(
-                (written as f32 / c.size as f32) * 0.72,
-                transfer_status(written, c.size, speed),
-            );
-            last = now;
-        }
-    }
-    ensure!(written == c.size, TransferDiagnosis::PackageMismatch);
-    notify(0.725, "Validando o SHA-256 do pacote…".into());
-    ensure!(hex::encode(sha.finalize()) == c.sha256, TransferDiagnosis::PackageCorrupt);
-    out.sync_all()?;
+        ensure!(written == c.size, TransferDiagnosis::PackageMismatch);
+        notify(0.725, "Validando o SHA-256 do pacote…".into());
+        ensure!(hex::encode(sha.finalize()) == c.sha256, TransferDiagnosis::PackageCorrupt);
+        Ok(())
+    }.await;
+    // Drain in-flight filesystem work even on failure/cancellation so Windows
+    // staging cleanup never races a still-open Tokio filesystem worker.
+    let flushed = out.flush().await;
+    flushed?;
+    received?;
+    out.get_ref().sync_all().await?;
     Ok(())
 }
 
@@ -1342,9 +1395,7 @@ fn repair_target(payload: &Path, relative: &Path, make: bool) -> Result<Option<P
 fn read_inventory(payload: &Path) -> Result<Vec<InventoryEntry>> {
     let list_path = repair_target(payload, Path::new(INVENTORY), false)?.context("inventário ausente")?;
     let list = File::open(list_path)?;
-    let mut data = Vec::new();
-    list.take(MAX_INVENTORY_BYTES + 1).read_to_end(&mut data)?;
-    ensure!(data.len() as u64 <= MAX_INVENTORY_BYTES, "inventário inválido");
+    let data = read_bounded(list, MAX_INVENTORY_BYTES).context("inventário inválido")?;
     let inventory: Vec<InventoryEntry> = serde_json::from_slice(&data)?;
     ensure!(!inventory.is_empty() && inventory.len() <= MAX_FILES, "inventário inválido");
     Ok(inventory)
@@ -2036,6 +2087,23 @@ printf '%s\n' "$WINEPREFIX" "$PWD" "$@" > compat-proof.txt
         asset_id: u64,
         tag: &str,
     ) -> (Candidate, std::thread::JoinHandle<()>) {
+        serve_zip_attempts(bytes, asset_id, tag, vec![(200, usize::MAX)])
+    }
+
+    #[test]
+    fn bounded_metadata_read_stops_a_growing_or_endless_input() {
+        assert_eq!(read_bounded(&b"abc"[..], 3).unwrap(), b"abc");
+        assert_eq!(read_bounded(&b""[..], 0).unwrap(), b"");
+        let mut consumed = 0;
+        let endless = test_reader(std::io::repeat(b'x'), &mut consumed);
+        let error = read_bounded(endless, 3).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(consumed, 4);
+    }
+
+    fn serve_zip_attempts(
+        bytes: Vec<u8>, asset_id: u64, tag: &str, attempts: Vec<(u16, usize)>,
+    ) -> (Candidate, std::thread::JoinHandle<()>) {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/game.zip", listener.local_addr().unwrap())
@@ -2051,16 +2119,94 @@ printf '%s\n' "$WINEPREFIX" "$PWD" "$@" > compat-proof.txt
             published: "2026-12-04".into(),
         };
         let worker = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.read(&mut [0; 2048]);
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                bytes.len()
-            );
-            let _ = stream.write_all(&bytes);
+            for (status, limit) in attempts {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let _ = stream.read(&mut [0; 2048]);
+                let _ = write!(stream,
+                    "HTTP/1.1 {status} Test Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    if status == 200 { bytes.len() } else { 0 });
+                if status == 200 {
+                    let _ = stream.write_all(&bytes[..bytes.len().min(limit)]);
+                }
+            }
         });
         (candidate, worker)
+    }
+
+    #[test]
+    fn transient_download_failures_retry_without_publishing_partial_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let client = Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+        let cancel = AtomicBool::new(false);
+        for attempts in [vec![(503, 0), (200, usize::MAX)], vec![(200, 8), (200, usize::MAX)]] {
+            let (candidate, server) = serve_zip_attempts(build_zip(), 301, "retry", attempts);
+            let archive = root.path().join("verified.package");
+            let mut verified = false;
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(transfer(&client, &candidate, &archive, &cancel, 0, &mut |progress, _| {
+                assert!(!archive.exists(), "unverified download was published");
+                verified |= progress >= 0.725;
+            })).unwrap();
+            server.join().unwrap();
+            assert!(verified);
+            assert_eq!(hex::encode(Sha256::digest(fs::read(&archive).unwrap())), candidate.sha256);
+            fs::remove_file(archive).unwrap();
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn download_retry_wait_is_cancellable_and_preserves_existing_files() {
+        let root = tempfile::tempdir().unwrap();
+        let client = Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let cancel = AtomicBool::new(false);
+        let archive = root.path().join("existing.package");
+        fs::write(&archive, b"preserve").unwrap();
+        let (candidate, server) = serve_zip(build_zip(), 302, "existing");
+        assert!(runtime.block_on(transfer(&client, &candidate, &archive, &cancel, 0, &mut |_, _| {})).is_err());
+        server.join().unwrap();
+        assert_eq!(fs::read(&archive).unwrap(), b"preserve");
+
+        let (candidate, server) = serve_zip_attempts(build_zip(), 303, "cancel-retry", vec![(503, 0)]);
+        assert!(runtime.block_on(transfer(&client, &candidate, &archive, &cancel, 0, &mut |_, status| {
+            if status.contains("tentativa") { cancel.store(true, Ordering::Relaxed); }
+        })).is_err());
+        server.join().unwrap();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(fs::read(&archive).unwrap(), b"preserve");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn retries_are_bounded_and_never_bypass_rate_limits_or_integrity_failures() {
+        let root = tempfile::tempdir().unwrap();
+        let client = Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let cancel = AtomicBool::new(false);
+        let archive = root.path().join("verified.package");
+        let (candidate, server) = serve_zip_attempts(build_zip(), 304, "exhausted", vec![(503, 0); 3]);
+        let mut retries = 0;
+        assert!(runtime.block_on(transfer(&client, &candidate, &archive, &cancel, 0, &mut |_, status| {
+            retries += usize::from(status.contains("tentativa"));
+        })).is_err());
+        server.join().unwrap();
+        assert_eq!(retries, 2);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+
+        for status in [429, 403, 404, 200] {
+            let (mut candidate, server) = serve_zip_attempts(build_zip(), 305, "no-retry", vec![(status, usize::MAX)]);
+            if status == 200 { candidate.sha256 = "00".repeat(32); }
+            let mut retried = false;
+            assert!(runtime.block_on(transfer(&client, &candidate, &archive, &cancel, 0, &mut |_, status| {
+                retried |= status.contains("tentativa");
+            })).is_err());
+            server.join().unwrap();
+            assert!(!retried);
+            assert!(!archive.exists());
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        }
     }
 
     #[test]
