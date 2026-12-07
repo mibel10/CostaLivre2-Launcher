@@ -517,7 +517,7 @@ pub fn toggle_desktop() -> Result<&'static str> {
                 }
             }
             let desktop = format!(
-                "[Desktop Entry]\nType=Application\nName=Costa Livre 2 Launcher\nIcon=costalivre2-launcher\nCategories=Game;\nTerminal=false\nExec=\"{exec}\"\n"
+                "[Desktop Entry]\nType=Application\nName=Costa Livre 2 Launcher\nIcon=costalivre2-launcher\nCategories=Game;\nTerminal=false\nExec=\"{exec}\" %u\nMimeType=x-scheme-handler/costalivre2;\n"
             );
             put(&menu, desktop.as_bytes())?;
             Ok(())

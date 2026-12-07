@@ -95,12 +95,18 @@ fn native_views_render_and_route_actions() {
     slint::platform::update_timers_and_animations();
     render(&window, 1120, 740, "00-abertura");
     click(&ui, 120.0, 290.0);
-    assert_eq!(
-        launched.get(),
-        0,
-        "dismissing splash must not install the game"
-    );
-    assert!(!ui.get_splash_visible());
+    assert_eq!(launched.get(), 1, "the opening artwork must not intercept the primary action");
+    assert!(ui.get_splash_visible(), "the decorative opening does not own mouse input");
+    ui.set_splash_visible(false);
+    ui.set_launcher_light(true);
+    assert!(ui.get_launcher_light());
+    ui.set_launcher_light(false);
+    ui.set_sound_volume(75);
+    ui.invoke_step_sound_volume();
+    assert_eq!(ui.get_sound_volume(), 100);
+    ui.invoke_step_sound_volume();
+    assert_eq!(ui.get_sound_volume(), 0);
+    launched.set(0);
     ui.set_reduce_motion(true);
     slint::platform::update_timers_and_animations();
 
@@ -411,8 +417,13 @@ fn native_views_render_and_route_actions() {
         w.set_install_open(false);
     });
     assert_eq!(requested.get(), 0, "showing the offer cannot start a download");
+    render(&window, 1120, 740, "20-oferta-instalar-carregando");
+    click(&ui, 660.0, 520.0);
+    assert_eq!(requested.get(), 0, "confirmation waits for storage info");
+    ui.set_install_space_text("Jogo instalado: ~0.27 GiB · Temporário: ~0.62 GiB\nLivre na unidade: 15.00 GiB".into());
+    ui.set_install_can_confirm(true);
     render(&window, 1120, 740, "20-oferta-instalar");
-    click(&ui, 660.0, 485.0);
+    click(&ui, 660.0, 520.0);
     assert_eq!(requested.get(), 1);
     assert!(!ui.get_install_open());
     ui.set_toast_text("Instalação concluída. Pronto para jogar.".into());

@@ -35,6 +35,9 @@ Source: "..\target\release\costa-livre-launcher.exe"; DestDir: "{app}"; DestName
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Registry]
+Root: HKCU; Subkey: "Software\Classes\costalivre2"; ValueType: string; ValueData: "URL:Costa Livre 2"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\costalivre2"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\costalivre2\shell\open\command"; ValueType: string; ValueData: """{app}\CostaLivre2-Launcher.exe"" ""%1"""
 Root: HKCU; Subkey: "Software\CostaLivre2\Launcher"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletekeyifempty uninsdeletevalue
 
 [Icons]

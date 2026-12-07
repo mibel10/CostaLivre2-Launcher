@@ -28,6 +28,7 @@ use std::{
 };
 
 mod low_profile;
+mod game_quality;
 mod launcher_sound;
 mod launcher_distribution;
 use launcher_distribution as distribution;
@@ -42,6 +43,8 @@ struct Preferences {
     invite_notifications: bool,
     #[serde(default)]
     city: u8,
+    #[serde(default)]
+    game_quality: i32,
     #[serde(default)]
     low_profile: bool,
     #[serde(default)]
@@ -63,11 +66,18 @@ struct Appearance {
     contrast: bool,
     opacity: i32,
     startup_sound: bool,
+    action_sounds: bool,
+    night_silence: bool,
+    sound_volume: u8,
+    light_launcher: bool,
     pins: [i32; 3],
 }
 impl Default for Appearance {
     fn default() -> Self {
-        Self { cover: 0, accent: 0, contrast: false, opacity: 100, startup_sound: false, pins: [-1; 3] }
+        Self {
+            cover: 0, accent: 0, contrast: false, opacity: 100, startup_sound: false,
+            action_sounds: true, night_silence: false, sound_volume: 35, light_launcher: false, pins: [-1; 3],
+        }
     }
 }
 fn pins(values: [i32; 3]) -> [i32; 3] {
@@ -87,6 +97,10 @@ fn set_appearance(ui: &Launcher, v: &Appearance) {
     ui.set_theme_contrast(v.contrast);
     ui.set_theme_opacity(v.opacity.clamp(80, 100));
     ui.set_startup_sound(v.startup_sound);
+    ui.set_action_sounds(v.action_sounds);
+    ui.set_night_silence(v.night_silence);
+    ui.set_sound_volume(i32::from(v.sound_volume.min(100)));
+    ui.set_launcher_light(v.light_launcher);
     let [a,b,c] = pins(v.pins);
     ui.set_nav_pin_1(a);
     ui.set_nav_pin_2(b);
@@ -158,6 +172,8 @@ struct Model {
     message: String,
     toast: Option<(String, bool, Instant)>,
     install_offer: Option<(u64, String, PathBuf)>,
+    install_offer_space: Option<install::InstallSpace>,
+    install_checked_intact: bool,
     progress: f32,
     child: Option<Child>,
     launched_at: Option<Instant>,
@@ -182,6 +198,8 @@ struct Model {
     install_retry_count: u8,
     install_retry_asset: Option<u64>,
     rollback_until: Option<(u64, Instant)>,
+    pending_room_link: Option<costa_livre_launcher::invite_link::Pending>,
+    room_link_notice: String,
     friends_loading: bool,
     friends_helper: bool,
     friends_cancel: Option<Arc<AtomicBool>>,
@@ -219,6 +237,8 @@ fn probe_game_profile(folder: &Path) -> Result<bool> {
 
 enum Notification {
     DiskProbe(PathBuf, u64, DisplayDisk, Option<Result<bool>>),
+    InstallSpace((u64, String, PathBuf), install::InstallSpace),
+    RepairIntact(Installed),
     ActivationDeferred(install::PreparedInstall),
     Checked { beta: bool, result: Result<ReleaseAvailability> },
     Progress(f32, String),
@@ -632,7 +652,9 @@ impl Model {
             return;
         }
         self.disk_probe_pending = true;
-        self.disk_probe_after = now + Duration::from_secs(2);
+        let low_activity = self.prefs.appearance.light_launcher && self.game_running()
+            && (self.startup_noted || self.game_external) && !self.process_verifying && self.prepared.is_none();
+        self.disk_probe_after = now + Duration::from_secs(if low_activity { 8 } else { 2 });
         let folder = self.folder.clone();
         let active = self.active.clone();
         let revision = self.process_probe_revision;
@@ -692,7 +714,17 @@ impl Model {
         let running = self.game_running();
         let can_background_update =
             running && has_game && self.busy == Busy::Idle && self.newer() && self.prefs.background_downloads;
-        let action = if self.busy == Busy::Restoring {
+        let stage = if downloading {
+            if committing || self.prepared.is_some() || self.progress >= 0.73 { 3 }
+            else if self.progress >= 0.725 { 2 } else { 1 }
+        } else { 0 };
+        let action = if downloading {
+            if self.prepared.is_some() && running { "Feche o jogo" }
+            else if committing || stage == 3 { "Instalando…" }
+            else if stage == 2 || self.progress == 0.0 && self.active_transfer.as_ref().is_some_and(|(op, _)| *op == Operation::Repair) {
+                "Verificando…"
+            } else { "Baixando…" }
+        } else if self.busy == Busy::Restoring {
             "Restaurando…"
         } else if self.launch_pending {
             "Abrindo…"
@@ -703,10 +735,6 @@ impl Model {
         } else if running && !can_background_update {
             if self.launched_at.is_some() && !self.startup_noted { "Iniciando…" }
             else { "Processo em execução" }
-        } else if committing {
-            "Consolidando…"
-        } else if downloading {
-            "Instalando…"
         } else if self.friends_helper {
             "Sincronizando…"
         } else if self.busy == Busy::Checking {
@@ -773,10 +801,25 @@ impl Model {
         ui.set_release_channel(if self.remote.is_some() {
             if self.available_beta { "Beta" } else { "Estável" }
         } else { "" }.into());
-        ui.set_transfer_stage(if downloading {
-            if committing || self.prepared.is_some() || self.progress >= 0.73 { 3 }
-            else if self.progress >= 0.725 { 2 } else { 1 }
-        } else { 0 });
+        ui.set_transfer_stage(stage);
+        if ui.get_install_open() {
+            let space = self.install_offer_space;
+            ui.set_install_can_confirm(space.is_some_and(install::InstallSpace::can_confirm));
+            let bytes = |n: u64| format!("{:.2} GiB", n as f64 / 1073741824.0);
+            ui.set_install_space_text(space.map_or_else(|| "Calculando espaço no disco e tamanho do pacote…".into(), |space| {
+                let expanded = space.expanded.map_or("não informado".into(), |size| format!("~{}", bytes(size)));
+                let need = if space.expanded.is_some() { format!("~{}", bytes(space.required())) }
+                    else { format!("mín. {} + jogo", bytes(space.required())) };
+                let free = space.available.map_or("indisponível".into(), bytes);
+                format!("Jogo instalado: {expanded} · Temporário (inclui download): {need}\nLivre na unidade: {free}")
+            }).into());
+            ui.set_install_space_warning(space.map_or(String::new(), |space| {
+                if !space.can_confirm() { "Sem espaço nem para baixar. Libere espaço ou mude a pasta em Manutenção.".into() }
+                else if space.expanded.is_some() && space.available.is_some_and(|free| free <= space.required()) {
+                    "A estimativa pode não caber. Libere espaço ou use outra unidade.".into()
+                } else { "".into() }
+            }).into());
+        }
         if let Some((label, warning, _)) = &self.toast {
             ui.set_toast_text(label.as_str().into());
             ui.set_toast_warning(*warning);
@@ -932,7 +975,38 @@ impl Model {
         });
     }
 
+    fn receive_room_link(&mut self, value: &str) {
+        use costa_livre_launcher::invite_link as link;
+        match link::Pending::parse(value, link::utc()).and_then(|p| { link::store(&self.anchor, &p)?; Ok(p) }) {
+            Ok(p) => { self.pending_room_link = Some(p); self.room_link_notice.clear(); }
+            Err(error) => self.room_link_notice = error.to_string(),
+        }
+    }
+
+    fn room_link_state(&self) -> (String, bool) {
+        use costa_livre_launcher::invite_link as link;
+        let Some(p) = &self.pending_room_link else {
+            return ("Cole um link de sala para preparar um convite.".into(), false);
+        };
+        if p.expires <= link::utc() { return ("O convite expirou. Peça um link novo.".into(), false); }
+        if self.prefs.offline { return ("Convite salvo. Volte ao modo online para entrar.".into(), false); }
+        if self.active.as_ref().is_none_or(|v| v.tag != p.tag) {
+            return (format!("Convite salvo para {}. Instale essa versão na aba Atualizações.", p.tag), false);
+        }
+        if self.game_running() { return ("O jogo já está aberto. Feche-o ou use Online → Amigos para entrar.".into(), false); }
+        if !self.active.as_ref().and_then(|v| install::executable_path(&self.folder, v).ok())
+            .is_some_and(|exe| link::game_supports(&exe)) {
+            return ("O convite continua salvo. A build instalada ainda não aceita links.".into(), false);
+        }
+        (format!("Convite para {}. A sala será validada pelo jogo.", p.tag),
+            !self.close_pending && !self.launch_pending && self.busy == Busy::Idle && !self.friends_helper)
+    }
+
     fn paint_friends(&self, ui: &Launcher) {
+        let (link_status, can_open) = self.room_link_state();
+        ui.set_pending_room_text(if self.room_link_notice.is_empty() { link_status } else { self.room_link_notice.clone() }.into());
+        ui.set_pending_room_ready(can_open);
+        ui.set_has_pending_room(self.pending_room_link.is_some());
         if self.painted_friends_revision.get() != Some(self.friends_revision) {
             let rows = self.friends.as_ref().map(|snapshot| &snapshot.friends);
             let live = self.friends.as_ref().is_some_and(|s| s.live) && !self.friends_stale;
@@ -944,10 +1018,12 @@ impl Model {
                     detail: if !live {
                         "Presença não confirmada".into()
                     } else if f.online {
-                        if f.state.is_empty() || f.state.eq_ignore_ascii_case("Online") {
-                            "Online agora".into()
+                        if f.state.eq_ignore_ascii_case("Menu") {
+                            "No menu".into()
+                        } else if f.state.is_empty() || f.state.eq_ignore_ascii_case("Online") {
+                            "Online · atividade indisponível".into()
                         } else {
-                            format!("Online agora · {}", f.state).into()
+                            f.state.clone().into()
                         }
                     } else {
                         "Offline · último acesso indisponível".into()
@@ -1039,6 +1115,22 @@ impl Model {
     }
 
     fn play(&mut self, tx: &mpsc::Sender<Notification>) {
+        self.play_request(tx, None);
+    }
+
+    fn play_invite(&mut self, tx: &mpsc::Sender<Notification>) {
+        if !self.room_link_state().1 { return; }
+        let Some(pending) = self.pending_room_link.clone() else { return; };
+        let Some(exe) = self.active.as_ref().and_then(|v| install::executable_path(&self.folder, v).ok()) else { return; };
+        if !costa_livre_launcher::invite_link::game_supports(&exe) {
+            self.room_link_notice = "Essa build não aceita links. O convite continua salvo; instale a build compatível.".into();
+            return;
+        }
+        self.room_link_notice.clear();
+        self.play_request(tx, Some(pending));
+    }
+
+    fn play_request(&mut self, tx: &mpsc::Sender<Notification>, room: Option<costa_livre_launcher::invite_link::Pending>) {
         if self.launch_pending || self.close_pending || self.game_running()
             || self.busy == Busy::Restoring
             || (self.busy == Busy::Downloading
@@ -1061,7 +1153,7 @@ impl Model {
         }
         let Some(version) = self.active.clone() else { return; };
         let folder = self.folder.clone();
-        let args = low_profile::LowProfile::from_enabled(self.prefs.low_profile).command_args();
+        let args = game_quality::Profile::from_index(self.prefs.game_quality).args(self.prefs.low_profile);
         let lock = Arc::clone(&self.launcher_lock);
         let tx = tx.clone();
         self.missing_runtime = None;
@@ -1082,7 +1174,18 @@ impl Model {
                     return Err(OlderSave(warning).into());
                 }
                 let observation = saves::begin_observation(&folder, &version).ok();
-                let child = install::launch_with_args(&folder, &version, args)?;
+                use costa_livre_launcher::invite_link as link;
+                let mut command_args = args.to_vec();
+                if link::valid_tag(&version.tag) {
+                    command_args.extend([link::RELEASE_FLAG, version.tag.as_str()]);
+                }
+                let expiry;
+                if let Some(ref pending) = room {
+                    anyhow::ensure!(pending.tag == version.tag && pending.expires > link::utc(), "Convite expirado ou incompatível.");
+                    expiry = pending.expires.to_string();
+                    command_args.extend([link::HANDOFF_FLAG, pending.code.as_str(), expiry.as_str()]);
+                }
+                let child = install::launch_with_args(&folder, &version, &command_args)?;
                 Ok((child, observation))
             })();
             let _ = tx.send(Notification::Launched(result));
@@ -1130,6 +1233,7 @@ impl Model {
                 return;
             }
         }
+        self.install_checked_intact = false;
         let repair_target = if repair { self.active.clone() } else { None };
         let candidate = if repair { None } else { self.remote.clone() };
         let Some(target) = repair_target.as_ref().map(|v| v.tag.as_str())
@@ -1152,11 +1256,22 @@ impl Model {
         let rate = self.prefs.download_rate.min(10240);
         std::thread::spawn(move || {
             let result = (|| -> Result<_> {
-                let candidate = if let Some(installed) = repair_target {
+                let mut repair_plan = None;
+                let candidate = if let Some(installed) = &repair_target {
                     let candidate = release::check_repair_asset(
                         &release::client()?, &installed.tag, installed.asset_id,
                         install::platform_for_executable(&installed.executable).context("formato do jogo instalado desconhecido")?,
                     )?;
+                    if let Some(estimate) = install::repair_estimate(&folder, installed, &candidate, &cancel) {
+                        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "reparo cancelado");
+                        if estimate.files == 0 {
+                            let _ = events.send(Notification::RepairIntact(installed.clone()));
+                            return Ok(None);
+                        }
+                        repair_plan = Some(format!("Reparo: {} arquivo(s), {:.2} MiB. A release exige baixar o pacote inteiro.",
+                            estimate.files, estimate.bytes as f64 / 1048576.0));
+                    }
+                    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "reparo cancelado");
                     if candidate.asset_id != installed.asset_id {
                         let _ = events.send(Notification::Progress(0.0,
                             format!("Reparando {} com o pacote oficial republicado.", installed.tag)));
@@ -1175,11 +1290,20 @@ impl Model {
                 };
                 reliability::begin_transfer(&folder, &candidate, operation)?;
                 let c = release::download_client()?;
+                if let Some(plan) = &repair_plan { let _ = events.send(Notification::Progress(0.0, plan.clone())); }
                 install::prepare(&folder, &c, &candidate, &cancel, rate, |p, s| {
-                    let _ = events.send(Notification::Progress(p, s));
-                })
+                    let status = match &repair_plan {
+                        Some(plan) if p < 0.725 => format!("{s} · {plan}"),
+                        _ => s,
+                    };
+                    let _ = events.send(Notification::Progress(p, status));
+                }).map(|staged| Some(if repair { staged.for_repair() } else { staged }))
             })();
-            let _ = events.send(Notification::Prepared(result));
+            match result {
+                Ok(Some(prepared)) => { let _ = events.send(Notification::Prepared(Ok(prepared))); }
+                Ok(None) => {}
+                Err(error) => { let _ = events.send(Notification::Prepared(Err(error))); }
+            }
         });
     }
 
@@ -1230,6 +1354,15 @@ impl Model {
 
     fn handle(&mut self, event: Notification, tx: &mpsc::Sender<Notification>) {
         match event {
+            Notification::InstallSpace(offer, space) => {
+                if self.install_offer.as_ref() == Some(&offer) {
+                    self.install_offer_space = Some(space);
+                }
+            }
+            Notification::RepairIntact(version) => {
+                self.install_checked_intact = true;
+                self.finish_install(Ok(version));
+            }
             Notification::DiskProbe(folder, revision, snapshot, profile) => {
                 self.disk_probe_pending = false;
                 if self.folder != folder || self.process_probe_revision != revision
@@ -1525,6 +1658,10 @@ impl Model {
                 self.launch_pending = false;
                 match result {
                     Ok((child, observation)) => {
+                        if !self.close_pending && self.prefs.appearance.action_sounds {
+                            launcher_sound::play(launcher_sound::Cue::Game,
+                                self.prefs.appearance.sound_volume, self.prefs.appearance.night_silence);
+                        }
                         self.save_observation = observation;
                         let record = self.active.as_ref().context("versão não selecionada")
                             .and_then(|version| install::executable_path(&self.folder, version))
@@ -1783,11 +1920,31 @@ impl Model {
         self.busy = Busy::Idle;
         match result {
             Ok(active) => {
-                self.message = format!("{} instalada. Bora jogar.", active.tag);
-                self.toast("Instalação concluída. Pronto para jogar.", false);
-                self.disk_snapshot = None;
-                self.refresh_disk_now();
+                if std::mem::take(&mut self.install_checked_intact) {
+                    self.message = format!("{} verificada. Nenhum arquivo precisou ser baixado.", active.tag);
+                    self.toast("Arquivos íntegros. Nenhum download necessário.", false);
+                } else {
+                    self.message = format!("{} instalada. Bora jogar.", active.tag);
+                    self.toast("Instalação concluída. Pronto para jogar.", false);
+                    if !self.close_pending && self.prefs.appearance.action_sounds {
+                        launcher_sound::play(launcher_sound::Cue::Installed,
+                            self.prefs.appearance.sound_volume, self.prefs.appearance.night_silence);
+                    }
+                }
+                let same = active_identity(self.active.as_ref()) == active_identity(Some(&active));
+                let has_previous = self.disk_snapshot.as_ref().is_some_and(|disk| disk.has_previous)
+                    || self.active.as_ref().is_some_and(|old| old.asset_id != active.asset_id
+                        && (old.tag != active.tag || install::platform_for_executable(&old.executable)
+                            != install::platform_for_executable(&active.executable)));
+                self.disk_snapshot = Some(DisplayDisk {
+                    active: active_identity(Some(&active)),
+                    valid: true, // The activation worker just verified this payload.
+                    runner: self.disk_snapshot.as_ref().filter(|_| same).and_then(|disk| disk.runner),
+                    alternate: self.disk_snapshot.as_ref().filter(|_| same).and_then(|disk| disk.alternate),
+                    has_previous,
+                });
                 self.active = Some(active);
+                self.refresh_disk_now();
                 self.republished_asset = None;
                 self.allow_older_once = None;
                 self.recovery = None;
@@ -1987,6 +2144,7 @@ impl Model {
             return true;
         }
         if !self.prefs.offline && self.install_offer.is_none() && !self.recovery_pending
+            && !(self.prefs.appearance.light_launcher && self.game_running())
             && self.busy == Busy::Idle && Instant::now() >= self.next_check {
             self.check(tx.clone());
             return true;
@@ -2051,13 +2209,48 @@ fn sync_preferences_controls(ui: &Launcher, persisted: &Preferences) {
     ui.set_auto_update(persisted.auto);
     ui.set_invite_notifications(persisted.invite_notifications);
     ui.set_low_profile(persisted.low_profile);
+    ui.set_game_quality(persisted.game_quality.clamp(0, 3));
     ui.set_reduce_motion(persisted.reduce_motion);
     ui.set_background_downloads(persisted.background_downloads);
     ui.set_download_rate(persisted.download_rate.min(10240) as i32);
 }
 
 fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notification>) {
-    ui.on_preview_startup_sound(launcher_sound::play);
+    {
+        let weak = ui.as_weak();
+        ui.on_preview_startup_sound(move || {
+            if let Some(w) = weak.upgrade() {
+                launcher_sound::play(launcher_sound::Cue::Startup,
+                    w.get_sound_volume().clamp(0, 100) as u8, w.get_night_silence());
+            }
+        });
+        let weak = ui.as_weak();
+        ui.on_preview_action_sound(move |installed| {
+            if let Some(w) = weak.upgrade() {
+                let cue = if installed { launcher_sound::Cue::Installed } else { launcher_sound::Cue::Game };
+                launcher_sound::play(cue, w.get_sound_volume().clamp(0, 100) as u8, w.get_night_silence());
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let m = Rc::clone(state);
+        ui.on_load_quality_previews(move || {
+            let Some(w) = weak.upgrade() else { return; };
+            let m = m.borrow();
+            let previews = m.active.as_ref()
+                .and_then(|installed| install::executable_path(&m.folder, installed).ok())
+                .and_then(|exe| {
+                    let profile = saves::profile_for_game(&m.folder, &exe).ok().flatten();
+                    game_quality::previews(&exe, profile.as_deref())
+                });
+            w.set_quality_previews_available(previews.is_some());
+            let [low, balanced, quality] = previews.unwrap_or_default();
+            w.set_quality_preview_low(low);
+            w.set_quality_preview_balanced(balanced);
+            w.set_quality_preview_high(quality);
+        });
+    }
     {
         use slint::winit_030::winit::{dpi::LogicalSize, window::Fullscreen};
         let weak = ui.as_weak();
@@ -2229,7 +2422,9 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                 let Some(w) = w.upgrade() else { return; };
                 if w.get_install_open() || w.get_manage_open() { return; }
                 let Some(candidate) = m.remote.clone() else { return; };
-                m.install_offer = Some((candidate.asset_id, candidate.sha256.clone(), m.folder.clone()));
+                let offer = (candidate.asset_id, candidate.sha256.clone(), m.folder.clone());
+                m.install_offer = Some(offer.clone());
+                m.install_offer_space = None;
                 let verb = if m.active_complete() { "Atualizar" } else { "Instalar" };
                 w.set_install_verb(verb.into());
                 w.set_install_tag(candidate.tag.as_str().into());
@@ -2237,6 +2432,11 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                 w.set_install_folder(m.folder.to_string_lossy().into_owned().into());
                 w.set_install_shortcut(false);
                 w.set_install_open(true);
+                let notify = tx.clone();
+                std::thread::spawn(move || {
+                    let space = install::estimate_install_space(&offer.2, &candidate);
+                    let _ = notify.send(Notification::InstallSpace(offer, space));
+                });
             } else if !m.active_complete() && m.repairable() && m.busy == Busy::Idle {
                 m.start_install_job(tx.clone(), true);
             } else {
@@ -2254,7 +2454,8 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         ui.on_install_confirmed(move || {
             let Some(w) = w.upgrade() else { return; };
             let mut m = m.borrow_mut();
-            if !w.get_install_open() { return; }
+            if !w.get_install_open() || !m.install_offer_space.is_some_and(install::InstallSpace::can_confirm) { return; }
+            m.install_offer_space = None;
             let offer = m.install_offer.take();
             let shortcut = w.get_install_shortcut();
             w.set_install_open(false);
@@ -2402,12 +2603,17 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                     cover: ui.get_cover_choice(), accent: ui.get_theme_accent(),
                     contrast: ui.get_theme_contrast(), opacity: ui.get_theme_opacity(),
                     startup_sound: ui.get_startup_sound(),
+                    action_sounds: ui.get_action_sounds(),
+                    night_silence: ui.get_night_silence(),
+                    sound_volume: ui.get_sound_volume().clamp(0, 100) as u8,
+                    light_launcher: ui.get_launcher_light(),
                     pins: pins([ui.get_nav_pin_1(), ui.get_nav_pin_2(), ui.get_nav_pin_3()]),
                 };
                 proposed.invite_notifications = ui.get_invite_notifications();
                 proposed.beta = ui.get_beta();
                 proposed.auto = ui.get_auto_update();
                 proposed.low_profile = ui.get_low_profile();
+                proposed.game_quality = ui.get_game_quality().clamp(0, 3);
                 proposed.reduce_motion = ui.get_reduce_motion();
                 proposed.background_downloads = ui.get_background_downloads();
                 proposed.download_rate = ui.get_download_rate().clamp(0, 10240) as u64;
@@ -2449,6 +2655,40 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
             if let Some(ui) = w.upgrade() {
                 m.paint(&ui);
             }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
+        ui.on_stage_room_link(move |value| {
+            let mut m = m.borrow_mut();
+            m.receive_room_link(value.as_str());
+            if let Some(ui) = w.upgrade() {
+                if m.room_link_notice.is_empty() { ui.set_room_link_input("".into()); }
+                m.paint(&ui);
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
+        let tx = tx.clone();
+        ui.on_enter_room_link(move || {
+            let mut m = m.borrow_mut();
+            m.play_invite(&tx);
+            if let Some(ui) = w.upgrade() { m.paint(&ui); }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
+        ui.on_discard_room_link(move || {
+            let mut m = m.borrow_mut();
+            match costa_livre_launcher::invite_link::clear(&m.anchor) {
+                Ok(()) => { m.pending_room_link = None; m.room_link_notice.clear(); }
+                Err(e) => m.room_link_notice = format!("Não consegui limpar o convite: {e}"),
+            }
+            if let Some(ui) = w.upgrade() { m.paint(&ui); }
         });
     }
     {
@@ -2600,6 +2840,8 @@ fn action_focus_key(label: &str) -> &'static str {
         "Modo sofá" => "mode-couch",
         "Abrir releases" => "news-open",
         "Sincronizar amigos" => "friends-refresh",
+        "Entrar pelo convite" => "friends-enter-room",
+        "Limpar convite" => "friends-discard-room",
         "Buscar atualização" => "update-refresh",
         "Reparar instalação" => "update-repair",
         "Voltar de versão" | "Confirmar restauração" => "update-rollback",
@@ -2609,6 +2851,14 @@ fn action_focus_key(label: &str) -> &'static str {
         "Alternar alertas de convite" => "settings-invites",
         "Testar aviso de convite" => "settings-invite-test",
         "Alternar modo leve" => "settings-light",
+        "Modo leve do launcher" => "settings-launcher-light",
+        "Sons do launcher" => "settings-sounds",
+        "Modo noturno" => "settings-quiet",
+        "Volume do launcher" => "settings-volume",
+        "Ouvir iniciar jogo" => "settings-preview-game",
+        "Ouvir instalação pronta" => "settings-preview-install",
+        "Trocar perfil do jogo" => "quality-profile",
+        "Comparar perfis" => "quality-compare",
         "Reduzir animações" => "settings-motion",
         "Auto-update do launcher" => "settings-launcher-auto",
         "Buscar update do launcher" | "Reiniciar launcher" => "settings-launcher-update",
@@ -2628,11 +2878,12 @@ fn action_focus_key(label: &str) -> &'static str {
 fn page_actions(ui: &Launcher) -> Vec<UiAction> {
     let mut a: Vec<UiAction> = Vec::new();
     if ui.get_install_open() {
-        return vec![
-            ("Cancelar instalação nova", |w| w.set_install_open(false)),
-            ("Alternar atalho", |w| w.set_install_shortcut(!w.get_install_shortcut())),
-            ("Confirmar instalação", Launcher::invoke_install_confirmed),
-        ];
+        a.push(("Cancelar instalação nova", |w| w.set_install_open(false)));
+        a.push(("Alternar atalho", |w| w.set_install_shortcut(!w.get_install_shortcut())));
+        if ui.get_install_can_confirm() {
+            a.push(("Confirmar instalação", Launcher::invoke_install_confirmed));
+        }
+        return a;
     }
     if ui.get_manage_open() {
         if ui.get_manage_confirm() {
@@ -2716,8 +2967,10 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             a.push(("Trocar cidade", |w| w.set_city((w.get_city() + 1) % 3)));
         }
         1 => a.push(("Abrir releases", Launcher::invoke_releases)),
-        2 if ui.get_social_sync_enabled() => {
-            a.push(("Sincronizar amigos", Launcher::invoke_social_refresh))
+        2 => {
+            if ui.get_social_sync_enabled() { a.push(("Sincronizar amigos", Launcher::invoke_social_refresh)); }
+            if ui.get_pending_room_ready() { a.push(("Entrar pelo convite", Launcher::invoke_enter_room_link)); }
+            if ui.get_has_pending_room() { a.push(("Limpar convite", Launcher::invoke_discard_room_link)); }
         }
         3 => {
             if !ui.get_busy() {
@@ -2775,6 +3028,33 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             a.push(("Alternar modo leve", |w| {
                 w.set_low_profile(!w.get_low_profile());
                 w.invoke_preferences_changed();
+            }));
+            a.push(("Modo leve do launcher", |w| {
+                w.set_launcher_light(!w.get_launcher_light());
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Sons do launcher", |w| {
+                w.set_action_sounds(!w.get_action_sounds());
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Modo noturno", |w| {
+                w.set_night_silence(!w.get_night_silence());
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Volume do launcher", Launcher::invoke_step_sound_volume));
+            if !ui.get_night_silence() && ui.get_sound_volume() > 0 {
+                a.push(("Ouvir iniciar jogo", |w| w.invoke_preview_action_sound(false)));
+                a.push(("Ouvir instalação pronta", |w| w.invoke_preview_action_sound(true)));
+            }
+            a.push(("Trocar perfil do jogo", |w| {
+                w.set_game_quality((w.get_game_quality() + 1) % 4);
+                w.set_low_profile(false);
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Comparar perfis", |w| {
+                let show = !w.get_quality_compare();
+                w.set_quality_compare(show);
+                if show { w.invoke_load_quality_previews(); }
             }));
             if !ui.get_download_running() && !ui.get_restoring() {
                 a.push(("Alternar downloads em segundo plano", |w| {
@@ -3031,8 +3311,20 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let anchor = install::default_root();
+    use costa_livre_launcher::invite_link as room_link;
+    let uri = std::env::args().skip(1).find(|a| a.starts_with("costalivre2:"));
+    if let Some(value) = &uri {
+        let invite = room_link::Pending::parse(value, room_link::utc())?;
+        room_link::store(&anchor, &invite)?;
+    }
+    let pending_room_link = room_link::load(&anchor);
     let restarting = cfg!(target_os = "linux") && std::env::args().any(|a| a == "--launcher-update-handoff");
-    let anchor_lock = Arc::new(open_launcher_lock(&anchor, restarting)?);
+    let anchor_lock = Arc::new(match open_launcher_lock(&anchor, restarting) {
+        Ok(lock) => lock,
+        // The first instance reads the same atomically replaced pending file.
+        Err(_) if uri.is_some() => return Ok(()),
+        Err(e) => return Err(e),
+    });
     let Some(root) = select_library_with_recovery(&anchor)? else { return Ok(()); };
     let launcher_lock = if root == anchor { Arc::clone(&anchor_lock) } else { Arc::new(install::lock(&root)?) };
     #[cfg(target_os = "windows")]
@@ -3045,11 +3337,15 @@ fn main() -> Result<()> {
     }.into());
     let (prefs, preferences_warning) = read_preferences(&root);
     set_appearance(&ui, &prefs.appearance);
-    if prefs.appearance.startup_sound { launcher_sound::play(); }
+    if prefs.appearance.startup_sound {
+        launcher_sound::play(launcher_sound::Cue::Startup, prefs.appearance.sound_volume, prefs.appearance.night_silence);
+    }
     ui.set_beta(prefs.beta);
     ui.set_auto_update(prefs.auto);
     ui.set_invite_notifications(prefs.invite_notifications);
     ui.set_low_profile(prefs.low_profile);
+    ui.set_game_quality(prefs.game_quality.clamp(0, 3));
+    ui.set_quality_recommendation(game_quality::recommendation().into());
     ui.set_reduce_motion(prefs.reduce_motion);
     ui.set_launcher_version(distribution::VERSION.into());
     let launcher_update_supported = distribution::updates_supported();
@@ -3133,6 +3429,8 @@ fn main() -> Result<()> {
         message: String::new(),
         toast: None,
         install_offer: None,
+        install_offer_space: None,
+        install_checked_intact: false,
         progress: 0.0,
         child: None,
         launched_at: None,
@@ -3157,6 +3455,8 @@ fn main() -> Result<()> {
         install_retry_count: 0,
         install_retry_asset: None,
         rollback_until: None,
+        pending_room_link,
+        room_link_notice: String::new(),
         friends_loading: false,
         friends_helper: false,
         friends_cancel: None,
@@ -3176,6 +3476,7 @@ fn main() -> Result<()> {
         report_browser_message: None,
     }));
     bind(&ui, &state, &tx);
+    if uri.is_some() { ui.set_page(2); }
     let weak = ui.as_weak();
     let close_state = Rc::clone(&state);
     let close_view = ui.as_weak();
@@ -3228,6 +3529,7 @@ fn main() -> Result<()> {
     let pad = RefCell::new(GamepadInput::new());
     let nav = RefCell::new(PadUi::default());
     let mut progress_dirty = false;
+    let mut read_next_room_link = Instant::now();
     #[cfg(target_os = "linux")]
     let mut awaiting_update_ack = restarting;
     timer.start(TimerMode::Repeated, Duration::from_millis(55), move || {
@@ -3246,6 +3548,16 @@ fn main() -> Result<()> {
             }
             let now = Instant::now();
             let mut changed = false;
+            if now >= read_next_room_link {
+                read_next_room_link = now + Duration::from_secs(1);
+                let pending = room_link::load(&model.anchor);
+                if pending != model.pending_room_link {
+                    if pending.is_some() { ui.set_page(2); let _ = ui.show(); }
+                    model.pending_room_link = pending;
+                    model.room_link_notice.clear();
+                    changed = true;
+                }
+            }
             for event in rx.try_iter() {
                 if matches!(event, Notification::Progress(..)) {
                     progress_dirty = true;
@@ -3287,10 +3599,10 @@ fn main() -> Result<()> {
             poll_pad(&ui, &mut pad.borrow_mut(), &mut nav.borrow_mut());
         }
     });
-    if !ui.get_reduce_motion() && !ui.get_low_profile() {
+    if !ui.get_reduce_motion() && !ui.get_low_profile() && !ui.get_launcher_light() {
         ui.set_splash_visible(true);
         let splash_view = ui.as_weak();
-        Timer::single_shot(Duration::from_millis(480), move || {
+        Timer::single_shot(Duration::from_millis(235), move || {
             if let Some(ui) = splash_view.upgrade() {
                 ui.set_splash_visible(false);
             }

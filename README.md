@@ -59,7 +59,11 @@ cargo build --release --locked
 
 O workflow **Build launcher Linux** gera um TAR.GZ portátil x64. Extraia-o e execute `./CostaLivre2-Launcher` em uma sessão gráfica. O artefato CI tem ambiente-base Ubuntu 24.04; versões anteriores de glibc e outras distribuições não tiveram compatibilidade verificada.
 
-A abertura tem uma apresentação breve, que não espera o GitHub responder. Em **Configurações → Aparência**, ative **Reduzir animações do launcher** para pular a apresentação nas próximas aberturas e desativar as transições.
+O traço do horizonte revela o símbolo e desliza para a borda da tela inicial. A abertura não bloqueia Jogar nem espera o GitHub. Em **Configurações → Aparência**, **Reduzir animações do launcher** desativa a abertura e as transições.
+
+**Modo leve do launcher** é separado dos gráficos do jogo: mantém o cenário estático, reduz efeitos, espaça a verificação do disco e adia a consulta automática de versões enquanto o jogo está aberto. Consulta manual, convites e manutenção continuam disponíveis.
+
+Em **Som do launcher**, controle o volume só da interface, escute os três sinais antes de escolher e use **Modo noturno** para silenciar todos. Os sinais de início do jogo e instalação concluída são distintos; no Linux, precisam de pelo menos um player suportado pelo launcher.
 
 ## Jogar no Linux
 
@@ -147,3 +151,16 @@ Nenhuma pasta existente é sobrescrita ou removida nessa operação.
 - A interface indica controles Xbox ou PlayStation quando reconhecidos, ou usa símbolos neutros. A preferência é pelo controle que enviou a última ação.
 - Instalações manuais confirmam destino, versão e tamanho do download antes de começar. Durante a transferência, a barra separa download, verificação e instalação. Avisos curtos não bloqueiam a janela.
 - O atalho opcional abre o launcher com o ícone oficial. Ele só é criado depois da instalação ser concluída. Em modo offline o launcher não consulta releases; no Linux, sair da etapa de inicialização não comprova que a janela do jogo abriu.
+
+### Convites de sala no launcher
+Em uma build do jogo com suporte a links, aberta pelo launcher, use **Multiplayer → Copiar link** dentro de uma sala Unity Relay. O código simples continua disponível. O destino pode abrir o link no Windows instalado pelo Setup, em um Linux cujo ambiente reconheça o manipulador do AppImage instalado, ou colar o link em **Amigos**. O launcher mantém um convite local por vez e exige confirmação em **Entrar**; não abre jogos sozinho ao seguir um link. Se a tag instalada não for a do anfitrião, instale a tag exibida e volte a Amigos. O convite continua até ser limpo, substituído ou expirar e não inicia atualizações por conta própria. Nome, sala, capacidade, autenticação e senha continuam tratados pelo jogo. Se o jogo já estiver aberto, use seu menu Online ou feche o jogo antes de abrir pelo convite. A lista Amigos não mostra quem aceita entradas e não oferece ingresso automático a partir da presença; Unity Friends não fornece essa permissão na consulta de presença usada aqui.
+
+### Perfis gráficos e capturas reais
+
+Em **Configurações → Perfil gráfico do jogo**, escolha **Do jogo**, **Leve**, **Equilibrado** ou **Qualidade**. A sugestão usa RAM e núcleos lógicos detectados, não mede GPU, latência ou FPS. Os perfis não mudam os saves nem sobrescrevem as configurações gráficas existentes; exigem a build do jogo que reconhece `--cl2-quality`. O modo 960 × 540 antigo continua disponível separadamente.
+
+Para comparar a mesma cena, use uma build compatível, em sessão solo e resolução de até 1280 × 720. Enquadre no Modo Foto (F6) e pressione F8. O jogo exporta três PNGs do enquadramento congelado em `Fotos/Comparacao-…`; o launcher mostra o conjunto da captura mais recente do perfil ativo ao clicar **Comparar perfis**. As capturas ficam no computador. Para incluir um conjunto como padrão de uma build, copie os três PNGs gerados para `Assets/StreamingAssets/LauncherPreviews/` antes de compilar. Sem um conjunto completo, a interface compara os ajustes escritos e não simula capturas.
+
+### Instalar e reparar
+
+O botão de instalação mantém o lugar enquanto baixa, verifica e instala. A confirmação mostra o download anunciado, a estimativa de espaço expandido quando disponível e a folga no disco; nunca trata uma estimativa como prova de espaço suficiente. Se os arquivos já conferem, o reparo evita o download; se algum precisa ser reposto, autentica o ZIP oficial e substitui só o que está danificado. Os releases atuais não oferecem hashes assinados de arquivos avulsos; quando há dano o ZIP ainda precisa ser baixado.

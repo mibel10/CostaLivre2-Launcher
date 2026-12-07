@@ -1,4 +1,4 @@
-import { AboutSlint, Button, CheckBox, Palette, ScrollView, TextEdit } from "std-widgets.slint";
+import { AboutSlint, Button, CheckBox, Palette, ScrollView, TextEdit, LineEdit } from "std-widgets.slint";
 import { CityArt } from "city_theme.slint";
 import { Maintenance } from "maintenance.slint";
 
@@ -202,11 +202,21 @@ export component Launcher inherits Window {
     in-out property <bool> theme-contrast: false;
     in-out property <int> theme-opacity: 100;
     in-out property <bool> startup-sound: false;
+    in-out property <bool> action-sounds: true;
+    in-out property <bool> night-silence: false;
+    in-out property <int> sound-volume: 35;
+    in-out property <bool> launcher-light: false;
+    public function step-sound-volume() {
+        root.sound-volume = root.sound-volume < 25 ? 25 : root.sound-volume < 50 ? 50 :
+            root.sound-volume < 75 ? 75 : root.sound-volume < 100 ? 100 : 0;
+        root.preferences-changed();
+    }
     in-out property <int> nav-pin-1: -1;
     in-out property <int> nav-pin-2: -1;
     in-out property <int> nav-pin-3: -1;
     callback mode-changed();
     callback preview-startup-sound();
+    callback preview-action-sound(bool);
     changed theme-accent => { root.update-colors(); }
     changed theme-contrast => { root.update-colors(); }
     changed theme-opacity => { root.update-colors(); }
@@ -270,6 +280,10 @@ export component Launcher inherits Window {
     in-out property <string> report-draft;
     in property <string> report-status: "Copie ou salve o texto revisado. Nada é enviado automaticamente.";
     in property <string> invite-count;
+    in property <string> pending-room-text;
+    in property <bool> pending-room-ready;
+    in property <bool> has-pending-room;
+    in-out property <string> room-link-input;
     in property <bool> invite-test-pending;
     in property <string> invite-test-status;
     callback test-invite();
@@ -296,6 +310,14 @@ export component Launcher inherits Window {
     in-out property <bool> beta: false;
     in-out property <bool> auto-update: false;
     in-out property <bool> low-profile: false;
+    in-out property <int> game-quality: 0;
+    in-out property <bool> quality-compare: false;
+    in property <string> quality-recommendation;
+    in property <bool> quality-previews-available: false;
+    in property <image> quality-preview-low;
+    in property <image> quality-preview-balanced;
+    in property <image> quality-preview-high;
+    callback load-quality-previews();
     in-out property <bool> background-downloads: false;
     in-out property <int> download-rate: 0;
     in property <string> release-diagnostic;
@@ -339,6 +361,9 @@ export component Launcher inherits Window {
     in-out property <bool> install-open;
     in property <string> install-tag;
     in property <string> install-size;
+    in property <string> install-space-text;
+    in property <string> install-space-warning;
+    in property <bool> install-can-confirm;
     in property <string> install-folder;
     in property <string> install-verb: "Instalar";
     callback install-confirmed();
@@ -378,8 +403,18 @@ export component Launcher inherits Window {
     callback toggle-desktop-launcher();
     in-out property <bool> splash-visible: false;
     changed reduce-motion => { Colors.reduced-motion = root.reduce-motion; }
-    changed low-profile => { Colors.light-mode = root.low-profile; }
-    changed splash-visible => { if !root.splash-visible { root.begin-reveal(); } }
+    changed low-profile => { Colors.light-mode = root.low-profile || root.launcher-light; }
+    changed launcher-light => { Colors.light-mode = root.low-profile || root.launcher-light; }
+    changed splash-visible => {
+        if root.splash-visible { root.intro-stroke = false; }
+        else { root.begin-reveal(); }
+    }
+    private property <bool> intro-stroke: false;
+    Timer {
+        running: Colors.animate-ui && root.splash-visible && !root.intro-stroke;
+        interval: 22ms;
+        triggered => { root.intro-stroke = true; }
+    }
     private property <bool> revealing: false;
     function begin-reveal() {
         if !Colors.animate-ui { return; }
@@ -416,6 +451,9 @@ export component Launcher inherits Window {
     in property <bool> social-loading;
     in property <bool> social-sync-enabled;
     callback social-refresh();
+    callback stage-room-link(string);
+    callback enter-room-link();
+    callback discard-room-link();
     callback primary();
     callback play-installed();
     callback refresh();
@@ -489,7 +527,7 @@ export component Launcher inherits Window {
                     animate opacity { duration: !Colors.animate-ui || root.revealing ? 0ms : 690ms; easing: ease-out; }
                 }
                 // Cover selection is a subtle accent behind the skyline, never a competing hero.
-                if root.cover-choice > 0 && !root.low-profile: Rectangle { width: 100%; height: 100%; clip: true;
+                if root.cover-choice > 0 && !Colors.light-mode: Rectangle { width: 100%; height: 100%; clip: true;
                     CityArt { city: root.art-city; x: -root.art-city * 6px; width: parent.width + 12px; height: 100%;
                         opacity: 0.12; animate x { duration: !Colors.animate-ui ? 0ms : 420ms; easing: ease-out; } }
                     Rectangle { width: 100%; height: 100%;
@@ -698,12 +736,27 @@ export component Launcher inherits Window {
                 Action { x: parent.width - 166px; y: 14px; width: 145px; pad-focused: root.pad-focus == "friends-refresh"; label: root.social-loading ? "Sincronizando…" : "Sincronizar"; available: root.social-sync-enabled; activated => { root.social-refresh(); } }
                 Note { x: 21px; y: 67px; width: parent.width - 42px; height: 45px; text: root.social-message; }
                 Tag { x: 21px; y: 110px; width: parent.width - 42px; text: root.invite-count; }
+                HorizontalLayout {
+                    x: 21px; y: 135px; width: parent.width - 42px; height: 30px; spacing: 6px;
+                    LineEdit {
+                        horizontal-stretch: 1; placeholder-text: "Cole o link de convite";
+                        text <=> root.room-link-input;
+                        accepted => { root.stage-room-link(self.text); }
+                    }
+                    Button { text: "Guardar"; enabled: root.room-link-input != ""; clicked => { root.stage-room-link(root.room-link-input); } }
+                }
+                Note { x: 21px; y: 169px; width: parent.width - 42px; height: 35px; text: root.pending-room-text; }
+                if root.has-pending-room: HorizontalLayout {
+                    x: 21px; y: 206px; width: parent.width - 42px; height: 35px; spacing: 8px;
+                    if root.pending-room-ready: Action { label: "Entrar"; pad-focused: root.pad-focus == "friends-enter-room"; activated => { root.enter-room-link(); } }
+                    Action { label: "Limpar"; pad-focused: root.pad-focus == "friends-discard-room"; activated => { root.discard-room-link(); } }
+                }
                 if root.friends-rows.length > 0: ScrollView { private property <int> scroll-event: root.pad-scroll-sequence;
                     changed scroll-event => {
                         self.viewport-y = clamp(self.viewport-y - root.pad-scroll-direction * 100px,
                             min(0px, self.height - self.viewport-height), 0px);
                     }
-                    x: 21px; y: 136px; width: parent.width - 42px; height: parent.height - 153px;
+                    x: 21px; y: root.has-pending-room ? 249px : 213px; width: parent.width - 42px; height: max(1px, parent.height - self.y - 17px);
                     VerticalLayout { spacing: 6px;
                         for friend in root.friends-rows: Rectangle {
                             height: 48px; border-radius: 8px; background: Colors.inset;
@@ -794,6 +847,9 @@ export component Launcher inherits Window {
                     Tag { text: "APARÊNCIA"; }
                     PadCheck { pad-focused: root.pad-focus == "settings-motion"; reveal(y, h) => { settings.reveal-row(y, h); } text: "Reduzir animações do launcher"; checked <=> root.reduce-motion; toggled => { root.preferences-changed(); } }
                     Tag { text: "DESEMPENHO"; }
+                    PadCheck { pad-focused: root.pad-focus == "settings-launcher-light"; reveal(y, h) => { settings.reveal-row(y, h); }
+                        text: "Modo leve do launcher · capa estática"; checked <=> root.launcher-light; toggled => { root.preferences-changed(); } }
+                    Note { text: "Reduz efeitos e verificações em segundo plano enquanto você joga."; }
                     PadCheck { pad-focused: root.pad-focus == "settings-light"; reveal(y, h) => { settings.reveal-row(y, h); } text: "Modo leve · abrir numa janela de 960 × 540"; checked <=> root.low-profile; toggled => { root.preferences-changed(); } }
                     Note { text: "Vale na próxima vez que o jogo abrir. Não altera seu save."; }
                     Tag { text: "DOWNLOADS"; }
@@ -807,6 +863,36 @@ export component Launcher inherits Window {
                             active: root.download-rate == rate; available: !root.download-running && !root.restoring;
                             activated => { root.download-rate = rate; root.preferences-changed(); }
                         }
+                    }
+                    Tag { text: "PERFIL GRÁFICO DO JOGO"; }
+                    Note { text: root.quality-recommendation; }
+                    Note { text: "Vale para a próxima sessão em builds compatíveis. Não sobrescreve as preferências do jogo."; }
+                    if root.low-profile: Note { text: "O modo 960 × 540 está ativo. Escolher um perfil abaixo substitui esse ajuste."; }
+                    quality-row := HorizontalLayout { spacing: 7px; height: 42px;
+                        for name[idx] in ["Do jogo", "Leve", "Equilibrado", "Qualidade"]: Action {
+                            horizontal-stretch: 1; label: name; active: !root.low-profile && root.game-quality == idx;
+                            pad-focused: root.pad-focus == "quality-profile" && root.game-quality == idx;
+                            reveal(y, h) => { settings.reveal-row(quality-row.y, h); }
+                            activated => { root.game-quality = idx; root.low-profile = false; root.preferences-changed(); }
+                        }
+                    }
+                    Action {
+                        label: root.quality-compare ? "Fechar comparação" : "Comparar perfis";
+                        pad-focused: root.pad-focus == "quality-compare"; reveal(y, h) => { settings.reveal-row(y, h); }
+                        activated => { root.quality-compare = !root.quality-compare; if root.quality-compare { root.load-quality-previews(); } }
+                    }
+                    if root.quality-compare: VerticalLayout {
+                        spacing: 6px;
+                        Note { text: root.quality-previews-available ? "Mesma cena, três perfis." : "Sem capturas ainda. Numa build compatível, entre no Modo Foto (F6) e pressione F8 para capturar a mesma cena."; }
+                        if root.quality-previews-available: HorizontalLayout {
+                            spacing: 7px; height: 98px;
+                            Image { source: root.quality-preview-low; image-fit: contain; horizontal-stretch: 1; }
+                            Image { source: root.quality-preview-balanced; image-fit: contain; horizontal-stretch: 1; }
+                            Image { source: root.quality-preview-high; image-fit: contain; horizontal-stretch: 1; }
+                        }
+                        Note { text: "LEVE · render 70% · alcance base 135 m · sombras simples"; }
+                        Note { text: "EQUILIBRADO · render 85% · alcance base 200 m · sombras em 2 cascatas"; }
+                        Note { text: "QUALIDADE · render 100% · alcance base 420 m · sombras em 4 cascatas"; }
                     }
                     Tag { text: "PASTA E INTEGRIDADE"; }
                     Note { text: root.location-text; color: Colors.text; }
@@ -843,9 +929,25 @@ export component Launcher inherits Window {
                             activated => { root.theme-opacity = percent; root.preferences-changed(); }
                         }
                     }
-                    Tag { text: "SOM"; }
+                    Tag { text: "SOM DO LAUNCHER"; }
                     PadCheck { text: "Tocar vinheta curta ao abrir"; checked <=> root.startup-sound; toggled => { root.preferences-changed(); } }
-                    Action { label: "Ouvir vinheta"; activated => { root.preview-startup-sound(); } }
+                    PadCheck { text: "Sons ao iniciar o jogo e concluir instalação"; checked <=> root.action-sounds;
+                        pad-focused: root.pad-focus == "settings-sounds"; reveal(y, h) => { settings.reveal-row(y, h); }
+                        toggled => { root.preferences-changed(); } }
+                    PadCheck { text: "Modo noturno · launcher silencioso"; checked <=> root.night-silence;
+                        pad-focused: root.pad-focus == "settings-quiet"; reveal(y, h) => { settings.reveal-row(y, h); }
+                        toggled => { root.preferences-changed(); } }
+                    Action { label: "Volume do launcher: " + root.sound-volume + "%";
+                        pad-focused: root.pad-focus == "settings-volume"; reveal(y, h) => { settings.reveal-row(y, h); }
+                        activated => { root.step-sound-volume(); } }
+                    Action { label: "Ouvir vinheta de abertura"; available: !root.night-silence && root.sound-volume > 0;
+                        activated => { root.preview-startup-sound(); } }
+                    Action { label: "Ouvir iniciar jogo"; available: !root.night-silence && root.sound-volume > 0;
+                        pad-focused: root.pad-focus == "settings-preview-game"; reveal(y, h) => { settings.reveal-row(y, h); }
+                        activated => { root.preview-action-sound(false); } }
+                    Action { label: "Ouvir instalação pronta"; available: !root.night-silence && root.sound-volume > 0;
+                        pad-focused: root.pad-focus == "settings-preview-install"; reveal(y, h) => { settings.reveal-row(y, h); }
+                        activated => { root.preview-action-sound(true); } }
                     Tag { text: "ABAS FIXADAS  ·  " + root.pin-count + "/3"; }
                     Note { text: "As abas fixadas ficam no topo. Use Subir para alterar a ordem."; }
                     for title[idx] in root.tabs: HorizontalLayout {
@@ -888,7 +990,8 @@ export component Launcher inherits Window {
         private property <bool> couch: root.launcher-mode == 2;
         CityArt { city: root.art-city; width: 100%; height: 100%; }
         Rectangle { width: 100%; height: 100%;
-            background: @linear-gradient(180deg, #0b1525bd 0%, #0d172975 24%, #0c1523e0 60%, #0a111e 100%); }
+            background: Colors.light-mode ? #0a1320b3
+                : @linear-gradient(180deg, #0b1525bd 0%, #0d172975 24%, #0c1523e0 60%, #0a111e 100%); }
         Rectangle { x: 0px; y: 0px; width: 100%; height: 100%; background: Colors.high-contrast ? #08101b91 : transparent; }
         Action {
             x: parent.width - (parent.couch ? 245px : 140px); y: parent.couch ? 32px : 12px;
@@ -1031,7 +1134,7 @@ export component Launcher inherits Window {
         Panel {
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
             width: min(parent.width - 28px, root.launcher-mode == 2 ? 660px : 566px);
-            height: min(parent.height - 12px, 325px); background: Colors.surface;
+            height: min(parent.height - 12px, 370px); background: Colors.surface;
             TouchArea { }
             FocusScope {
                 init => { self.focus(); }
@@ -1051,7 +1154,7 @@ export component Launcher inherits Window {
                     font-size: 24px; vertical-alignment: center; text: root.install-verb + " Costa Livre 2"; }
                 Tag { x: 21px; y: 76px; width: parent.width - 42px; text: "PASTA DE DESTINO"; }
                 Rectangle {
-                    x: 20px; y: 96px; width: parent.width - 40px; height: 44px; border-radius: 7px;
+                    x: 20px; y: 93px; width: parent.width - 40px; height: parent.height < 300px ? 31px : 44px; border-radius: 7px;
                     background: Colors.inset; border-width: 1px; border-color: Colors.border;
                     Text { x: 10px; y: 0px; width: parent.width - 20px; height: 100%;
                         text: root.install-folder; font-size: 14px; color: Colors.text;
@@ -1059,19 +1162,26 @@ export component Launcher inherits Window {
                         accessible-role: text; accessible-label: root.install-folder;
                     }
                 }
-                Note { x: 21px; y: parent.height < 300px ? 143px : 149px; width: parent.width - 42px; height: 28px;
+                Note { x: 21px; y: parent.height < 300px ? 125px : 145px; width: parent.width - 42px; height: parent.height < 300px ? 18px : 28px;
                     text: "Versão " + root.install-tag + "   ·   Download: " + root.install-size;
                     overflow: elide; color: Colors.text; }
-                if parent.height > 292px: Note {
-                    x: 21px; y: 179px; width: parent.width - 42px; height: 32px;
-                    text: "O jogo descompactado ocupa mais espaço. O launcher verifica antes de instalar.";
-                    overflow: elide;
+                Note {
+                    x: 21px; y: parent.height < 300px ? 145px : 178px; width: parent.width - 42px;
+                    height: parent.height < 300px ? 45px : 43px;
+                    font-size: parent.height < 300px ? 11px : 13px;
+                    text: parent.height < 300px && root.install-space-warning != ""
+                        ? root.install-space-text + "\n" + root.install-space-warning : root.install-space-text;
+                }
+                if parent.height > 299px && root.install-space-warning != "": Note {
+                    x: 21px; y: 222px; width: parent.width - 42px; height: 33px;
+                    color: Colors.accent; text: root.install-space-warning;
                 }
                 Rectangle {
-                    x: 20px; y: parent.height - 107px; width: parent.width - 40px; height: 43px;
+                    x: 20px; y: parent.height - (parent.height < 300px ? 87px : 105px);
+                    width: parent.width - 40px; height: parent.height < 300px ? 28px : 43px;
                     border-radius: 7px; background: Colors.inset;
-                    Image { x: 8px; y: 7px; width: 27px; height: 28px; source: @image-url("../assets/costa-livre-2.png"); }
-                    Action { x: 42px; width: parent.width - 48px; height: 43px; modal: true;
+                    Image { x: 8px; y: (parent.height - self.height) / 2; width: 24px; height: 24px; source: @image-url("../assets/costa-livre-2.png"); }
+                    Action { x: 42px; width: parent.width - 48px; height: parent.height; modal: true;
                         label: (root.install-shortcut ? "✓  " : "") + "Criar atalho: Costa Livre 2 Launcher";
                         active: root.install-shortcut; pad-focused: root.pad-focus == "install-shortcut";
                         activated => { root.install-shortcut = !root.install-shortcut; } }
@@ -1081,7 +1191,7 @@ export component Launcher inherits Window {
                     Action { modal: true; label: "Cancelar"; height: 38px;
                         pad-focused: root.pad-focus == "install-back"; activated => { root.install-open = false; } }
                     Action { modal: true; primary: true; label: root.install-verb; height: 38px;
-                        pad-focused: root.pad-focus == "install-confirm"; activated => { root.install-confirmed(); } }
+                        available: root.install-can-confirm; pad-focused: root.pad-focus == "install-confirm"; activated => { root.install-confirmed(); } }
                 }
             }
         }
@@ -1165,29 +1275,25 @@ export component Launcher inherits Window {
         }
     }
 
-    Rectangle {
+    // Decorative only: there is no touch/focus area over the home.
+    if Colors.animate-ui && root.launcher-mode == 0 && root.page == 0: Rectangle {
         width: 100%; height: 100%;
         opacity: root.splash-visible && Colors.animate-ui ? 1 : 0;
         visible: Colors.animate-ui && self.opacity > 0;
-        animate opacity { duration: !Colors.animate-ui ? 0ms : 220ms; easing: ease-out; }
-        background: @linear-gradient(180deg, #08111e 0%, #162e3e 54%, #08111e 100%);
+        animate opacity { duration: 330ms; easing: ease-in-out; }
         Rectangle {
-            x: parent.width * 0.5 - 144px; y: parent.height * 0.5 - 114px; width: 288px; height: 228px;
-            Image {
-                x: 108px; y: root.splash-visible ? 8px : 0px; width: 72px; height: 72px;
-                source: @image-url("../assets/coast-badge.svg");
-                animate y { duration: !Colors.animate-ui ? 0ms : 240ms; easing: ease-out; }
-            }
-            Text { x: 0px; y: 93px; width: 100%; horizontal-alignment: center;
-                text: "COSTA LIVRE 2"; color: Colors.text; font-size: 34px; font-weight: 850; }
-            Tag { x: 0px; y: 143px; width: 100%; horizontal-alignment: center; text: "CENTRAL DO JOGO   /   DESKTOP"; }
-            Rectangle {
-                x: 100px; y: 183px; width: 88px; height: 3px; border-radius: 2px; background: Colors.border;
-                Rectangle { width: root.splash-visible ? parent.width : 0px; x: 0px; height: 100%; border-radius: 2px; background: Colors.accent;
-                    animate width { duration: !Colors.animate-ui ? 0ms : 420ms; easing: ease-out; } }
-            }
+            x: root.splash-visible ? parent.width * 0.5 - (root.intro-stroke ? 55px : 12px) : root.content-x;
+            y: root.splash-visible ? 72px : 51px;
+            width: root.splash-visible ? (root.intro-stroke ? 110px : 24px) : parent.width - 2 * root.content-x;
+            height: 2px; border-radius: 1px; background: Colors.accent;
+            animate x, y, width { duration: 280ms; easing: ease-in-out; }
         }
-        TouchArea { enabled: root.splash-visible; clicked => { root.splash-visible = false; } }
+        Rectangle {
+            x: parent.width * 0.5 - 14px; y: root.splash-visible ? 69px : 42px;
+            width: root.intro-stroke ? 28px : 0px; height: 28px; clip: true;
+            animate y, width { duration: 200ms; easing: ease-in-out; }
+            Image { width: 28px; height: 28px; source: @image-url("../assets/coast-badge.svg"); }
+        }
     }
 
 }

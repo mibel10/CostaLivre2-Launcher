@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     process::Child,
     sync::atomic::{AtomicBool, Ordering},
@@ -18,6 +18,145 @@ use zip::ZipArchive;
 
 const MAX_EXPANDED: u64 = 18 * 1024 * 1024 * 1024;
 const MAX_FILES: usize = 60_000;
+
+const INSTALL_RESERVE: u64 = 96 * 1024 * 1024;
+const SIZE_BLOCK: u64 = 128 * 1024;
+const MAX_SIZE_REQUESTS: u8 = 16;
+
+/// Advisory only: a range response is not authenticated by the archive SHA-256.
+/// The installer independently validates the entire downloaded archive.
+struct ZipSizeReader<'a> {
+    client: &'a reqwest::blocking::Client,
+    url: &'a reqwest::Url,
+    size: u64,
+    cursor: u64,
+    cached_at: u64,
+    cached: Vec<u8>,
+    requests: u8,
+    deadline: Instant,
+}
+impl Read for ZipSizeReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || self.cursor >= self.size { return Ok(0); }
+        if self.cursor < self.cached_at || self.cursor - self.cached_at >= self.cached.len() as u64 {
+            self.fill().map_err(|error| std::io::Error::other(error.to_string()))?;
+        }
+        let at = (self.cursor - self.cached_at) as usize;
+        let count = (self.cached.len() - at).min(buf.len());
+        buf[..count].copy_from_slice(&self.cached[at..at + count]);
+        self.cursor += count as u64;
+        Ok(count)
+    }
+}
+impl std::io::Seek for ZipSizeReader<'_> {
+    fn seek(&mut self, target: std::io::SeekFrom) -> std::io::Result<u64> {
+        use std::io::SeekFrom::*;
+        let next = match target {
+            Start(v) => Some(v),
+            End(v) => self.size.checked_add_signed(v),
+            Current(v) => self.cursor.checked_add_signed(v),
+        };
+        self.cursor = next.ok_or_else(|| std::io::Error::other("posição inválida no ZIP"))?;
+        Ok(self.cursor)
+    }
+}
+impl ZipSizeReader<'_> {
+    fn fill(&mut self) -> Result<()> {
+        let timeout = self.deadline.saturating_duration_since(Instant::now());
+        ensure!(!timeout.is_zero() && self.requests < MAX_SIZE_REQUESTS, "consulta de tamanho excedeu o limite");
+        self.requests += 1;
+        let start = (self.cursor / SIZE_BLOCK) * SIZE_BLOCK;
+        let end = (start + SIZE_BLOCK).min(self.size) - 1;
+        let response = self.client.get(self.url.clone())
+            .timeout(timeout).header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+            .header(reqwest::header::ACCEPT_ENCODING, "identity").send()?;
+        ensure!(response.status() == reqwest::StatusCode::PARTIAL_CONTENT, "o servidor não oferece leitura parcial");
+        let expected = format!("bytes {start}-{end}/{}", self.size);
+        ensure!(response.headers().get(reqwest::header::CONTENT_RANGE).is_some_and(|v| v == expected.as_str()),
+            "intervalo inesperado no ZIP");
+        let count = end - start + 1;
+        let mut data = Vec::with_capacity(count as usize);
+        response.take(count + 1).read_to_end(&mut data)?;
+        ensure!(data.len() as u64 == count, "resposta incompleta");
+        self.cached_at = start;
+        self.cached = data;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallSpace {
+    pub download: u64,
+    /// ZIP central-directory estimate, checked after download before extraction.
+    pub expanded: Option<u64>,
+    pub available: Option<u64>,
+}
+impl InstallSpace {
+    pub fn required(self) -> u64 {
+        self.download.saturating_add(self.expanded.unwrap_or(0)).saturating_add(INSTALL_RESERVE)
+    }
+    pub fn can_confirm(self) -> bool {
+        // The ZIP estimate never blocks a release: the real archive is checked
+        // after its digest verifies. The unavoidable compressed minimum can block.
+        self.available.is_none_or(|free| free > self.download.saturating_add(INSTALL_RESERVE))
+    }
+}
+pub fn estimate_install_space(root: &Path, candidate: &Candidate) -> InstallSpace {
+    // Default library may not exist yet. Probe the nearest existing parent.
+    let volume = root.ancestors().find(|dir| dir.is_dir());
+    let available = volume.and_then(|dir| fs2::available_space(dir).ok());
+    let expanded = (candidate.archive == Archive::WindowsZip)
+        .then(|| probe_zip_size(candidate).ok()).flatten();
+    InstallSpace { download: candidate.size, expanded, available }
+}
+fn probe_zip_size(candidate: &Candidate) -> Result<u64> {
+    ensure!((1..=MAX_ARCHIVE).contains(&candidate.size), "tamanho fora do limite");
+    let client = crate::release::client()?;
+    let mut reader = ZipSizeReader { client: &client, url: &candidate.url, size: candidate.size,
+        cursor: 0, cached_at: 0, cached: Vec::new(), requests: 0, deadline: Instant::now() + Duration::from_secs(7) };
+    bounded_zip_expanded_size(&mut reader, candidate.size)
+}
+
+/// Only inspect bounded central-directory bytes. Never pass unverified remote
+/// counts to an archive parser that may allocate memory based on those counts.
+fn bounded_zip_expanded_size(reader: &mut (impl Read + Seek), size: u64) -> Result<u64> {
+    let u16_at = |b: &[u8], p: usize| -> u16 { u16::from_le_bytes([b[p], b[p + 1]]) };
+    let u32_at = |b: &[u8], p: usize| -> u32 { u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) };
+    let tail_size = size.min(65557) as usize;
+    ensure!(tail_size >= 22, "ZIP sem rodapé");
+    let mut tail = vec![0; tail_size];
+    reader.seek(SeekFrom::Start(size - tail_size as u64))?;
+    reader.read_exact(&mut tail)?;
+    let end = (0..=tail.len() - 22).rev().find(|&i| {
+        &tail[i..i + 4] == b"PK\x05\x06" && i + 22 + u16_at(&tail, i + 20) as usize == tail.len()
+    }).context("ZIP sem rodapé simples")?;
+    // ZIP64 and split archives safely fall back to size unknown.
+    ensure!(end < 20 || &tail[end - 20..end - 16] != b"PK\x06\x07", "ZIP64 sem estimativa");
+    let eocd = &tail[end..];
+    let count = u16_at(eocd, 10) as usize;
+    let length = u32_at(eocd, 12) as u64;
+    let start = u32_at(eocd, 16) as u64;
+    ensure!(u16_at(eocd, 4) == 0 && u16_at(eocd, 6) == 0 && u16_at(eocd, 8) as usize == count
+        && (1..=MAX_FILES).contains(&count) && (count as u64 * 46..=1024 * 1024).contains(&length)
+        && start + length == size - tail_size as u64 + end as u64, "diretório ZIP fora do limite");
+    let mut central = vec![0u8; length as usize];
+    reader.seek(SeekFrom::Start(start))?;
+    reader.read_exact(&mut central)?;
+    let mut offset = 0usize;
+    let mut expanded = 0u64;
+    for _ in 0..count {
+        ensure!(offset + 46 <= central.len(), "diretório ZIP incompleto");
+        let e = &central[offset..offset + 46];
+        ensure!(&e[..4] == b"PK\x01\x02" && u16_at(e, 34) == 0, "registro ZIP inválido");
+        let bytes = u32_at(e, 24);
+        ensure!(bytes < u32::MAX, "ZIP64 sem estimativa");
+        expanded = expanded.checked_add(bytes as u64).filter(|n| *n <= MAX_EXPANDED)
+            .context("conteúdo ZIP fora do limite")?;
+        offset += 46 + u16_at(e, 28) as usize + u16_at(e, 30) as usize + u16_at(e, 32) as usize;
+    }
+    ensure!(offset == central.len() && expanded > 0, "diretório ZIP inconsistente");
+    Ok(expanded)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Installed {
@@ -414,6 +553,11 @@ fn sync_tree_dirs(root: &Path) -> Result<()> {
 
 #[cfg(windows)]
 pub(crate) fn rename_write_through(from: &Path, to: &Path) -> Result<()> {
+    rename_windows(from, to, false)
+}
+
+#[cfg(windows)]
+fn rename_windows(from: &Path, to: &Path, replace: bool) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -434,8 +578,10 @@ pub(crate) fn rename_write_through(from: &Path, to: &Path) -> Result<()> {
     let src = wide(&from);
     let dst = wide(&to);
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-    // Neither replace nor cross-volume copy is allowed.
-    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    // Cross-volume copies are never allowed. Replace only for verified repair files.
+    let flags = MOVEFILE_WRITE_THROUGH | if replace { MOVEFILE_REPLACE_EXISTING } else { 0 };
+    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) } == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
@@ -1154,6 +1300,138 @@ fn extract_linux(
     Ok(player)
 }
 
+fn repair_directory(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !linked(&meta) => Ok(true),
+        Ok(_) => bail!("destino de reparo não é um diretório local"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+fn linked(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    { meta.file_type().is_symlink() }
+}
+fn repair_target(payload: &Path, relative: &Path, make: bool) -> Result<Option<PathBuf>> {
+    safe_path(relative)?;
+    ensure!(repair_directory(payload)?, "instalação desapareceu durante o reparo");
+    let mut dir = payload.to_path_buf();
+    for component in relative.parent().context("arquivo de reparo inválido")?.components() {
+        dir.push(component);
+        if !repair_directory(&dir)? {
+            if !make { return Ok(None); }
+            fs::create_dir(&dir)?;
+            let parent = dir.parent().context("pasta de reparo inválida")?;
+            sync_dir(parent)?;
+        }
+    }
+    let target = payload.join(relative);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => ensure!(meta.is_file() && !linked(&meta), "arquivo de reparo não é um arquivo local comum"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Some(target))
+}
+fn read_inventory(payload: &Path) -> Result<Vec<InventoryEntry>> {
+    let list_path = repair_target(payload, Path::new(INVENTORY), false)?.context("inventário ausente")?;
+    let list = File::open(list_path)?;
+    let mut data = Vec::new();
+    list.take(MAX_INVENTORY_BYTES + 1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= MAX_INVENTORY_BYTES, "inventário inválido");
+    let inventory: Vec<InventoryEntry> = serde_json::from_slice(&data)?;
+    ensure!(!inventory.is_empty() && inventory.len() <= MAX_FILES, "inventário inválido");
+    Ok(inventory)
+}
+fn same_repair_package(v: &Installed, c: &Candidate) -> bool {
+    v.inventory_version == 1 && v.asset_id == c.asset_id && v.tag == c.tag
+        && v.archive_sha256.as_ref().is_some_and(|h| h.eq_ignore_ascii_case(&c.sha256))
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RepairEstimate {
+    pub files: usize,
+    pub bytes: u64,
+}
+/// Authenticity of the installed version against a fresh official Candidate
+/// does not authenticate each downloaded chunk; the estimate is local only.
+pub fn repair_estimate(root: &Path, v: &Installed, c: &Candidate, cancel: &AtomicBool) -> Option<RepairEstimate> {
+    let check = || -> Result<RepairEstimate> {
+        ensure!(same_repair_package(v, c), "versão precisa de outro pacote");
+        executable_path(root, v)?;
+        let payload = root.join("versions").join(&v.directory);
+        ensure!(repair_directory(&root.join("versions"))?, "biblioteca ausente");
+        let entries = read_inventory(&payload)?;
+        ensure!(entries.iter().any(|entry| entry.path == v.executable), "inventário incompleto");
+        let mut estimate = RepairEstimate::default();
+        let mut buffer = vec![0; 128 * 1024];
+        for item in entries {
+            ensure!(!cancel.load(Ordering::Relaxed), "reparo cancelado");
+            let path = repair_target(&payload, &item.path, false)?;
+            if !path.as_ref().is_some_and(|path| {
+                sha256_file(path, item.size, cancel, &mut buffer).is_ok_and(|hash| hash == item.sha256)
+            }) {
+                estimate.files += 1;
+                estimate.bytes = estimate.bytes.saturating_add(item.size);
+                ensure!(estimate.bytes <= MAX_EXPANDED, "inventário ultrapassa limite de tamanho");
+            }
+        }
+        ensure!(estimate.files != 0 || complete(root, v), "instalação incompleta");
+        Ok(estimate)
+    };
+    check().ok()
+}
+
+fn selective_repair(
+    root: &Path, active: Installed, stage: &Path, cancel: &AtomicBool,
+    begin_commit: impl FnOnce() -> bool,
+) -> Result<Installed> {
+    let payload = root.join("versions").join(&active.directory);
+    ensure!(repair_directory(&root.join("versions"))?, "biblioteca ausente");
+    let entries = read_inventory(stage)?;
+    let mut buffer = vec![0; 128 * 1024];
+    let mut repairs = Vec::new();
+    for item in entries {
+        ensure!(!cancel.load(Ordering::Relaxed), "reparo cancelado");
+        let original = repair_target(&payload, &item.path, false)?;
+        let healthy = original.as_ref().is_some_and(|path| {
+            sha256_file(path, item.size, cancel, &mut buffer).is_ok_and(|hash| hash == item.sha256)
+        });
+        if !healthy { repairs.push(item.path); }
+    }
+    let inventory = Path::new(INVENTORY);
+    let current_inventory = repair_target(&payload, inventory, false)?;
+    let len = fs::metadata(stage.join(inventory))?.len();
+    let list_hash = sha256_file(&stage.join(inventory), len, cancel, &mut buffer)?;
+    if !current_inventory.as_ref().is_some_and(|path|
+        sha256_file(path, len, cancel, &mut buffer).is_ok_and(|hash| hash == list_hash))
+    {
+        repairs.push(inventory.to_owned());
+    }
+
+    ensure!(!cancel.load(Ordering::Relaxed), "reparo cancelado");
+    if repairs.is_empty() { return Ok(active); }
+    ensure!(begin_commit(), "reparo cancelado");
+    // Newly written files are individually atomically replaced. A power loss
+    // can stop the repair, but can neither truncate a valid file nor change
+    // the selected and rollback markers. A rerun fixes the remainder.
+    for path in repairs {
+        let target = repair_target(&payload, &path, true)?.context("pasta do reparo ausente")?;
+        #[cfg(windows)]
+        rename_windows(&stage.join(&path), &target, true)?;
+        #[cfg(not(windows))]
+        fs::rename(stage.join(&path), &target)?;
+        sync_dir(target.parent().context("pasta do reparo inválida")?)?;
+    }
+    verify_installed(root, &active)?;
+    Ok(active)
+}
+
 /// A verified, extracted update that has not replaced the active marker.
 pub struct PreparedInstall {
     // Fields drop in declaration order. Close the lease before deleting the
@@ -1166,10 +1444,12 @@ pub struct PreparedInstall {
     executable: PathBuf,
     published: String,
     archive_sha256: String,
+    selective: bool,
 }
 
 impl PreparedInstall {
     pub fn identity(&self) -> (&str, u64) { (&self.tag, self.asset_id) }
+    pub fn for_repair(mut self) -> Self { self.selective = true; self }
 
     /// Switch the active marker while the caller holds the profile lease.
     /// Callers must also check for launcher-managed children from older builds.
@@ -1215,6 +1495,14 @@ impl PreparedInstall {
             "a atualização pertence a outra instalação"
         );
         ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
+        if retain_only_active_and_rollback && self.selective
+            && let Some(active) = selected(root)
+            && active.has_hash_inventory() && active.asset_id == self.asset_id
+            && active.tag == self.tag && active.executable == self.executable
+            && active.archive_sha256.as_ref().is_some_and(|h| h.eq_ignore_ascii_case(&self.archive_sha256))
+        {
+            return selective_repair(root, active, &self.stage.path().join("payload"), cancel, begin_commit);
+        }
         let id = next_id(root)?;
         let directory = format!("{}-{id:039}", self.asset_id);
         let destination = root.join("versions").join(&directory);
@@ -1317,6 +1605,7 @@ pub(crate) fn prepare_from_source<N: FnMut(f32, String)>(
         executable,
         published: c.published.clone(),
         archive_sha256: c.sha256.clone(),
+        selective: false,
     })
 }
 
@@ -1830,6 +2119,95 @@ printf '%s\n' "$WINEPREFIX" "$PWD" "$@" > compat-proof.txt
         fs::write(parent.with_file_name("UnityPlayer.so"), b"CORRUPT").unwrap();
         assert!(validate_previous(root.path()).is_err());
         assert_eq!(selected(root.path()).unwrap().tag, "v2");
+    }
+
+    #[test]
+    fn selective_repair_keeps_active_and_untouched_files() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let client = Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+        let cancel = AtomicBool::new(false);
+        let zip = build_zip();
+        let (previous_candidate, older) = serve_zip(zip.clone(), 7, "v1");
+        let previous = install(path, &client, &previous_candidate, &cancel, 0, |_, _|{}).unwrap();
+        older.join().unwrap();
+        let (current_candidate, newer) = serve_zip(zip.clone(), 8, "v2");
+        let current = install(path, &client, &current_candidate, &cancel, 0, |_, _|{}).unwrap();
+        newer.join().unwrap();
+        assert_eq!(repair_estimate(path, &current, &current_candidate, &cancel), Some(RepairEstimate::default()));
+        let exe = executable_path(path, &current).unwrap();
+        let payload = exe.parent().unwrap();
+        let changed = payload.join("UnityPlayer.dll");
+        fs::write(&changed, b"LOCAL").unwrap();
+        let managers = payload.join("CostaLivre2_Data/globalgamemanagers");
+        fs::remove_file(&managers).unwrap();
+        fs::remove_dir(managers.parent().unwrap()).unwrap();
+        let healthy_when = fs::metadata(&exe).unwrap().modified().unwrap();
+        fs::write(payload.join("local-details.txt"), b"keep").unwrap();
+        assert_eq!(repair_estimate(path, &current, &current_candidate, &cancel),
+            Some(RepairEstimate { files: 2, bytes: 2 * b"synthetic local fixture".len() as u64 }));
+        let prep = || {
+            prepare_from_source(path, &current_candidate, &cancel, |_, _| {}, |file, _| {
+                fs::write(file, &zip)?;
+                Ok(())
+            }).unwrap().for_repair()
+        };
+        let launcher = lock(path).unwrap();
+        let profile = lease_profile(path).unwrap();
+        assert!(prep().activate_with_commit_and_retention(path, &cancel, || false, &launcher, &profile).is_err());
+        assert_eq!(fs::read(&changed).unwrap(), b"LOCAL");
+        let repaired = prep().activate_with_commit_and_retention(path, &cancel, || true, &launcher, &profile).unwrap();
+        assert_eq!(repaired.directory, current.directory);
+        assert_eq!(selected(path).unwrap().directory, current.directory);
+        assert_eq!(super::previous(path).unwrap().directory, previous.directory);
+        assert_eq!(fs::metadata(&exe).unwrap().modified().unwrap(), healthy_when);
+        assert_eq!(fs::read(payload.join("local-details.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(&changed).unwrap(), b"synthetic local fixture");
+        verify_installed_full(path, &current).unwrap();
+    }
+
+    #[test]
+    fn install_space_shows_package_plus_staging_and_checks_minimum() {
+        let space = InstallSpace { download: 14, expanded: Some(24), available: Some(INSTALL_RESERVE + 15) };
+        assert!(space.can_confirm()); // estimate alone may be biased by unverified ZIP metadata
+        assert_eq!(space.required(), INSTALL_RESERVE + 38);
+        assert!(!InstallSpace { available: Some(INSTALL_RESERVE + 14), ..space }.can_confirm());
+        assert!(InstallSpace { available: None, ..space }.can_confirm());
+        assert_eq!(InstallSpace { expanded: None, ..space }.required(), INSTALL_RESERVE + 14);
+    }
+
+    #[test]
+    fn zip_preflight_refuses_untrusted_counts_and_offsets() {
+        let bytes = build_zip();
+        let mut oversized = bytes.clone();
+        let size = bytes.len();
+        oversized[size - 12..size - 10].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(bounded_zip_expanded_size(&mut std::io::Cursor::new(oversized), size as u64).is_err());
+        let mut outside = bytes;
+        outside[size - 6..size - 2].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(bounded_zip_expanded_size(&mut std::io::Cursor::new(outside), size as u64).is_err());
+    }
+
+    #[test]
+    fn range_probe_checks_range_and_counts_zip_directory_without_installing() {
+        use std::net::TcpListener;
+        let zip = build_zip();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/game.zip", listener.local_addr().unwrap()).parse().unwrap();
+        let size = zip.len();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0;2048];
+            let read = stream.read(&mut buffer).unwrap();
+            let request = String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase();
+            assert!(request.contains(&format!("range: bytes=0-{}", size - 1)));
+            write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{size}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n", size - 1).unwrap();
+            stream.write_all(&zip).unwrap();
+        });
+        let candidate = Candidate { tag:"test".into(), archive: Archive::WindowsZip, asset_id:1,
+            size:size as u64, sha256:"00".repeat(32), url, published:String::new() };
+        assert_eq!(probe_zip_size(&candidate).unwrap(), 3 * b"synthetic local fixture".len() as u64);
+        server.join().unwrap();
     }
 
     #[test]

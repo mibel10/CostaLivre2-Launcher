@@ -11,3 +11,4 @@ pub mod reports;
 pub mod saves;
 pub mod social;
 pub mod storage_tools;
+pub mod invite_link;
