@@ -47,8 +47,6 @@ struct Preferences {
     #[serde(default)]
     reduce_motion: bool,
     #[serde(default)]
-    auto_launcher_update: bool,
-    #[serde(default)]
     background_downloads: bool,
     #[serde(default)]
     download_rate: u64,
@@ -132,14 +130,19 @@ struct Model {
     allow_older_once: Option<(String, Instant)>,
     platform: Platform,
     active: Option<Installed>,
-    active_display_check: Cell<Option<(u64, Instant, bool)>>,
+    disk_snapshot: Option<DisplayDisk>,
+    disk_probe_pending: bool,
+    disk_probe_after: Instant,
+    process_probe_revision: u64,
+    process_verifying: bool,
+    process_probe_notice: Option<String>,
     remote: Option<Candidate>,
     radar: Option<release::PatchRadar>,
     prepared: Option<install::PreparedInstall>,
     recovery: Option<String>,
     missing_runtime: Option<compat::MissingRuntime>,
     launcher_update: Option<distribution::Prepared>,
-    launcher_available: Option<String>,
+    launcher_available: Option<distribution::Update>,
     launcher_update_busy: bool,
     launcher_update_supported: bool,
     launcher_update_message: String,
@@ -194,7 +197,25 @@ struct Model {
     report_browser_message: Option<String>,
 }
 
+#[derive(PartialEq, Eq)]
+struct DisplayDisk {
+    active: Option<(u64, String, PathBuf)>,
+    valid: bool,
+    runner: Option<&'static str>,
+    has_previous: bool,
+}
+
+fn active_identity(active: Option<&Installed>) -> Option<(u64, String, PathBuf)> {
+    active.map(|v| (v.asset_id, v.directory.clone(), v.executable.clone()))
+}
+
+fn probe_game_profile(folder: &Path) -> Result<bool> {
+    Ok(install::probe_game_profile(folder)? || game_process::running(folder)?)
+}
+
 enum Notification {
+    DiskProbe(PathBuf, u64, DisplayDisk, Option<Result<bool>>),
+    ActivationDeferred(install::PreparedInstall),
     Checked { beta: bool, result: Result<ReleaseAvailability> },
     Progress(f32, String),
     Launched(Result<(Child, Option<saves::Observation>)>),
@@ -216,8 +237,8 @@ enum Notification {
     Restored(Result<(Installed, Option<PathBuf>)>),
     Friends(u64, Result<costa_livre_launcher::social::Snapshot>),
     BrowserOpened { report: bool, result: Result<()> },
-    LauncherUpdate(Result<Option<distribution::Prepared>>),
-    LauncherCatalog(Result<Option<String>>),
+    LauncherUpdate(Result<distribution::Prepared>),
+    LauncherCatalog(Result<Option<distribution::Update>>),
     OpenInstall(Result<()>),
     ShortcutCreated(Result<()>),
     Uninstalled(Result<Option<PathBuf>>),
@@ -387,6 +408,7 @@ impl Model {
     fn can_maintain(&self) -> bool {
         self.busy == Busy::Idle && !self.recovery_pending && !self.close_pending
             && !self.launch_pending && !self.game_running() && !self.friends_loading
+            && self.profile_error.is_none()
     }
 
     fn log_maintenance(&mut self, operation: Operation, outcome: Outcome, tag: Option<&str>) {
@@ -558,11 +580,11 @@ impl Model {
     }
 
     fn game_running(&self) -> bool {
-        self.child.is_some() || self.game_external
+        self.child.is_some() || self.game_external || self.process_verifying
     }
 
     fn profile_in_use(&self) -> Result<bool> {
-        Ok(install::probe_game_profile(&self.folder)? || game_process::running(&self.folder)?)
+        probe_game_profile(&self.folder)
     }
 
     fn advance_social_session(&mut self) {
@@ -594,24 +616,37 @@ impl Model {
         })
     }
 
-    // Progress redraws should not re-scan the Unity player on every update.
-    // Launch/install and repair still check the current filesystem directly.
-    fn active_complete_for_display(&self, now: Instant) -> bool {
-        let Some(installed) = self.active.as_ref() else {
-            return false;
-        };
-        if let Some((asset, until, valid)) = self.active_display_check.get() {
-            if asset == installed.asset_id && now < until {
-                return valid;
-            }
+    fn probe_disk(&mut self, tx: &mpsc::Sender<Notification>) {
+        let now = Instant::now();
+        if self.disk_probe_pending || now < self.disk_probe_after || self.busy == Busy::Restoring {
+            return;
         }
-        let valid = self.active_complete();
-        self.active_display_check.set(Some((
-            installed.asset_id,
-            now + Duration::from_millis(700),
-            valid,
-        )));
-        valid
+        self.disk_probe_pending = true;
+        self.disk_probe_after = now + Duration::from_secs(2);
+        let folder = self.folder.clone();
+        let active = self.active.clone();
+        let revision = self.process_probe_revision;
+        // Don't mistake the activation worker's own save-profile lease for a game.
+        let check_profile = self.busy != Busy::Downloading || self.prepared.is_some()
+            || self.child.is_some() || self.process_verifying;
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let result = check_profile.then(|| probe_game_profile(&folder));
+            let disk = DisplayDisk {
+                active: active_identity(active.as_ref()),
+                valid: active.as_ref().and_then(|v| install::executable_path(&folder, v).ok())
+                    .is_some_and(|p| install::valid_local_unity_player(&p)),
+                runner: active.as_ref().filter(|v| compat::uses_compat(&v.executable))
+                    .and_then(|_| compat::selected_runner(&folder).ok()).map(|r| r.label()),
+                has_previous: install::previous(&folder).is_some(),
+            };
+            let _ = tx.send(Notification::DiskProbe(folder, revision, disk, result));
+        });
+    }
+
+    fn refresh_disk_now(&mut self) {
+        self.disk_probe_after = Instant::now();
+        self.process_probe_revision = self.process_probe_revision.wrapping_add(1);
     }
 
     fn toast(&mut self, label: impl Into<String>, warning: bool) {
@@ -632,12 +667,13 @@ impl Model {
         let runtime = self.active.as_ref().is_some_and(|v| compat::uses_compat(&v.executable));
         ui.set_maintenance_linux(runtime);
         ui.set_maintenance_runtime(if runtime {
-            compat::selected_runner(&self.folder).map(|r| format!("Perfil selecionado: {}. Cada runtime mantém saves separados.", r.label()))
-                .unwrap_or_else(|_| "Escolha um runtime. Os perfis e saves existentes ficam separados.".into()).into()
+            self.disk_snapshot.as_ref().and_then(|disk| disk.runner)
+                .map(|label| format!("Perfil selecionado: {label}. Cada runtime mantém saves separados."))
+                .unwrap_or_else(|| "Escolha um runtime. Os perfis e saves existentes ficam separados.".into()).into()
         } else { "".into() });
         ui.set_invite_test_pending(self.invite_test_pending);
         ui.set_invite_test_status(self.invite_test_status.as_str().into());
-        let has_game = self.active_complete_for_display(Instant::now());
+        let has_game = self.disk_snapshot.as_ref().is_some_and(|disk| disk.valid);
         let downloading = self.busy == Busy::Downloading;
         let phase = self.transfer_phase.load(Ordering::Acquire);
         let committing = downloading && phase == TRANSFER_COMMITTING;
@@ -650,6 +686,8 @@ impl Model {
             "Abrindo…"
         } else if self.profile_error.is_some() && !downloading {
             "Perfil inacessível"
+        } else if self.process_verifying && !downloading {
+            "Verificando execução…"
         } else if running && !can_background_update {
             if self.launched_at.is_some() && !self.startup_noted { "Iniciando…" }
             else { "Processo em execução" }
@@ -746,7 +784,7 @@ impl Model {
                 && self.profile_error.is_none()
                 && !running
                 && !self.friends_helper
-                && install::previous(&self.folder).is_some(),
+                && self.disk_snapshot.as_ref().is_some_and(|disk| disk.has_previous),
         );
         ui.set_progress(self.progress);
         let folder = self
@@ -1076,7 +1114,7 @@ impl Model {
         if self.prefs.offline || self.launcher_update_busy || self.launcher_update.is_some() { return; }
         self.launcher_update_busy = true;
         self.launcher_update_message = "Buscando nova versão do launcher…".into();
-        std::thread::spawn(move || { let _ = tx.send(Notification::LauncherCatalog(distribution::check_version())); });
+        std::thread::spawn(move || { let _ = tx.send(Notification::LauncherCatalog(distribution::check_offer())); });
     }
 
     fn uninstall_game(&mut self, tx: mpsc::Sender<Notification>) {
@@ -1099,11 +1137,15 @@ impl Model {
             || self.launcher_update_busy || self.launcher_update.is_some() {
             return;
         }
+        let Some(offer) = self.launcher_available.clone() else {
+            self.check_launcher_catalog(tx);
+            return;
+        };
         self.launcher_update_busy = true;
-        self.launcher_update_message = "Consultando atualizações do launcher…".into();
+        self.launcher_update_message = format!("Baixando o launcher {}…", offer.version);
         let folder = self.folder.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Notification::LauncherUpdate(distribution::prepare(&folder)));
+            let _ = tx.send(Notification::LauncherUpdate(distribution::prepare(&folder, offer)));
         });
     }
 
@@ -1115,6 +1157,49 @@ impl Model {
 
     fn handle(&mut self, event: Notification, tx: &mpsc::Sender<Notification>) {
         match event {
+            Notification::DiskProbe(folder, revision, snapshot, profile) => {
+                self.disk_probe_pending = false;
+                if self.folder != folder || self.process_probe_revision != revision
+                    || snapshot.active != active_identity(self.active.as_ref())
+                {
+                    return;
+                }
+                self.disk_snapshot = Some(snapshot);
+                if let Some(profile) = profile {
+                    let was_running = self.game_running();
+                    match profile {
+                        Ok(running) => {
+                            self.process_verifying = false;
+                            self.game_external = running;
+                            self.profile_error = None;
+                            if let Some(notice) = self.process_probe_notice.take() {
+                                self.recovery = None;
+                                self.toast(notice, true);
+                                if self.busy != Busy::Downloading {
+                                    self.message = if running {
+                                        "O perfil confirmou que o jogo continua em execução.".into()
+                                    } else {
+                                        "O perfil confirmou que o jogo já fechou.".into()
+                                    };
+                                }
+                            }
+                        }
+                        Err(e) => self.profile_error = Some(format!("Não consegui verificar o perfil do jogo: {e:#}")),
+                    }
+                    if was_running != self.game_running() { self.advance_social_session(); }
+                }
+            }
+            Notification::ActivationDeferred(prepared) => {
+                self.prepared = Some(prepared);
+                // The worker verified that a game or profile lease is live.
+                if !self.game_running() {
+                    self.game_external = true;
+                    self.advance_social_session();
+                }
+                self.refresh_disk_now();
+                self.next_activation_probe = Instant::now() + Duration::from_millis(500);
+                self.message = "Arquivos verificados. Aguardando o jogo ou perfil ser liberado…".into();
+            }
             Notification::Interrupted(result) => {
                 use reliability::InstallCondition::*;
                 self.recovery_pending = false;
@@ -1182,9 +1267,13 @@ impl Model {
                         self.folder = location;
                         self.launcher_lock = lock;
                         self.active = install::selected(&self.folder);
-                        self.active_display_check.set(None);
+                        self.disk_snapshot = None;
+                        self.refresh_disk_now();
                         self.launcher_update = None;
                         self.profile_error = None;
+                        self.process_verifying = false;
+                        self.process_probe_notice = None;
+                        self.game_external = false;
                         self.missing_runtime = None;
                         self.allow_older_once = None;
                         self.republished_asset = None;
@@ -1224,12 +1313,12 @@ impl Model {
             Notification::LauncherCatalog(result) => {
                 self.launcher_update_busy = false;
                 self.launcher_update_message = match result {
-                    Ok(Some(version)) => {
-                        let label = format!("Launcher {version} disponível.");
-                        if self.launcher_available.as_deref() != Some(version.as_str()) {
-                            self.toast(format!("Launcher {version} disponível."), false);
+                    Ok(Some(offer)) => {
+                        let label = format!("Launcher {} disponível.", offer.version);
+                        if self.launcher_available.as_ref().map(|v| &v.version) != Some(&offer.version) {
+                            self.toast(label.clone(), false);
                         }
-                        self.launcher_available = Some(version);
+                        self.launcher_available = Some(offer);
                         label
                     }
                     Ok(None) => {
@@ -1258,7 +1347,8 @@ impl Model {
                 self.log_maintenance(Operation::Uninstall,
                     if result.is_ok() { Outcome::Succeeded } else { Outcome::Failed }, version.as_deref());
                 self.active = install::selected(&self.folder);
-                self.active_display_check.set(None);
+                self.disk_snapshot = None;
+                self.refresh_disk_now();
                 self.progress = 0.0;
                 self.maintenance_status = match result {
                     Ok(Some(path)) => format!("Jogo desativado, saves preservados. Restaram arquivos em {}.", path.display()),
@@ -1273,16 +1363,16 @@ impl Model {
             Notification::LauncherUpdate(result) => {
                 self.launcher_update_busy = false;
                 self.launcher_update_message = match result {
-                    Ok(Some(update)) => {
+                    Ok(update) => {
                         let msg = format!("Versão {} pronta. Reinicie para aplicar.", update.version);
                         self.launcher_update = Some(update);
                         msg
                     }
-                    Ok(None) => {
+                    Err(e) => {
                         self.launcher_available = None;
-                        "Nenhuma atualização publicada para esta versão.".into()
-                    },
-                    Err(e) => format!("Atualização não aplicada: {e:#}"),
+                        format!("Atualização não aplicada: {e:#}. Busque outra vez para confirmar o pacote.")
+                    }
+
                 };
             }
             Notification::BrowserOpened { report, result } => match (report, result) {
@@ -1347,6 +1437,7 @@ impl Model {
                             .and_then(|version| install::executable_path(&self.folder, version))
                             .and_then(|exe| game_process::record(&self.folder, child.id(), &exe));
                         self.child = Some(child);
+                        self.refresh_disk_now();
                         self.launched_at = Some(Instant::now());
                         self.startup_noted = false;
                         self.recovery = None;
@@ -1563,7 +1654,8 @@ impl Model {
                                 path.display()
                             ));
                         }
-                        self.active_display_check.set(None);
+                        self.disk_snapshot = None;
+                        self.refresh_disk_now();
                         self.active = Some(v);
                         self.recovery = None;
                         self.missing_runtime = None;
@@ -1599,7 +1691,8 @@ impl Model {
             Ok(active) => {
                 self.message = format!("{} instalada. Bora jogar.", active.tag);
                 self.toast("Instalação concluída. Pronto para jogar.", false);
-                self.active_display_check.set(None);
+                self.disk_snapshot = None;
+                self.refresh_disk_now();
                 self.active = Some(active);
                 self.republished_asset = None;
                 self.allow_older_once = None;
@@ -1652,10 +1745,25 @@ impl Model {
             }
             return true;
         }
-        let exit_status = self
-            .child
-            .as_mut()
-            .and_then(|child| child.try_wait().ok().flatten());
+        let child_status = self.child.as_mut().map(Child::try_wait).transpose();
+        let exit_status = match child_status {
+            Ok(status) => status.flatten(),
+            Err(e) => {
+                // Retire the failed handle; the independent profile/identity
+                // probe will confirm whether the game is still alive.
+                self.child.take();
+                self.launched_at = None;
+                self.launch_reference = None;
+                self.process_verifying = true;
+                self.refresh_disk_now();
+                self.process_probe_notice = Some(format!("O acompanhamento do processo falhou ({e})."));
+                self.recovery = Some("Não consegui acompanhar o processo do jogo. Verificando o perfil…".into());
+                if self.busy != Busy::Downloading {
+                    self.message = self.recovery.clone().unwrap_or_default();
+                }
+                return true;
+            }
+        };
         let game_closed = exit_status.is_some();
         if let Some(status) = exit_status {
             let shortly_after_start = self
@@ -1665,7 +1773,8 @@ impl Model {
             if let Some(child) = self.child.take() {
                 game_process::clear(&self.folder, child.id());
             }
-            self.game_external = self.profile_in_use().unwrap_or(false);
+            self.process_verifying = true;
+            self.refresh_disk_now();
             self.advance_social_session();
             let reference = self.launch_reference.take();
             if !status.success() {
@@ -1716,23 +1825,11 @@ impl Model {
                 });
                 return true;
             }
-            if !self.friends_helper && !self.launch_pending && Instant::now() >= self.next_activation_probe {
+            if !self.friends_helper && !self.launch_pending && !self.game_running()
+                && Instant::now() >= self.next_activation_probe
+            {
                 self.next_activation_probe = Instant::now() + Duration::from_millis(500);
-                let status = self.profile_in_use();
-                let lease = match status {
-                    Ok(true) => return game_closed,
-                    Ok(false) if self.game_running() => return game_closed,
-                    Ok(false) => match install::lease_profile(&self.folder) {
-                        Ok(lease) => Ok(lease),
-                        Err(_)
-                            if install::probe_game_profile(&self.folder).is_ok_and(|busy| busy) =>
-                        {
-                            return game_closed;
-                        }
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e),
-                };
+                self.refresh_disk_now(); // Ignore a probe racing the activation worker’s own lease.
                 let prepared = self.prepared.take().expect("verificado acima");
                 let folder = self.folder.clone();
                 let cancel = self.cancel.clone();
@@ -1741,6 +1838,20 @@ impl Model {
                 let tx = tx.clone();
                 self.message = "Aplicando os arquivos verificados…".into();
                 std::thread::spawn(move || {
+                    let lease = match probe_game_profile(&folder) {
+                        Ok(true) => {
+                            let _ = tx.send(Notification::ActivationDeferred(prepared));
+                            return;
+                        }
+                        Ok(false) => match install::lease_profile(&folder) {
+                            Err(_) if install::probe_game_profile(&folder).is_ok_and(|busy| busy) => {
+                                let _ = tx.send(Notification::ActivationDeferred(prepared));
+                                return;
+                            }
+                            result => result,
+                        },
+                        Err(e) => Err(e),
+                    };
                     let result = match lease {
                         Ok(profile) => prepared.activate_with_commit_and_retention(&folder, &cancel, || {
                             if !claim_transfer(&phase, TRANSFER_COMMITTING) {
@@ -1837,7 +1948,6 @@ fn sync_preferences_controls(ui: &Launcher, persisted: &Preferences) {
     ui.set_invite_notifications(persisted.invite_notifications);
     ui.set_low_profile(persisted.low_profile);
     ui.set_reduce_motion(persisted.reduce_motion);
-    ui.set_auto_launcher_update(persisted.auto_launcher_update);
     ui.set_background_downloads(persisted.background_downloads);
     ui.set_download_rate(persisted.download_rate.min(10240) as i32);
 }
@@ -2191,7 +2301,6 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                 proposed.auto = ui.get_auto_update();
                 proposed.low_profile = ui.get_low_profile();
                 proposed.reduce_motion = ui.get_reduce_motion();
-                proposed.auto_launcher_update = ui.get_auto_launcher_update();
                 proposed.background_downloads = ui.get_background_downloads();
                 proposed.download_rate = ui.get_download_rate().clamp(0, 10240) as u64;
                 let beta_changed = m.prefs.beta != proposed.beta;
@@ -2201,9 +2310,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                     ui.set_preferences_status(format!("Preferências não alteradas: {e:#}").into());
                     return;
                 }
-                let check_launcher = proposed.auto_launcher_update && !m.prefs.auto_launcher_update;
                 m.prefs = proposed;
-                if check_launcher { m.check_launcher_catalog(tx.clone()); }
                 ui.set_preferences_status("".into());
                 if update_changed {
                     m.auto_declined = None;
@@ -2818,7 +2925,6 @@ fn main() -> Result<()> {
     ui.set_invite_notifications(prefs.invite_notifications);
     ui.set_low_profile(prefs.low_profile);
     ui.set_reduce_motion(prefs.reduce_motion);
-    ui.set_auto_launcher_update(prefs.auto_launcher_update);
     ui.set_launcher_version(distribution::VERSION.into());
     let launcher_update_supported = distribution::updates_supported();
     let update_error_file = root.join("launcher-update-error.txt");
@@ -2851,7 +2957,12 @@ fn main() -> Result<()> {
         }
     });
     let state = Rc::new(RefCell::new(Model {
-        active_display_check: Cell::new(None),
+        disk_snapshot: None,
+        disk_probe_pending: false,
+        disk_probe_after: Instant::now(),
+        process_probe_revision: 0,
+        process_verifying: false,
+        process_probe_notice: None,
         maintenance_history: history_text(&root),
         history_tasks,
         maintenance_cancellable: false,
@@ -2987,10 +3098,19 @@ fn main() -> Result<()> {
     let state_timer = Rc::clone(&state);
     let pad = RefCell::new(GamepadInput::new());
     let nav = RefCell::new(PadUi::default());
-    let mut next_game_probe = Instant::now();
     let mut progress_dirty = false;
+    #[cfg(target_os = "linux")]
+    let mut awaiting_update_ack = restarting;
     timer.start(TimerMode::Repeated, Duration::from_millis(55), move || {
         if let Some(ui) = weak.upgrade() {
+            #[cfg(target_os = "linux")]
+            if std::mem::take(&mut awaiting_update_ack) {
+                if let Err(err) = distribution::acknowledge_start() {
+                    eprintln!("Falha ao confirmar a atualização: {err:#}");
+                    let _ = ui.hide();
+                    return;
+                }
+            }
             let mut model = state_timer.borrow_mut();
             if !ui.get_install_open() && let Some((asset, _, _)) = model.install_offer.take() {
                 model.auto_declined = Some(asset);
@@ -3021,28 +3141,7 @@ fn main() -> Result<()> {
                 progress_dirty = false;
                 changed = true;
             }
-            if now >= next_game_probe && model.busy != Busy::Restoring {
-                next_game_probe = now + Duration::from_secs(2);
-                let was_running = model.game_running();
-                // Não confundir a própria trava, brevemente mantida pelo worker de ativação,
-                // com um jogo externo.
-                if model.busy != Busy::Downloading
-                    || model.prepared.is_some()
-                    || model.child.is_some()
-                {
-                    let (running, error) = match model.profile_in_use() {
-                        Ok(busy) => (busy, None),
-                        Err(e) => (false, Some(format!("Perfil inacessível: {e:#}"))),
-                    };
-                    model.game_external = running;
-                    changed |= model.profile_error != error;
-                    model.profile_error = error;
-                    if was_running != model.game_running() {
-                        model.advance_social_session();
-                        changed = true;
-                    }
-                }
-            }
+            model.probe_disk(&tx);
             if !model.prefs.offline && !model.close_pending && (ui.get_page() == 2 || model.prefs.invite_notifications)
                 && (model.game_running() || model.friends.as_ref().is_some_and(|v| v.live))
                 && Instant::now() >= model.next_friends_refresh
@@ -3099,6 +3198,15 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod transfer_tests {
     use super::*;
+
+    #[test]
+    fn removes_unused_launcher_update_preference_but_keeps_game_auto_update() {
+        let old: Preferences = serde_json::from_str(
+            r#"{"beta":false,"auto":true,"auto_launcher_update":true}"#,
+        ).unwrap();
+        assert!(old.auto);
+        assert!(serde_json::to_value(old).unwrap().get("auto_launcher_update").is_none());
+    }
 
     #[test]
     fn preference_read_error_never_turns_on_networking() {

@@ -35,9 +35,9 @@ struct GithubAsset {
     digest: Option<String>,
 }
 
-#[derive(Debug)]
-struct Update {
-    version: String,
+#[derive(Clone, Debug)]
+pub struct Update {
+    pub version: String,
     url: String,
     size: u64,
     sha256: String,
@@ -160,27 +160,30 @@ fn find_update(net: &reqwest::blocking::Client) -> Result<Option<Update>> {
     Ok(selected)
 }
 
-pub fn check_version() -> Result<Option<String>> {
-    Ok(find_update(&release::client()?)?.map(|update| update.version))
+pub fn check_offer() -> Result<Option<Update>> {
+    find_update(&release::client()?)
 }
 
-pub fn prepare(root: &Path) -> Result<Option<Prepared>> {
+pub fn check_version() -> Result<Option<String>> {
+    Ok(check_offer()?.map(|update| update.version))
+}
+
+pub fn prepare(root: &Path, update: Update) -> Result<Prepared> {
     ensure!(
         updates_supported(),
         "instale o launcher pelo Setup ou abra pelo AppImage"
     );
     let net = release::client()?;
-    let Some(update) = find_update(&net)? else {
-        return Ok(None);
-    };
+    // Install the exact asset the user saw. If the release changes, size/hash
+    // verification rejects it instead of silently picking another release.
     let response = net.get(&update.url).send()?.error_for_status()?;
     let mut file = NamedTempFile::new_in(root)?;
     verify_copy(response, file.as_file_mut(), &update)?;
     file.as_file().sync_all()?;
-    Ok(Some(Prepared {
+    Ok(Prepared {
         version: update.version,
         package: file,
-    }))
+    })
 }
 
 #[cfg(windows)]
@@ -243,8 +246,15 @@ pub fn apply(prepared: Prepared, root: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         let _ = root;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
         let live = app_image()?;
         let parent = live.parent().context("pasta do AppImage inválida")?;
+        // Reserve a private handoff directory before modifying the installed file.
+        let handoff = tempfile::Builder::new().prefix("cl2-ready-")
+            .permissions(fs::Permissions::from_mode(0o700)).tempdir()?;
+        let ready = handoff.path().join("ui");
         let mut file = NamedTempFile::new_in(parent)?;
         io::copy(
             &mut File::open(prepared.package.path())?,
@@ -263,18 +273,135 @@ pub fn apply(prepared: Prepared, root: &Path) -> Result<()> {
         old.persist(&backup)?;
         seal_executable(file.as_file())?;
         file.persist(&live)?;
-        if let Err(e) = Command::new(&live)
-            .arg("--launcher-update-handoff")
-            .env_remove("APPIMAGE")
-            .env_remove("APPDIR")
-            .env_remove("ARGV0")
-            .spawn()
-        {
-            fs::rename(&backup, &live).context("não consegui restaurar o AppImage anterior")?;
-            return Err(e).context("não consegui reiniciar, versão anterior restaurada");
+        let result = (|| -> Result<()> {
+            let mut child = Command::new(&live)
+                .arg("--launcher-update-handoff")
+                .env("CL2_LAUNCHER_READY", &ready)
+                .env_remove("APPIMAGE")
+                .env_remove("APPDIR")
+                .env_remove("ARGV0")
+                .spawn()?;
+            let result = wait_for_ready(&mut child, &ready, &prepared.version, Duration::from_secs(20));
+            if result.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            result
+        })();
+        if let Err(e) = result {
+            fs::rename(&backup, &live).with_context(|| format!(
+                "falha ao restaurar o AppImage anterior; a cópia de recuperação está em {}",
+                backup.display()
+            ))?;
+            return Err(e).context("a nova versão não iniciou; o AppImage anterior foi restaurado");
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_ready(
+    child: &mut std::process::Child,
+    ready: &Path,
+    version: &str,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let mut confirmed = None;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            bail!("a nova versão fechou antes de concluir a abertura ({status})");
+        }
+        if confirmed.is_some_and(|at: Instant| at.elapsed() >= Duration::from_millis(350)) {
+            return Ok(());
+        }
+        ensure!(start.elapsed() < timeout, "a nova versão não confirmou a abertura a tempo");
+        if confirmed.is_none() {
+            match File::open(ready) {
+                Ok(file) => {
+                    let mut proof = Vec::new();
+                    if file.take(64).read_to_end(&mut proof).is_ok() && proof == version.as_bytes() {
+                        confirmed = Some(Instant::now());
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn acknowledge_start() -> Result<()> {
+    let Some(ready) = std::env::var_os("CL2_LAUNCHER_READY") else {
+        // Backward compatible with versions that passed only the CLI flag.
+        return Ok(());
+    };
+    acknowledge_file(PathBuf::from(ready))
+}
+
+#[cfg(target_os = "linux")]
+fn acknowledge_file(ready: PathBuf) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = ready.parent().context("diretório de confirmação ausente")?;
+    let temporary = std::env::temp_dir().canonicalize()?;
+    ensure!(
+        ready.is_absolute() && ready.file_name().is_some_and(|v| v == "ui")
+            && root.file_name().and_then(|v| v.to_str()).is_some_and(|v| v.starts_with("cl2-ready-"))
+            && root.parent().and_then(|v| v.canonicalize().ok()) == Some(temporary),
+        "diretório de atualização inválido"
+    );
+    let metadata = fs::symlink_metadata(root)?;
+    ensure!(metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
+        "diretório de atualização não é privado");
+    fs::OpenOptions::new().create_new(true).write(true).open(ready)?
+        .write_all(VERSION.as_bytes()).context("confirmar abertura do launcher")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod readiness_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn rejects_process_that_exits_after_successful_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let mut child = Command::new("/bin/sh").args(["-c", "exit 23"]).spawn().unwrap();
+        let error = wait_for_ready(&mut child, &ready, VERSION, Duration::from_secs(2)).unwrap_err();
+        assert!(error.to_string().contains("fechou antes"));
+    }
+
+    #[test]
+    fn acknowledgement_is_private_and_cannot_overwrite() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new().prefix("cl2-ready-")
+            .permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let ready = dir.path().join("ui");
+        acknowledge_file(ready.clone()).unwrap();
+        assert_eq!(fs::read(&ready).unwrap(), VERSION.as_bytes());
+        assert!(acknowledge_file(ready).is_err());
+        assert!(acknowledge_file(dir.path().join("different")).is_err());
+    }
+
+    #[test]
+    fn only_matching_readiness_confirmation_allows_the_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        fs::write(&ready, b"0.0.0").unwrap();
+        let stale = wait_for_ready(&mut child, &ready, VERSION, Duration::from_millis(150));
+        fs::write(&ready, VERSION.as_bytes()).unwrap();
+        let confirmed = wait_for_ready(&mut child, &ready, VERSION, Duration::from_secs(2));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(stale.unwrap_err().to_string().contains("a tempo"));
+        assert!(confirmed.is_ok());
+    }
 }
 
 #[cfg(target_os = "linux")]
