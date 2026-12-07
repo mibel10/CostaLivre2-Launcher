@@ -9,6 +9,18 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+pub const STARTUP_GRACE: Duration = Duration::from_secs(15);
+
+/// A wrapper may report exit code zero even if its game window never appeared.
+pub fn launch_exit_message(status: ExitStatus, early: bool) -> Option<String> {
+    match (status.success(), early) {
+        (true, false) => None,
+        (true, true) => Some("O jogo encerrou logo depois de iniciar, sem retornar erro. Se a janela não apareceu, abra o log desta tentativa.".into()),
+        (false, true) => Some(format!("O jogo encerrou logo depois de iniciar ({status}).")),
+        (false, false) => Some(format!("O processo do jogo terminou com erro ({status}).")),
+    }
+}
+
 #[derive(Debug)]
 pub struct Readiness {
     pub ready: bool,
@@ -255,8 +267,7 @@ fn inspect_log(log: &[u8]) -> Option<Hint> {
         .map(|(_, hint)| *hint)
 }
 
-fn tail_if_fresh(path: &Path, started: SystemTime) -> Option<Vec<u8>> {
-    const MAX_BYTES: u64 = 128 * 1024;
+fn fresh_log(path: &Path, started: SystemTime) -> Option<File> {
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() {
         return None;
@@ -268,12 +279,27 @@ fn tail_if_fresh(path: &Path, started: SystemTime) -> Option<Vec<u8>> {
             return None;
         }
     }
-    let mut file = File::open(path).ok()?;
+    let file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.modified().ok()? < started {
         return None;
     }
-    file.seek(SeekFrom::Start(metadata.len().saturating_sub(MAX_BYTES)))
+    Some(file)
+}
+
+/// Only offer a real Player.log belonging to the launched profile and attempt.
+pub fn current_player_log(root: &Path, executable: &Path, started: SystemTime) -> Option<std::path::PathBuf> {
+    let profile = saves::profile_for_game(root, executable).ok()??;
+    let log = profile.join("Player.log");
+    fresh_log(&log, started)?;
+    Some(log)
+}
+
+fn tail_if_fresh(path: &Path, started: SystemTime) -> Option<Vec<u8>> {
+    const MAX_BYTES: u64 = 128 * 1024;
+    let mut file = fresh_log(path, started)?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(MAX_BYTES)))
         .ok()?;
     let mut data = Vec::new();
     file.take(MAX_BYTES).read_to_end(&mut data).ok()?;
@@ -306,7 +332,7 @@ pub fn diagnose_exit(
     });
     let fast = started
         .elapsed()
-        .is_ok_and(|elapsed| elapsed < Duration::from_secs(60));
+        .is_ok_and(|elapsed| elapsed < STARTUP_GRACE);
     let title = if fast {
         "O jogo fechou logo após abrir."
     } else {
@@ -344,6 +370,24 @@ pub fn diagnose_exit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn early_success_is_diagnostic_but_normal_shutdown_is_not_an_error() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        let clean = ExitStatus::from_raw(0);
+        #[cfg(unix)]
+        let failed = ExitStatus::from_raw(1 << 8);
+        #[cfg(windows)]
+        let failed = ExitStatus::from_raw(1);
+        assert!(launch_exit_message(clean, true).unwrap().contains("sem retornar erro"));
+        assert!(launch_exit_message(clean, false).is_none());
+        assert!(launch_exit_message(failed, true).unwrap().contains("logo depois de iniciar"));
+        assert!(launch_exit_message(failed, false).unwrap().contains("terminou com erro"));
+    }
 
     #[test]
     fn no_install_has_actionable_result_and_no_side_effects() {

@@ -67,6 +67,12 @@ Instale **Proton via [umu-launcher](https://github.com/Open-Wine-Components/umu-
 
 O perfil fica em `proton-prefix` ou `wine-prefix` dentro da pasta do launcher e não é substituído quando o jogo atualiza. Builds Linux antigas já instaladas ainda abrem direto. A primeira troca de uma instalação Linux nativa para a edição Windows exige clicar em **Atualizar**, mesmo com atualização automática ligada. Essa troca preserva os saves Linux antigos no perfil original, mas **não os importa** para o perfil Windows.
 
+### Quando o jogo não abrir
+
+Se o processo fechar logo no início ou continuar sem uma janela confirmada, abra **Diagnóstico de abertura** no launcher. **Abrir log desta tentativa** abre o `Player.log` local, se a Unity chegou a gravá-lo; o launcher não exibe um log antigo nem o envia automaticamente. Se nem o runtime conseguiu iniciar a Unity, pode não existir log do jogo.
+
+No Linux, com o jogo fechado e outro runtime disponível (`wine`/`wine64` ou `umu-run` para Proton), **Selecionar e testar** troca para ele e abre a instalação existente. Seus saves continuam separados por perfil. O launcher não reinstala o jogo nem tenta outro runtime enquanto o perfil está em uso.
+
 ### Instalar Wine
 
 Se você tentar **Jogar** sem um runtime compatível, o launcher mostra **Instalar Wine** e abre as instruções dentro da aba **Jogar**. O botão **Documentação** do painel abre este guia no navegador, se você quiser. Ele não instala pacotes sozinho nem altera a instalação do jogo.

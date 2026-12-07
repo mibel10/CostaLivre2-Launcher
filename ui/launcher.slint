@@ -305,6 +305,9 @@ export component Launcher inherits Window {
     in property <string> radar-cities;
     in property <string> radar-missions;
     in property <string> recovery-message;
+    in property <string> launch-diagnostic;
+    in property <bool> launch-log-available;
+    in property <string> launch-alternative;
     in property <string> runtime-help;
     in property <string> runtime-hint;
     in property <bool> runtime-proton;
@@ -607,7 +610,9 @@ export component Launcher inherits Window {
             }
             if !root.runtime-guide-open: Action {
                 x: 18px; y: 194px; width: parent.width - 30px; height: 38px;
-                label: "Central de atualizações"; activated => { root.page = 3; }
+                label: root.launch-diagnostic == "" ? "Central de atualizações" : "Diagnóstico de abertura";
+                pad-focused: root.pad-focus == "launch-diagnosis";
+                activated => { root.page = root.launch-diagnostic == "" ? 3 : 6; }
             }
             if !root.runtime-guide-open: Action {
                 x: 18px; y: 240px; width: parent.width - 30px; height: 37px;
@@ -643,6 +648,8 @@ export component Launcher inherits Window {
                 location: root.maintenance-location; runtime: root.maintenance-runtime;
                 busy: root.maintenance-busy; cancel-available: root.maintenance-cancel; linux: root.maintenance-linux; offline: root.offline;
                 offline-toggle-available: root.offline-toggle-available;
+                launch-diagnostic: root.launch-diagnostic; launch-log-available: root.launch-log-available;
+                launch-alternative: root.launch-alternative; pad-focus: root.pad-focus;
                 execute(action, path, proof) => { root.maintenance-action(action, path, proof); }
                 toggle-offline => { root.toggle-offline(); }
             }
@@ -917,11 +924,11 @@ export component Launcher inherits Window {
                 pad-focused: root.pad-focus == "play-installed"; label: "Jogar instalada";
                 activated => { root.play-installed(); } }
             Action { horizontal-stretch: 1; height: 100%; prominent: root.launcher-mode == 2;
-                pad-focused: root.pad-focus == "mode-updates";
-                label: root.can-cancel-transfer ? "Cancelar download" : "Atualizações";
+                pad-focused: root.pad-focus == (root.launch-diagnostic != "" && !root.can-cancel-transfer ? "launch-diagnosis" : "mode-updates");
+                label: root.can-cancel-transfer ? "Cancelar download" : root.launch-diagnostic != "" ? "Diagnóstico" : "Atualizações";
                 activated => {
                     if root.can-cancel-transfer { root.cancel-transfer(); }
-                    else { root.page = 3; root.set-mode(0); }
+                    else { root.set-page-with-mode(root.launch-diagnostic != "" ? 6 : 3); }
                 } }
         }
         Tag { x: parent.couch ? 50px : 16px; y: parent.height - (parent.couch ? 49px : 34px);
@@ -979,9 +986,9 @@ export component Launcher inherits Window {
             Text { x: 17px; y: 121px; width: parent.width - 18px; height: 40px; text: root.transfer-stage > 0 ? root.phase-title : root.launcher-update-status;
                 color: Colors.muted; font-size: clamp(parent.width * 0.049, 12px, 17px); wrap: word-wrap; overflow: elide; }
             Action { x: 17px; y: 168px; width: parent.width - 18px; height: 46px;
-                label: root.can-cancel-transfer ? "Cancelar download" : "Central de atualizações";
-                pad-focused: root.pad-focus == (root.can-cancel-transfer ? "couch-cancel" : "mode-updates");
-                activated => { if root.can-cancel-transfer { root.cancel-transfer(); } else { root.set-page-with-mode(3); } } }
+                label: root.can-cancel-transfer ? "Cancelar download" : root.launch-diagnostic != "" ? "Diagnóstico" : "Central de atualizações";
+                pad-focused: root.pad-focus == (root.can-cancel-transfer ? "couch-cancel" : root.launch-diagnostic != "" ? "launch-diagnosis" : "mode-updates");
+                activated => { if root.can-cancel-transfer { root.cancel-transfer(); } else { root.set-page-with-mode(root.launch-diagnostic != "" ? 6 : 3); } } }
             Action { x: 17px; y: 221px; width: parent.width - 18px; height: 46px;
                 label: root.manage-installed ? "Gerenciar instalação" : "Pasta da biblioteca";
                 pad-focused: root.pad-focus == "manage"; activated => { root.open-manage(); } }

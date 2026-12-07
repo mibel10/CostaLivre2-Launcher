@@ -125,6 +125,9 @@ struct Model {
     recovery_pending: bool,
     save_observation: Option<saves::Observation>,
     launch_reference: Option<(PathBuf, SystemTime)>,
+    launch_generation: u64,
+    launch_diagnostic: Option<String>,
+    pending_exit: Option<(std::process::ExitStatus, bool)>,
     active_transfer: Option<(Operation, String)>,
     republished_asset: Option<(u64, String)>,
     allow_older_once: Option<(String, Instant)>,
@@ -202,6 +205,7 @@ struct DisplayDisk {
     active: Option<(u64, String, PathBuf)>,
     valid: bool,
     runner: Option<&'static str>,
+    alternate: Option<compat::Runner>,
     has_previous: bool,
 }
 
@@ -227,7 +231,8 @@ enum Notification {
     Exported(Result<(PathBuf, String)>),
     Moved(Result<(PathBuf, Arc<install::LauncherLock>)>),
     Readiness(launcher_health::Readiness, Result<Option<String>>),
-    ExitDiagnosis(PathBuf, Option<String>),
+    ExitDiagnosis(u64, PathBuf, Option<String>),
+    PlayerLogOpened(u64, Result<()>),
     ObservationDone(PathBuf, Result<()>),
     Prepared(Result<install::PreparedInstall>),
     Activated(Result<Installed>),
@@ -459,6 +464,11 @@ impl Model {
                     Ok(()) => {
                         self.missing_runtime = None;
                         self.allow_older_once = None;
+                        // Player.log is resolved through the selected prefix; never
+                        // expose a different profile's log after a manual switch.
+                        self.launch_reference = None;
+                        self.launch_generation = self.launch_generation.wrapping_add(1);
+                        self.refresh_disk_now();
                         format!("{} selecionado. Seus saves do outro runtime continuam no perfil anterior.", runner.label())
                     }
                     Err(e) => format!("Não troquei o runtime: {e:#}"),
@@ -638,6 +648,8 @@ impl Model {
                     .is_some_and(|p| install::valid_local_unity_player(&p)),
                 runner: active.as_ref().filter(|v| compat::uses_compat(&v.executable))
                     .and_then(|_| compat::selected_runner(&folder).ok()).map(|r| r.label()),
+                alternate: active.as_ref().filter(|v| compat::uses_compat(&v.executable))
+                    .and_then(|_| compat::available_alternative(&folder)),
                 has_previous: install::previous(&folder).is_some(),
             };
             let _ = tx.send(Notification::DiskProbe(folder, revision, disk, result));
@@ -734,6 +746,9 @@ impl Model {
                 && (!downloading || self.prefs.background_downloads),
         );
         ui.set_recovery_message(self.recovery.as_deref().unwrap_or_default().into());
+        ui.set_launch_diagnostic(self.launch_diagnostic.as_deref().unwrap_or_default().into());
+        ui.set_launch_log_available(self.launch_reference.is_some());
+        ui.set_launch_alternative(self.alternative_runner().map_or("", |runner| runner.label()).into());
         ui.set_runtime_help(self.missing_runtime.map_or("", compat::MissingRuntime::button).into());
         ui.set_launcher_update_status(self.launcher_update_message.clone().into());
         ui.set_launcher_update_available(self.launcher_available.is_some() || self.launcher_update.is_some());
@@ -968,6 +983,61 @@ impl Model {
         );
     }
 
+    fn alternative_runner(&self) -> Option<compat::Runner> {
+        if self.launch_diagnostic.is_none() || !self.can_maintain() {
+            return None;
+        }
+        let snapshot = self.disk_snapshot.as_ref()?;
+        if snapshot.active != active_identity(self.active.as_ref()) {
+            return None;
+        }
+        snapshot.alternate
+    }
+
+    fn retry_alternative(&mut self, tx: &mpsc::Sender<Notification>) {
+        let Some(expected) = self.alternative_runner() else { return; };
+        // Re-check even when the button was painted from a cached disk probe.
+        if compat::available_alternative(&self.folder) != Some(expected) {
+            self.refresh_disk_now();
+            self.toast("O outro runtime não está mais disponível.", true);
+            return;
+        }
+        match compat::set_runner(&self.folder, expected) {
+            Ok(()) => {
+                self.allow_older_once = None;
+                self.missing_runtime = None;
+                self.refresh_disk_now();
+                self.play(tx);
+            }
+            Err(e) => self.toast(format!("Não troquei o runtime: {e:#}"), true),
+        }
+    }
+
+    fn open_player_log(&self, tx: &mpsc::Sender<Notification>) {
+        let generation = self.launch_generation;
+        let Some((exe, started)) = self.launch_reference.clone() else { return; };
+        let folder = self.folder.clone();
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<()> {
+                let path = launcher_health::current_player_log(&folder, &exe, started)
+                    .context("Esta tentativa ainda não gerou um Player.log novo.")?;
+                let path = path.canonicalize()?;
+                #[cfg(windows)]
+                let status = Command::new("notepad.exe").arg(path).spawn();
+                #[cfg(not(windows))]
+                let status = Command::new("xdg-open").arg(path).status();
+                #[cfg(windows)]
+                status.context("não consegui abrir o Bloco de Notas")?;
+                #[cfg(not(windows))]
+                anyhow::ensure!(status.context("não consegui abrir o visualizador de texto")?.success(),
+                    "o sistema não conseguiu abrir o log");
+                Ok(())
+            })();
+            let _ = tx.send(Notification::PlayerLogOpened(generation, result));
+        });
+    }
+
     fn play(&mut self, tx: &mpsc::Sender<Notification>) {
         if self.launch_pending || self.close_pending || self.game_running()
             || self.busy == Busy::Restoring
@@ -995,6 +1065,9 @@ impl Model {
         let lock = Arc::clone(&self.launcher_lock);
         let tx = tx.clone();
         self.missing_runtime = None;
+        self.launch_generation = self.launch_generation.wrapping_add(1);
+        self.launch_diagnostic = None;
+        self.pending_exit = None;
         self.launch_pending = true;
         let override_warning = self.allow_older_once.take().is_some_and(|(dir, until)|
             dir == version.directory && Instant::now() < until);
@@ -1172,6 +1245,18 @@ impl Model {
                             self.process_verifying = false;
                             self.game_external = running;
                             self.profile_error = None;
+                            if let Some((status, early)) = self.pending_exit.take() {
+                                if running {
+                                    // The child can be a runtime wrapper; its exit is not a crash
+                                    // if the actual player still owns the profile.
+                                    self.launch_diagnostic = None;
+                                    if self.busy != Busy::Downloading {
+                                        self.message = "O processo inicial encerrou, mas o perfil do jogo continua em uso.".into();
+                                    }
+                                } else {
+                                    self.finish_game_exit(status, early, tx);
+                                }
+                            }
                             if let Some(notice) = self.process_probe_notice.take() {
                                 self.recovery = None;
                                 self.toast(notice, true);
@@ -1265,6 +1350,9 @@ impl Model {
                 match result {
                     Ok((location, lock)) => {
                         self.folder = location;
+                        self.launch_generation = self.launch_generation.wrapping_add(1);
+                        self.launch_reference = None;
+                        self.launch_diagnostic = None;
                         self.launcher_lock = lock;
                         self.active = install::selected(&self.folder);
                         self.disk_snapshot = None;
@@ -1299,13 +1387,18 @@ impl Model {
                     Err(e) => format!("{}  Não consegui verificar a versão dos saves: {e:#}", check.message),
                 };
             }
-            Notification::ExitDiagnosis(folder, Some(hint)) if self.folder == folder => {
-                self.maintenance_status = hint.clone();
-                if !self.game_running() && self.busy != Busy::Downloading {
-                    self.recovery = Some(hint.clone());
+            Notification::ExitDiagnosis(generation, folder, Some(hint))
+                if self.folder == folder && self.launch_generation == generation && !self.game_running() =>
+            {
+                self.launch_diagnostic = Some(hint.clone());
+                if self.busy != Busy::Downloading {
                     self.message = hint;
                 }
             }
+            Notification::PlayerLogOpened(generation, Err(e)) if self.launch_generation == generation => {
+                self.toast(e.to_string(), true);
+            }
+            Notification::PlayerLogOpened(..) => {}
             Notification::ObservationDone(folder, Err(_)) if self.folder == folder => {
                 self.maintenance_status = "Não consegui confirmar em qual release o save mudou.".into();
             }
@@ -1462,6 +1555,7 @@ impl Model {
                             return;
                         }
                         self.report_stage = reports::Stage::Start;
+                        self.launch_diagnostic = Some(format!("Não foi possível iniciar o jogo: {err:#}"));
                         if let Some(runtime) = err.downcast_ref::<compat::MissingRuntime>() {
                             self.missing_runtime = Some(*runtime);
                             self.recovery = None;
@@ -1732,17 +1826,36 @@ impl Model {
         }
     }
 
+    fn finish_game_exit(
+        &mut self, status: std::process::ExitStatus, early: bool, tx: &mpsc::Sender<Notification>,
+    ) {
+        if let Some(message) = launcher_health::launch_exit_message(status, early) {
+            self.report_stage = reports::Stage::Start;
+            self.launch_diagnostic = Some(message.clone());
+            if self.busy != Busy::Downloading {
+                self.message = message;
+            }
+            if !status.success() && let Some((exe, started)) = self.launch_reference.clone() {
+                let folder = self.folder.clone();
+                let generation = self.launch_generation;
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let hint = launcher_health::diagnose_exit(&folder, &exe, status, started);
+                    let _ = tx.send(Notification::ExitDiagnosis(generation, folder, hint));
+                });
+            }
+        } else {
+            self.launch_diagnostic = None;
+            self.launch_reference = None;
+            if self.busy != Busy::Downloading {
+                self.message = "Jogo fechado.".into();
+            }
+        }
+    }
+
     fn tick(&mut self, tx: &mpsc::Sender<Notification>) -> bool {
         if self.toast.as_ref().is_some_and(|(_, _, until)| Instant::now() >= *until) {
             self.toast = None;
-            return true;
-        }
-        if !self.startup_noted && self.launched_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(15))
-            && self.child.is_some() {
-            self.startup_noted = true;
-            if self.busy != Busy::Downloading {
-                self.message = "Processo em execução. O launcher não confirma se a janela apareceu.".into();
-            }
             return true;
         }
         let child_status = self.child.as_mut().map(Child::try_wait).transpose();
@@ -1753,8 +1866,8 @@ impl Model {
                 // probe will confirm whether the game is still alive.
                 self.child.take();
                 self.launched_at = None;
-                self.launch_reference = None;
                 self.process_verifying = true;
+                self.launch_diagnostic = Some("Não foi possível acompanhar a janela. Você pode consultar o log desta tentativa.".into());
                 self.refresh_disk_now();
                 self.process_probe_notice = Some(format!("O acompanhamento do processo falhou ({e})."));
                 self.recovery = Some("Não consegui acompanhar o processo do jogo. Verificando o perfil…".into());
@@ -1766,40 +1879,31 @@ impl Model {
         };
         let game_closed = exit_status.is_some();
         if let Some(status) = exit_status {
-            let shortly_after_start = self
-                .launched_at
-                .take()
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+            let early = self.launched_at.take().is_some_and(|t| t.elapsed() < launcher_health::STARTUP_GRACE);
             if let Some(child) = self.child.take() {
                 game_process::clear(&self.folder, child.id());
             }
+            self.pending_exit = Some((status, early));
             self.process_verifying = true;
             self.refresh_disk_now();
             self.advance_social_session();
-            let reference = self.launch_reference.take();
-            if !status.success() {
-                if let Some((exe, epoch)) = reference {
-                    let folder = self.folder.clone();
-                    let tx = tx.clone();
-                    std::thread::spawn(move || {
-                        let hint = launcher_health::diagnose_exit(&folder, &exe, status, epoch);
-                        let _ = tx.send(Notification::ExitDiagnosis(folder, hint));
-                    });
-                }
-                self.report_stage = reports::Stage::Start;
-                let stage = if shortly_after_start {
-                    "Falha ao iniciar o jogo"
-                } else {
-                    "O jogo fechou com erro"
-                };
-                self.recovery = Some(format!("{stage} ({status})."));
-            }
             if self.busy != Busy::Downloading {
-                self.message = self
-                    .recovery
-                    .clone()
-                    .unwrap_or_else(|| "Jogo fechado.".into());
+                self.message = "O processo inicial encerrou. Verificando o perfil do jogo…".into();
             }
+        } else if !self.startup_noted
+            && self.launched_at.is_some_and(|at| at.elapsed() >= launcher_health::STARTUP_GRACE)
+            && self.child.is_some()
+        {
+            self.startup_noted = true;
+            let mut message = "O processo ainda está rodando, mas o launcher não consegue ver se a janela apareceu. Se não abriu, consulte o log.".to_owned();
+            if self.launch_reference.as_ref().is_some_and(|(exe, _)| compat::uses_compat(exe)) {
+                message.push_str(" Encerre a tentativa pelo gerenciador de tarefas antes de testar outro runtime.");
+            }
+            self.launch_diagnostic = Some(message);
+            if self.busy != Busy::Downloading {
+                self.message = "Processo em execução · janela não confirmada.".into();
+            }
+            return true;
         }
         if !self.game_running() && !self.launch_pending
             && let Some(observation) = self.save_observation.take()
@@ -2050,7 +2154,11 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let tx = tx.clone();
         ui.on_maintenance_action(move |action, destination, proof| {
             let mut m = model.borrow_mut();
-            m.maintain(action.as_str(), destination.as_str(), proof.as_str(), tx.clone());
+            match action.as_str() {
+                "play-log" => m.open_player_log(&tx),
+                "retry-runtime" => m.retry_alternative(&tx),
+                _ => m.maintain(action.as_str(), destination.as_str(), proof.as_str(), tx.clone()),
+            }
             if let Some(w) = weak.upgrade() { m.paint(&w); }
         });
     }
@@ -2470,6 +2578,9 @@ fn action_focus_key(label: &str) -> &'static str {
         "Trocar cidade" => "play-city",
         "Interface completa" => "mode-exit",
         "Downloads" => "mode-updates",
+        "Diagnóstico de abertura" => "launch-diagnosis",
+        "Abrir log desta tentativa" => "launch-log",
+        "Testar outro runtime" => "launch-retry",
         "Cancelar no sofá" => "couch-cancel",
         "Opções no sofá" => "couch-options",
         "Gerenciar instalação" => "manage",
@@ -2554,7 +2665,11 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             let id = if ui.get_launcher_mode() == 2 { "Cancelar no sofá" } else { "Downloads" };
             a.push((id, Launcher::invoke_cancel_transfer));
         } else {
-            a.push(("Downloads", |w| w.invoke_set_page_with_mode(3)));
+            if ui.get_launch_diagnostic().is_empty() {
+                a.push(("Downloads", |w| w.invoke_set_page_with_mode(3)));
+            } else {
+                a.push(("Diagnóstico de abertura", |w| w.invoke_set_page_with_mode(6)));
+            }
         }
         if ui.get_launcher_mode() == 2 {
             a.push(("Gerenciar instalação", Launcher::invoke_open_manage));
@@ -2588,6 +2703,9 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 a.push(("Ver release", Launcher::invoke_releases));
             } else if !ui.get_busy() {
                 a.push(("Buscar update", Launcher::invoke_refresh));
+            }
+            if !ui.get_launch_diagnostic().is_empty() {
+                a.push(("Diagnóstico de abertura", |w| w.invoke_set_page_with_mode(6)));
             }
             a.push(("Gerenciar instalação", Launcher::invoke_open_manage));
             if ui.get_launcher_update_available() {
@@ -2684,6 +2802,14 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             a.push(("Recriar rascunho", Launcher::invoke_generate_report));
         }
         6 => {
+            if !ui.get_launch_diagnostic().is_empty() {
+                if ui.get_launch_log_available() {
+                    a.push(("Abrir log desta tentativa", |w| w.invoke_maintenance_action("play-log".into(), "".into(), "".into())));
+                }
+                if !ui.get_launch_alternative().is_empty() {
+                    a.push(("Testar outro runtime", |w| w.invoke_maintenance_action("retry-runtime".into(), "".into(), "".into())));
+                }
+            }
             if ui.get_maintenance_cancel() {
                 a.push(("Cancelar manutenção", |launcher| launcher.invoke_maintenance_action("cancel".into(), "".into(), "".into())));
             }
@@ -2974,6 +3100,9 @@ fn main() -> Result<()> {
         recovery_pending: true,
         save_observation: None,
         launch_reference: None,
+        launch_generation: 0,
+        launch_diagnostic: None,
+        pending_exit: None,
         active_transfer: None,
         republished_asset: None,
         allow_older_once: None,

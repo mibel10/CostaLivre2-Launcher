@@ -31,11 +31,29 @@ pub enum Runner {
 }
 
 impl Runner {
+    pub fn alternative(self) -> Self {
+        match self {
+            Self::Wine => Self::Proton,
+            Self::Proton => Self::Wine,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Wine => "Wine",
             Self::Proton => "Proton",
         }
+    }
+}
+
+/// A choice shown for retry must actually be usable by this launcher.
+pub fn available_alternative(root: &Path) -> Option<Runner> {
+    #[cfg(target_os = "linux")]
+    return linux::available_alternative(root);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        None
     }
 }
 
@@ -208,6 +226,17 @@ pub(crate) mod linux {
         choose(root, &env::var_os("PATH").unwrap_or_default())
     }
 
+    pub(super) fn available_alternative(root: &Path) -> Option<Runner> {
+        alternative_with_path(root, &env::var_os("PATH").unwrap_or_default())
+    }
+
+    fn alternative_with_path(root: &Path, path: &std::ffi::OsStr) -> Option<Runner> {
+        let alternative = choose(root, path).ok()?.alternative();
+        alternative.binary(path)?;
+        is_prefix_dir(&alternative.prefix(root)).ok()?;
+        Some(alternative)
+    }
+
     pub(super) fn set_runner(root: &Path, runner: Runner) -> Result<()> {
         ensure!(
             !crate::game_process::running(root)?,
@@ -352,6 +381,27 @@ pub(crate) mod linux {
             let bin = folder.join(name);
             fs::write(&bin, b"#!/bin/sh\n").unwrap();
             fs::set_permissions(bin, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        #[test]
+        fn only_offers_an_installed_alternative() {
+            let root = tempfile::tempdir().unwrap();
+            let bin = tempfile::tempdir().unwrap();
+            let path = bin.path().as_os_str();
+            assert_eq!(alternative_with_path(root.path(), path), None);
+            let executable = |name: &str| {
+                let binary = bin.path().join(name);
+                fs::write(&binary, b"#!/bin/sh").unwrap();
+                fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            executable("wine");
+            executable("umu-run");
+            // With no existing profile, defaults to Proton.
+            assert_eq!(alternative_with_path(root.path(), path), Some(Runner::Wine));
+            fs::write(root.path().join(SELECTION), b"wine\n").unwrap();
+            assert_eq!(alternative_with_path(root.path(), path), Some(Runner::Proton));
+            fs::remove_file(bin.path().join("umu-run")).unwrap();
+            assert_eq!(alternative_with_path(root.path(), path), None);
         }
 
         #[test]
