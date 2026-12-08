@@ -1024,17 +1024,27 @@ mod tests {
         let surprise = source.join("versions/version-1/redirect");
         symlink("/", &surprise).unwrap();
         let cancel = AtomicBool::new(false);
+        // An initialized prefix without an authenticated helper must stay
+        // fail-closed. Test the file copier separately, not a fake Wine lease.
         assert!(move_install(&source, &target, &lock, &cancel, |_, _| ()).is_err());
         assert!(!target.exists());
+        let copy = |stage: &Path| {
+            Relocation { source: &source, stage, target: &target, cancel: &cancel,
+                notify: &mut |_, _| (), buffer_seen: 0, total_bytes: 1,
+                last_update: std::time::Instant::now() }.copy(Path::new(""), 0)
+        };
+        let invalid_stage = tempfile::tempdir().unwrap();
+        assert!(copy(invalid_stage.path()).is_err());
         fs::remove_file(surprise).unwrap();
-        let target = move_install(&source, &target, &lock, &cancel, |_, _| ()).unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        copy(stage.path()).unwrap();
         let prefix = target.join("wine-prefix");
         assert_eq!(
-            fs::read_link(prefix.join("dosdevices/z:")).unwrap(),
+            fs::read_link(stage.path().join("wine-prefix/dosdevices/z:")).unwrap(),
             Path::new("/")
         );
         assert_eq!(
-            fs::read_link(prefix.join("dosdevices/c:")).unwrap(),
+            fs::read_link(stage.path().join("wine-prefix/dosdevices/c:")).unwrap(),
             prefix.join("drive_c")
         );
     }
