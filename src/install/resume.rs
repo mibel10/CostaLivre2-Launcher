@@ -6,6 +6,7 @@ use reqwest::header::{self, HeaderMap, HeaderValue};
 
 const SCHEMA: u8 = 1;
 const MAX_METADATA: u64 = 16 * 1024;
+const MAX_RANGE_REQUESTS: usize = 8192;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -170,16 +171,19 @@ fn number(value: &str) -> Option<u64> {
     (!value.is_empty() && value.len() <= 20 && value.bytes().all(|b| b.is_ascii_digit()))
         .then(|| value.parse().ok()).flatten()
 }
-fn content_range(headers: &HeaderMap, offset: u64, size: u64) -> bool {
-    if headers.get_all(header::CONTENT_RANGE).iter().count() != 1 { return false; }
+fn content_range(headers: &HeaderMap, offset: u64, size: u64) -> Option<u64> {
+    if headers.get_all(header::CONTENT_RANGE).iter().count() != 1 { return None; }
     let parse = || {
         let value = headers.get(header::CONTENT_RANGE)?.to_str().ok()?.strip_prefix("bytes ")?;
         if value.len() > 70 { return None; }
         let (range, total) = value.split_once('/')?;
         let (start, end) = range.split_once('-')?;
-        Some(number(start)? == offset && number(end)? == size.checked_sub(1)? && number(total)? == size)
+        let start = number(start)?;
+        let end = number(end)?;
+        let total = number(total)?;
+        (start == offset && end >= start && end < total && total == size).then_some(end)
     };
-    parse() == Some(true)
+    parse()
 }
 
 #[derive(Debug)]
@@ -201,28 +205,33 @@ pub(super) async fn transfer(
 ) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
     let mut cache = Cache::open(directory, c)?;
-    for attempt in 0..3 {
+    let mut retries = 0usize;
+    let mut requests = 0usize;
+    loop {
+        ensure!(requests < MAX_RANGE_REQUESTS, TransferDiagnosis::ServiceUnavailable);
+        requests += 1;
         let result = attempt_download(client, &mut cache, c, cancel, limit, notify).await;
         match result {
-            Ok(()) => {
+            Ok(true) => {
                 let result = publish(&cache, c, archive, cancel, notify);
                 if result.as_ref().err().is_some_and(invalid_package) { cache.reset()?; }
                 return result;
             }
+            Ok(false) => continue,
             Err(error) => {
                 if invalid_package(&error) { cache.reset()?; }
-                if cancel.load(Ordering::Relaxed) || attempt == 2
+                if cancel.load(Ordering::Relaxed) || retries >= 2
                     || !(retryable_transfer(&error) || error.is::<RestartRange>() || error.is::<TruncatedBody>()) {
                     return Err(error);
                 }
-                let wait = Duration::from_secs(1 << attempt);
+                let wait = Duration::from_secs(1 << retries);
+                retries += 1;
                 notify((cache.offset()? as f32 / c.size as f32) * 0.72,
-                    format!("Download interrompido. Nova tentativa {}/3 em {} s…", attempt + 2, wait.as_secs()));
+                    format!("Download interrompido. Nova tentativa {}/3 em {} s…", retries + 1, wait.as_secs()));
                 until_cancel(tokio::time::sleep(wait), cancel).await?;
             }
         }
     }
-    unreachable!()
 }
 fn invalid_package(error: &anyhow::Error) -> bool {
     matches!(error.downcast_ref::<TransferDiagnosis>(), Some(TransferDiagnosis::PackageMismatch | TransferDiagnosis::PackageCorrupt))
@@ -236,14 +245,14 @@ fn require_space(available: u64, bytes: u64) -> Result<()> {
 async fn attempt_download(
     client: &Client, cache: &mut Cache, c: &Candidate, cancel: &AtomicBool,
     limit: u64, notify: &mut impl FnMut(f32, String),
-) -> Result<()> {
+) -> Result<bool> {
     use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
     let mut offset = cache.offset()?;
     notify((offset as f32 / c.size as f32) * 0.72, if offset > 0 {
         format!("Retomando: {}", transfer_status(offset, c.size, None))
     } else { "Conectando para baixar o pacote…".into() });
     ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
-    if offset == c.size { return Ok(()); }
+    if offset == c.size { return Ok(true); }
     require_space(fs2::available_space(&cache.directory)?, c.size - offset)?;
     let mut request = client.get(c.url.clone()).header(header::ACCEPT_ENCODING, "identity");
     if offset > 0 {
@@ -271,9 +280,11 @@ async fn attempt_download(
     ensure!(headers.get(header::CONTENT_ENCODING).is_none_or(|v| v == "identity"), TransferDiagnosis::PackageMismatch);
     let etag = validator(headers, header::ETAG, strong_etag);
     let modified = validator(headers, header::LAST_MODIFIED, valid_date_validator);
+    let mut expected_end = c.size - 1;
     match status {
         reqwest::StatusCode::PARTIAL_CONTENT if offset > 0 => {
-            ensure!(content_range(headers, offset, c.size), TransferDiagnosis::PackageMismatch);
+            expected_end = content_range(headers, offset, c.size)
+                .context(TransferDiagnosis::PackageMismatch)?;
             ensure!(cache.metadata.etag.as_ref().zip(etag.as_ref()).is_none_or(|(old, new)| old == new),
                 TransferDiagnosis::PackageMismatch);
             if cache.metadata.etag.is_none() {
@@ -295,7 +306,7 @@ async fn attempt_download(
         _ => bail!(TransferDiagnosis::PackageMismatch),
     }
     if let Some(length) = response.content_length() {
-        ensure!(length == c.size - offset, TransferDiagnosis::PackageMismatch);
+        ensure!(length == expected_end - offset + 1, TransferDiagnosis::PackageMismatch);
     }
     if etag.is_some() { cache.metadata.etag = etag; }
     if modified.is_some() { cache.metadata.last_modified = modified; }
@@ -313,7 +324,7 @@ async fn attempt_download(
         let mut pacer = DownloadPacer::new(limit);
         while let Some(chunk) = until_cancel(response.chunk(), cancel).await?? {
             written = written.checked_add(chunk.len() as u64).context("download acima do limite")?;
-            ensure!(written <= c.size, TransferDiagnosis::PackageMismatch);
+            ensure!(written <= expected_end + 1, TransferDiagnosis::PackageMismatch);
             pacer.pace(chunk.len(), cancel).await?;
             out.write_all(&chunk).await?;
             let now = Instant::now();
@@ -329,13 +340,14 @@ async fn attempt_download(
                 last = now;
             }
         }
-        ensure!(written == c.size, TruncatedBody);
+        ensure!(written == expected_end + 1, TruncatedBody);
         Ok(())
     }.await;
     // Drenar inclusive ao cancelar: nenhum worker mantém um handle no staging.
     out.flush().await?;
     out.get_ref().sync_all().await?;
-    received
+    received?;
+    Ok(expected_end + 1 == c.size)
 }
 
 fn publish(cache: &Cache, c: &Candidate, archive: &Path, cancel: &AtomicBool, notify: &mut impl FnMut(f32, String)) -> Result<()> {
@@ -464,6 +476,24 @@ mod tests {
         verified(root.path());
         assert_eq!(fs::metadata(root.path().join("downloads/package.partial")).unwrap().len(), c.size);
         assert!(worker.join().unwrap()[0].contains("range: bytes=8-\r\n"));
+    }
+
+    #[test]
+    fn valid_shorter_ranges_continue_from_their_verified_end_without_restarting() {
+        let root = tempfile::tempdir().unwrap();
+        let (c, worker) = server(vec![
+            Reply { status: 206, headers: format!("ETag: \"v1\"\r\nContent-Range: bytes 8-15/{}\r\n", BYTES.len()),
+                body: BYTES[8..16].into(), length: 8 },
+            Reply::range(16),
+        ]);
+        seed(&root.path().join("downloads"), &c, &BYTES[..8]);
+        run(&c, root.path(), &AtomicBool::new(false), &mut |_, text| {
+            assert!(!text.contains("tentativa"), "valid ranges must not consume the error retry budget");
+        }).unwrap();
+        verified(root.path());
+        let requests = worker.join().unwrap();
+        assert!(requests[0].contains("range: bytes=8-\r\n"));
+        assert!(requests[1].contains("range: bytes=16-\r\n"));
     }
 
     #[test]
