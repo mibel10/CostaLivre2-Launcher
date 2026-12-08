@@ -1,0 +1,139 @@
+//! A package library can be intentionally empty. Its identity, unlike active
+//! game markers, must survive uninstall and must be present on a reconnected disk.
+use crate::install;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}};
+
+const ID: &str = "library-id-v1";
+const POINTER: &str = "library-location.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Location { path: PathBuf, identity: String }
+
+fn direct(path: &Path, directory: bool) -> Result<fs::Metadata> {
+    let m = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(m.file_attributes() & 0x400 == 0, "biblioteca redirecionada");
+    }
+    ensure!(!m.file_type().is_symlink() && if directory { m.is_dir() } else { m.is_file() },
+        "registro ou biblioteca redirecionados");
+    Ok(m)
+}
+
+fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    ensure!(direct(path, false)?.len() <= limit, "registro da biblioteca excede o limite");
+    let mut data = Vec::new();
+    fs::File::open(path)?.take(limit + 1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= limit, "registro da biblioteca excede o limite");
+    Ok(data)
+}
+
+fn identity(root: &Path) -> Result<String> {
+    direct(root, true)?;
+    let id = String::from_utf8(read(&root.join(ID), 32)?)?;
+    ensure!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()), "identidade da biblioteca inválida");
+    Ok(id)
+}
+
+/// Only adopt a legacy directory while a selected installation proves its origin.
+/// Never manufacture this sentinel just because a missing disk's mountpoint exists.
+pub fn ensure_identity(root: &Path) -> Result<String> {
+    direct(root, true)?;
+    match fs::symlink_metadata(root.join(ID)) {
+        Ok(_) => return identity(root),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+        Err(e) => return Err(e.into()),
+    }
+    ensure!(install::selected(root).is_some(), "biblioteca sem identidade e sem instalação reconhecida");
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("não consegui identificar a biblioteca: {e}"))?;
+    let id = hex::encode(bytes);
+    let mut temp = tempfile::NamedTempFile::new_in(root)?;
+    temp.write_all(id.as_bytes())?;
+    temp.as_file().sync_all()?;
+    match temp.persist_noclobber(root.join(ID)) {
+        Ok(_) => {},
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => return identity(root),
+        Err(e) => return Err(e.into()),
+    }
+    install::sync_dir(root)?;
+    Ok(id)
+}
+
+pub fn remember(anchor: &Path, root: &Path) -> Result<()> {
+    ensure!(root.is_absolute(), "local da biblioteca deve ser absoluto");
+    let location = Location { path: root.to_owned(), identity: ensure_identity(root)? };
+    let mut temp = tempfile::NamedTempFile::new_in(anchor)?;
+    serde_json::to_writer(&mut temp, &location)?;
+    temp.as_file().sync_all()?;
+    temp.persist(anchor.join(POINTER))?;
+    install::sync_dir(anchor)
+}
+
+pub fn selected(anchor: &Path) -> Result<PathBuf> {
+    let data = match read(&anchor.join(POINTER), 16 * 1024) {
+        Ok(data) => data,
+        Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            return Ok(anchor.to_owned()),
+        Err(e) => return Err(e),
+    };
+    if let Ok(location) = serde_json::from_slice::<Location>(&data) {
+        ensure!(location.path.is_absolute() && identity(&location.path).ok().as_ref() == Some(&location.identity),
+            "biblioteca escolhida indisponível ou disco diferente; reconecte a biblioteca original");
+        return Ok(location.path);
+    }
+    // In-place upgrade of the old string pointer, never fallback to a new profile.
+    let path: PathBuf = serde_json::from_slice(&data).context("local da biblioteca inválido")?;
+    ensure!(path.is_absolute() && install::selected(&path).is_some(),
+        "biblioteca escolhida indisponível; reconecte o disco em vez de criar outro perfil");
+    remember(anchor, &path)?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn legacy(root: &Path) {
+        fs::create_dir_all(root.join("active")).unwrap();
+        fs::write(root.join("active/1.json"),
+            br#"{"tag":"v1","asset_id":1,"directory":"fixture","executable":"CostaLivre2.exe","published":""}"#).unwrap();
+    }
+
+    #[test]
+    fn moved_library_remains_recognized_after_uninstall_but_not_after_disk_replacement() {
+        let anchor = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        legacy(root.path());
+        remember(anchor.path(), root.path()).unwrap();
+        fs::remove_file(root.path().join("active/1.json")).unwrap();
+        assert!(install::selected(root.path()).is_none());
+        assert_eq!(selected(anchor.path()).unwrap(), root.path());
+        fs::remove_file(root.path().join(ID)).unwrap();
+        assert!(selected(anchor.path()).is_err());
+        assert!(!root.path().join(ID).exists());
+        fs::write(root.path().join(ID), b"ffffffffffffffffffffffffffffffff").unwrap();
+        assert!(selected(anchor.path()).is_err());
+    }
+
+    #[test]
+    fn legacy_pointer_is_upgraded_only_with_positive_installation_evidence() {
+        let anchor = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        fs::write(anchor.path().join(POINTER), serde_json::to_vec(root.path()).unwrap()).unwrap();
+        assert!(selected(anchor.path()).is_err());
+        assert!(!root.path().join(ID).exists());
+        legacy(root.path());
+        assert_eq!(selected(anchor.path()).unwrap(), root.path());
+        fs::remove_file(root.path().join("active/1.json")).unwrap();
+        assert_eq!(selected(anchor.path()).unwrap(), root.path());
+        let missing = root.path().join("disconnected");
+        fs::write(anchor.path().join(POINTER), serde_json::to_vec(&missing).unwrap()).unwrap();
+        assert!(selected(anchor.path()).is_err());
+        assert!(!missing.exists());
+    }
+}
