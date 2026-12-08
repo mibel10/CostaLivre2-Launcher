@@ -1,4 +1,6 @@
 //! Local save backups and observed release provenance.
+mod preferences;
+
 use crate::install::Installed;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -224,7 +226,16 @@ fn copy_files(stage: &Path, source: Vec<(fs::DirEntry, u64)>) -> Result<()> {
             options.mode(0o600);
         }
         let mut to = options.open(path)?;
-        copy_exact_snapshot(&from, &mut to, expected)?;
+        if entry.file_name().to_str().is_some_and(|name| name.starts_with("CostaPreferencias-")) {
+            ensure!(expected <= 64 * 1024 * 1024 + 40, "preferências excedem o limite do jogo; backup não publicado");
+            let mut raw = Vec::new();
+            copy_exact_snapshot(&from, &mut raw, expected)?;
+            let safe = preferences::sanitize(&raw)
+                .context("não consegui preservar o progresso das preferências com segurança")?;
+            to.write_all(&safe)?;
+        } else {
+            copy_exact_snapshot(&from, &mut to, expected)?;
+        }
         ensure!(
             from.metadata()?.modified()? == before,
             "save mudou durante o backup"
@@ -235,6 +246,11 @@ fn copy_files(stage: &Path, source: Vec<(fs::DirEntry, u64)>) -> Result<()> {
 }
 
 pub fn backup(root: &Path, profile: &Path) -> Result<Option<PathBuf>> {
+    backup_checked(root, profile, || Ok(()))
+}
+
+pub fn backup_checked(root: &Path, profile: &Path, validate_lease: impl Fn() -> Result<()>) -> Result<Option<PathBuf>> {
+    validate_lease()?;
     let source = save_files(profile, is_save, &mut 0)?;
     if source.is_empty() {
         return Ok(None);
@@ -246,11 +262,16 @@ pub fn backup(root: &Path, profile: &Path) -> Result<Option<PathBuf>> {
         .prefix("antes-de-voltar-")
         .tempdir_in(&parent)?;
     copy_files(stage.path(), source)?;
+    validate_lease()?;
     Ok(Some(stage.keep()))
 }
 
 /// Caller must hold the profile lease and ensure no managed game process is running.
 pub fn backup_all(root: &Path) -> Result<Option<PathBuf>> {
+    backup_all_checked(root, || Ok(()))
+}
+
+pub fn backup_all_checked(root: &Path, validate_lease: impl Fn() -> Result<()>) -> Result<Option<PathBuf>> {
     let native = profile()?;
     let mut profiles = vec![(
         if cfg!(windows) { "Windows" } else { "Linux" },
@@ -274,7 +295,7 @@ pub fn backup_all(root: &Path) -> Result<Option<PathBuf>> {
             profiles.push((label, path));
         }
     }
-    backup_profiles(root, profiles)
+    backup_profiles_checked(root, profiles, validate_lease)
 }
 
 #[cfg(target_os = "linux")]
@@ -331,16 +352,17 @@ fn regular_directory(path: &Path) -> Result<Option<PathBuf>> {
 }
 
 fn backup_profiles(root: &Path, profiles: Vec<(&'static str, PathBuf)>) -> Result<Option<PathBuf>> {
+    backup_profiles_checked(root, profiles, || Ok(()))
+}
+
+fn backup_profiles_checked(root: &Path, profiles: Vec<(&'static str, PathBuf)>, validate_lease: impl Fn() -> Result<()>) -> Result<Option<PathBuf>> {
+    validate_lease()?;
     let mut total = 0;
     let mut snapshots = Vec::new();
     for (label, profile) in profiles {
-        // This is a save backup, not a copy of the registry, PlayerPrefs, the
-        // preferences container or any launcher / social account files.
-        let files = save_files(
-            &profile,
-            |name| is_save(name) && !name.starts_with("CostaPreferencias-"),
-            &mut total,
-        )?;
+        // The mixed preference container is projected through a progress-only
+        // allowlist in copy_files, never copied wholesale with identity/secrets.
+        let files = save_files(&profile, is_save, &mut total)?;
         if !files.is_empty() {
             snapshots.push((label, files));
         }
@@ -369,6 +391,7 @@ fn backup_profiles(root: &Path, profiles: Vec<(&'static str, PathBuf)>) -> Resul
         .context("não consegui criar um nome para o backup")?;
     let completed = parent.join(format!("manual-{stamp}-{unique}"));
     ensure!(!completed.exists(), "já existe um backup com esse nome");
+    validate_lease()?;
     fs::rename(stage.path(), &completed)?;
     Ok(Some(completed))
 }
@@ -402,7 +425,7 @@ impl BuildIdentity {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Attribution {
     digest: String,
     build: BuildIdentity,
@@ -492,6 +515,59 @@ fn profile_key(path: &Path) -> String {
     hex::encode(Sha256::digest(path.as_os_str().as_encoded_bytes()))
 }
 
+fn stable_profile_key(root: &Path, path: &Path) -> String {
+    if let Ok(root) = root.canonicalize()
+        && let Ok(relative) = path.strip_prefix(&root)
+        && relative.components().next().is_some_and(|c| matches!(c.as_os_str().to_str(), Some("wine-prefix" | "proton-prefix")))
+    {
+        let mut sha = Sha256::new();
+        sha.update(b"cl2-compat-profile-v2\0");
+        sha.update(relative.as_os_str().as_encoded_bytes());
+        return hex::encode(sha.finalize());
+    }
+    profile_key(path)
+}
+
+/// Called under the profile lease, before copying the library. Upgrade legacy
+/// absolute-path keys only for actual in-prefix saves with matching fingerprints.
+/// Native saves keep their original identity; nothing in the save is rewritten.
+pub fn migrate_provenance_for_move(root: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut state = read_provenance(root)?;
+        let mut changed = false;
+        for prefix in ["wine-prefix", "proton-prefix"] {
+            for path in dedicated_profiles(&root.join(prefix))? {
+                let old = profile_key(&path);
+                let new = stable_profile_key(root, &path);
+                if old == new { continue; }
+                let current = fingerprint_dir(&path)?;
+                let Some(previous) = state.get(&old).cloned() else { continue; };
+                for (name, saved) in previous {
+                    if !saved.build.known() || current.get(&name) != Some(&saved.digest) { continue; }
+                    let target = state.entry(new.clone()).or_default();
+                    let replace = target.get(&name).is_none_or(|v| v.digest != saved.digest
+                        || v.build.published < saved.build.published);
+                    if replace { target.insert(name, saved); changed = true; }
+                }
+            }
+        }
+        if changed { write_provenance(root, &state)?; }
+    }
+    let _ = root;
+    Ok(())
+}
+
+fn write_provenance(root: &Path, state: &Provenance) -> Result<()> {
+    let bytes = serde_json::to_vec(state)?;
+    ensure!(bytes.len() as u64 <= PROVENANCE_LIMIT, "registro local dos saves atingiu o limite");
+    let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(root.join(PROVENANCE))?;
+    crate::install::sync_dir(root)
+}
+
 pub struct Observation {
     version: Installed,
     build: Option<BuildIdentity>,
@@ -531,7 +607,7 @@ impl Observation {
         let Some(build) = self.build else {
             return Ok(());
         };
-        let _lease = crate::install::lease_profile(root)?;
+        let _lease = crate::game_process::profile::lease_library(root)?;
         if self.runner != selected_runner(root, &self.version.executable)?
             || crate::game_process::running(root)?
         {
@@ -544,6 +620,7 @@ impl Observation {
         else {
             return Ok(());
         };
+        _lease.check()?;
         finish_observation(root, &path, self.before, build)
     }
 }
@@ -567,7 +644,7 @@ fn finish_observation(
         return Ok(());
     }
     let mut state = read_provenance(root)?;
-    let profile = state.entry(profile_key(path)).or_default();
+    let profile = state.entry(stable_profile_key(root, path)).or_default();
     for (name, digest) in changed {
         profile.insert(
             name,
@@ -577,16 +654,7 @@ fn finish_observation(
             },
         );
     }
-    let bytes = serde_json::to_vec(&state)?;
-    ensure!(
-        (bytes.len() as u64) <= PROVENANCE_LIMIT,
-        "registro local dos saves atingiu o limite"
-    );
-    let mut tmp = tempfile::NamedTempFile::new_in(root)?;
-    tmp.write_all(&bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(root.join(PROVENANCE))?;
-    Ok(())
+    write_provenance(root, &state)
 }
 
 /// Warning only when today's actual save bytes match a tracked newer release.
@@ -607,26 +675,28 @@ pub fn version_warning(root: &Path, version: &Installed) -> Result<Option<String
     else {
         return Ok(None);
     };
-    warning_for_profile(&path, &target, &state)
+    warning_for_profile(root, &path, &target, &state)
 }
 
 fn warning_for_profile(
+    root: &Path,
     path: &Path,
     target: &BuildIdentity,
     state: &Provenance,
 ) -> Result<Option<String>> {
-    let Some(previous) = state.get(&profile_key(path)) else {
-        return Ok(None);
-    };
+    // Retain legacy evidence until it is safely migrated; neither lookup infers
+    // a build from a filename or assigns provenance to different save bytes.
+    let previous = [stable_profile_key(root, path), profile_key(path)].into_iter()
+        .filter_map(|key| state.get(&key)).flat_map(|entries| entries.iter()).collect::<Vec<_>>();
     if !previous
-        .values()
-        .any(|saved| saved.build.known() && saved.build.published > target.published)
+        .iter()
+        .any(|(_, saved)| saved.build.known() && saved.build.published > target.published)
     {
         return Ok(None);
     }
     let current = fingerprint_dir(path)?;
     let newer = previous
-        .iter()
+        .into_iter()
         .filter(|(name, saved)| {
             saved.build.known()
                 && saved.build.published > target.published
@@ -672,12 +742,13 @@ mod tests {
         for private in [
             "prefs",
             "user.reg",
-            "CostaPreferencias-v1.0",
             "social-session.json",
             "Player.log",
         ] {
             fs::write(compat.path().join(private), b"private").unwrap();
         }
+        valid_save(&compat.path().join("CostaPreferencias-v1.0"),
+            br#"{"versao":1,"valores":[{"chave":"CostaProgress.XP","tipo":1,"inteiro":500},{"chave":"CostaResumeKey","tipo":3,"texto":"SECRET"}]}"#);
         let backup = backup_profiles(
             root.path(),
             vec![
@@ -695,7 +766,10 @@ mod tests {
             fs::read(backup.join("Wine-2/CostaBank-v1.json.0")).unwrap(),
             b"current progress"
         );
-        assert_eq!(fs::read_dir(backup.join("Wine-2")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(backup.join("Wine-2")).unwrap().count(), 2);
+        let preferences = fs::read(backup.join("Wine-2/CostaPreferencias-v1.0")).unwrap();
+        assert!(String::from_utf8_lossy(&preferences[40..]).contains("CostaProgress.XP"));
+        assert!(!String::from_utf8_lossy(&preferences[40..]).contains("SECRET"));
         let empty = tempfile::tempdir().unwrap();
         assert!(
             backup_profiles(root.path(), vec![("Linux", empty.path().to_owned())])
@@ -758,26 +832,26 @@ mod tests {
         finish_observation(root.path(), profile.path(), before, newer.clone()).unwrap();
         let state = read_provenance(root.path()).unwrap();
         assert!(
-            warning_for_profile(profile.path(), &older, &state)
+            warning_for_profile(root.path(), profile.path(), &older, &state)
                 .unwrap()
                 .unwrap()
                 .contains("beta-10")
         );
         assert!(
-            warning_for_profile(profile.path(), &newer, &state)
+            warning_for_profile(root.path(), profile.path(), &newer, &state)
                 .unwrap()
                 .is_none()
         );
 
         fs::write(&game_data, b"replaced or corrupt save").unwrap();
         assert!(
-            warning_for_profile(profile.path(), &older, &state)
+            warning_for_profile(root.path(), profile.path(), &older, &state)
                 .unwrap()
                 .is_none()
         );
         valid_save(&game_data, b"progress changed externally");
         assert!(
-            warning_for_profile(profile.path(), &older, &state)
+            warning_for_profile(root.path(), profile.path(), &older, &state)
                 .unwrap()
                 .is_none()
         );
@@ -852,11 +926,8 @@ mod tests {
         fs::write(profile.path().join("CostaBank-v1.json.0"), b"transaction").unwrap();
         fs::write(profile.path().join("CostaBank-v1.json.1"), b"older").unwrap();
         fs::write(profile.path().join("prefs"), b"authentication material").unwrap();
-        fs::write(
-            profile.path().join("CostaPreferencias-v1.0"),
-            b"migrated progress",
-        )
-        .unwrap();
+        valid_save(&profile.path().join("CostaPreferencias-v1.0"),
+            br#"{"versao":1,"valores":[{"chave":"CostaAch.buy_car","tipo":1,"inteiro":1},{"chave":"CostaRelayAddress","tipo":3,"texto":"SECRET"}]}"#);
         fs::write(
             profile
                 .path()
@@ -874,13 +945,63 @@ mod tests {
             b"older"
         );
         assert!(!saved.join("prefs").exists());
-        assert_eq!(
-            fs::read(saved.join("CostaPreferencias-v1.0")).unwrap(),
-            b"migrated progress"
-        );
+        let preferences = fs::read(saved.join("CostaPreferencias-v1.0")).unwrap();
+        assert!(super::preferences::sanitize(&preferences).is_ok());
+        let text = String::from_utf8_lossy(&preferences[40..]);
+        assert!(text.contains("CostaAch.buy_car"));
+        assert!(!text.contains("SECRET"));
         assert_eq!(
             fs::read(saved.join("CostaBank-v1.json.contratos-pendentes.1")).unwrap(),
             b"durable reward intent"
         );
+    }
+
+    #[test]
+    fn preferences_only_progress_is_backed_up_and_corruption_never_publishes_a_partial_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        valid_save(&profile.path().join("CostaPreferencias-v1.0"),
+            br#"{"versao":1,"valores":[{"chave":"CostaSlot2.CostaProgress.Perks","tipo":1,"inteiro":7}]}"#);
+        let saved = backup_profiles(root.path(), vec![("Windows", profile.path().to_owned())]).unwrap().unwrap();
+        assert!(saved.join("Windows-1/CostaPreferencias-v1.0").is_file());
+        fs::write(profile.path().join("CostaPreferencias-v1.0"), b"corrupted").unwrap();
+        assert!(backup_profiles(root.path(), vec![("Windows", profile.path().to_owned())]).is_err());
+        assert_eq!(fs::read_dir(root.path().join("save-backups")).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_provenance_is_migrated_before_moving_both_prefixes_without_inventing_attribution() {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let newer = BuildIdentity { tag: "new".into(), published: "2026-12-04T16:00:00Z".into() };
+        let older = BuildIdentity { tag: "old".into(), published: "2026-11-30T17:00:00Z".into() };
+        let mut state = Provenance::new();
+        for prefix in ["wine-prefix", "proton-prefix"] {
+            let relative = Path::new(prefix).join("drive_c/users/test").join(COMPAT_TAIL);
+            let path = source.path().join(&relative);
+            fs::create_dir_all(&path).unwrap();
+            valid_save(&path.join("CostaBank-v1.json.0"), b"new progress");
+            let path = path.canonicalize().unwrap();
+            let digest = fingerprint_dir(&path).unwrap()["CostaBank-v1.json.0"].clone();
+            state.insert(profile_key(&path), BTreeMap::from([
+                ("CostaBank-v1.json.0".into(), Attribution { digest, build: newer.clone() }),
+                ("CostaBank-solo-2.json.0".into(), Attribution { digest: "invalid".into(), build: newer.clone() }),
+            ]));
+            let destination = target.path().join(&relative);
+            fs::create_dir_all(&destination).unwrap();
+            fs::copy(path.join("CostaBank-v1.json.0"), destination.join("CostaBank-v1.json.0")).unwrap();
+        }
+        write_provenance(source.path(), &state).unwrap();
+        migrate_provenance_for_move(source.path()).unwrap();
+        fs::copy(source.path().join(PROVENANCE), target.path().join(PROVENANCE)).unwrap();
+        let migrated = read_provenance(target.path()).unwrap();
+        for prefix in ["wine-prefix", "proton-prefix"] {
+            let path = target.path().join(prefix).join("drive_c/users/test").join(COMPAT_TAIL).canonicalize().unwrap();
+            assert!(warning_for_profile(target.path(), &path, &older, &migrated).unwrap().is_some());
+            assert!(!migrated[&stable_profile_key(target.path(), &path)].contains_key("CostaBank-solo-2.json.0"));
+            valid_save(&path.join("CostaBank-v1.json.0"), b"different progress");
+            assert!(warning_for_profile(target.path(), &path, &older, &migrated).unwrap().is_none());
+        }
     }
 }

@@ -1,5 +1,8 @@
 //! Re-adopt the launcher-managed child after restarting the launcher.
 //! New players also hold the shared game.lock, including externally started games.
+pub mod profile;
+pub mod integrity;
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{

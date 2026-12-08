@@ -1,4 +1,6 @@
 //! Portable official archives and transactional, same-machine installation relocation.
+pub mod library;
+
 use crate::{
     game_process, install,
     release::{self, BundleProof, Candidate, MAX_ARCHIVE},
@@ -398,10 +400,18 @@ fn redirected(meta: &Metadata) -> bool {
 }
 
 fn skip_entry(relative: &Path) -> bool {
+    let runtime = relative.components().next().is_some_and(|c|
+        matches!(c.as_os_str().to_str(), Some("wine-prefix" | "proton-prefix")));
+    let helper_file = relative.file_stem().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("lease-"))
+        .is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+        && matches!(relative.extension().and_then(|n| n.to_str()), Some("req" | "result" | "alive" | "tmp"));
+    if runtime && helper_file && relative.parent().is_some_and(|p|
+        p.ends_with("AppData/Local/CostaLivre2Launcher/social")) { return true; }
     matches!(
         relative.as_os_str().to_str(),
         Some("launcher.lock" | "game.lock" | "game-process.json" | "library-location.json")
-    ) || relative.parent() == Some(Path::new("versions"))
+    ) || relative == Path::new("downloads").join(".lease")
+        || relative.parent() == Some(Path::new("versions"))
         && relative
             .file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with(".download-"))
@@ -632,13 +642,17 @@ pub fn move_install_with_gate<T>(
             );
         }
     }
-    let _profile = install::lease_profile(source)?;
+    let _profile = game_process::profile::lease_all_library(source)?;
     ensure!(
         !game_process::running(source)?,
         "feche o jogo antes de mover a instalação"
     );
     let active = install::selected(source).context("nenhuma instalação para mover")?;
     let previous = install::previous(source);
+    // Identity survives uninstall; normalize old path-based provenance BEFORE
+    // copying so a retry still compares identical metadata at both ends.
+    library::ensure_identity(source)?;
+    crate::saves::migrate_provenance_for_move(source)?;
     uncancelled(cancel)?;
     if let Ok(meta) = fs::symlink_metadata(&destination) {
         ensure!(meta.is_dir() && !redirected(&meta) && destination.canonicalize()? == destination,
@@ -646,12 +660,14 @@ pub fn move_install_with_gate<T>(
         let target = install::selected(&destination).context("cópia existente sem versão ativa")?;
         ensure!(target.directory == active.directory && target.asset_id == active.asset_id,
             "a cópia existente não corresponde à versão ativa");
-        let _target_lease = install::lease_profile(&destination)?;
+        let _target_lease = game_process::profile::lease_copy_target(&destination)?;
         ensure!(!game_process::running(&destination)?, "feche o jogo na pasta de destino");
         notify(0.1, "Comparando a cópia existente com a instalação atual…".into());
         compare_relocated_tree(&original, &destination, Path::new(""), 0, cancel, &mut vec![0; BUFFER * 2])?;
         install::verify_installed_full(&destination, &target)?;
         if let Some(previous) = &previous { install::verify_installed_full(&destination, previous)?; }
+        _profile.check()?;
+        _target_lease.check()?;
         ensure!(gate(), "operação cancelada");
         let result = commit(destination)?;
         notify(1.0, "Cópia existente revalidada. A pasta original foi preservada.".into());
@@ -696,6 +712,7 @@ pub fn move_install_with_gate<T>(
         "o jogo foi iniciado durante a cópia"
     );
     uncancelled(cancel)?;
+    _profile.check()?;
     ensure!(gate(), "operação cancelada");
     // Lock down publication. A caller-selected path must never replace an
     // existing file or folder.
@@ -951,6 +968,7 @@ mod tests {
 
     #[test]
     fn relocation_never_replaces_or_deletes_and_checks_game_lease() {
+        let _serial = game_process::profile::test_serial();
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
         installed_fixture(&source);
@@ -992,6 +1010,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn relocation_preserves_runtime_links_and_rejects_links_in_payload() {
+        let _serial = game_process::profile::test_serial();
         use std::os::unix::fs::symlink;
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().canonicalize().unwrap().join("source");
@@ -1021,6 +1040,7 @@ mod tests {
     }
     #[test]
     fn can_reuse_verified_copy_after_pointer_failure_but_not_with_changed_saves() {
+        let _serial = game_process::profile::test_serial();
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
         installed_fixture(&source);
@@ -1037,6 +1057,7 @@ mod tests {
 
     #[test]
     fn cancelled_move_never_publishes_a_destination() {
+        let _serial = game_process::profile::test_serial();
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
         installed_fixture(&source);

@@ -242,7 +242,7 @@ pub(crate) mod linux {
             !crate::game_process::running(root)?,
             "feche o jogo antes de trocar o runtime"
         );
-        let _lease = crate::install::lease_profile(root)
+        let _lease = crate::game_process::profile::lease_library(root)
             .context("feche o jogo antes de trocar o runtime")?;
         ensure!(
             !crate::game_process::running(root)?,
@@ -255,6 +255,7 @@ pub(crate) mod linux {
             Runner::Proton => b"proton\n",
         })?;
         file.as_file().sync_all()?;
+        _lease.check()?;
         file.persist(root.join(SELECTION))
             .context("não consegui salvar a escolha do runtime")?;
         fs::File::open(root)?.sync_all()?;
@@ -287,8 +288,13 @@ pub(crate) mod linux {
         exe: &Path,
         work: &Path,
         path: &std::ffi::OsStr,
-    ) -> Result<Command> {
+        ) -> Result<Command> {
         let runner = choose(root, path)?;
+        make_command_for_runner(root, exe, work, path, runner)
+    }
+
+    fn make_command_for_runner(root: &Path, exe: &Path, work: &Path,
+        path: &std::ffi::OsStr, runner: Runner) -> Result<Command> {
         let binary = must_have_binary(runner, path)?;
         let prefix = runner.prefix(root);
         match fs::DirBuilder::new().mode(0o700).create(&prefix) {
@@ -315,6 +321,21 @@ pub(crate) mod linux {
                 .env("PROTON_VERB", "waitforexitandrun");
         }
         Ok(command)
+    }
+
+    pub(crate) fn command_for_runner(root: &Path, exe: &Path, runner: Runner) -> Result<Command> {
+        let root = root.canonicalize()?;
+        let exe = exe.canonicalize()?;
+        let work = exe.parent().context("pasta do helper inválida")?;
+        make_command_for_runner(&root, &exe, work, &env::var_os("PATH").unwrap_or_default(), runner)
+    }
+
+    pub(crate) fn existing_bridge(root: &Path, runner: Runner) -> Result<Option<PathBuf>> {
+        let prefix = runner.prefix(root);
+        if !is_prefix_dir(&prefix)? { return Ok(None); }
+        let bridge = find_profile(&prefix, Path::new("AppData/Local/CostaLivre2Launcher"))?
+            .context("prefixo existente sem ponte Windows verificável; a manutenção não foi autorizada. Abra uma build compatível nesse perfil e tente novamente")?;
+        Ok(Some(bridge))
     }
 
     pub(super) fn command(root: &Path, exe: &Path, work: &Path) -> Result<Command> {
@@ -437,6 +458,7 @@ pub(crate) mod linux {
 
         #[test]
         fn explicit_switch_keeps_both_profiles_and_checks_without_creating_prefix() {
+            let _serial = crate::game_process::profile::test_serial();
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let path = root.as_os_str();
@@ -485,6 +507,7 @@ pub(crate) mod linux {
 
         #[test]
         fn selected_symlink_prefix_cannot_redirect_to_another_profile() {
+            let _serial = crate::game_process::profile::test_serial();
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let other = tempfile::tempdir().unwrap();

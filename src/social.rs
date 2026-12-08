@@ -177,10 +177,10 @@ pub fn refresh(
         crate::compat::linux::profile_path(root, "AppData/Local/CostaLivre2Launcher")?
             .context("Abra Online → Amigos no jogo e tente sincronizar novamente.")?
     } else {
-        root.to_owned()
+        native_bridge_root()
     };
     #[cfg(not(target_os = "linux"))]
-    let bridge_root = root.to_owned();
+    let bridge_root = native_bridge_root();
     let folder = bridge_root.join("social");
     #[cfg(unix)]
     {
@@ -259,7 +259,7 @@ pub fn refresh(
         if !evaluated_helper
             && now.elapsed() >= Duration::from_secs(4)
             && !in_game
-            && !install::game_in_use(root)
+            && !crate::game_process::profile::probe(root)?
         {
             evaluated_helper = true;
             if !allow_helper {
@@ -269,6 +269,7 @@ pub fn refresh(
             }
             let v = installed
                 .context("Instale uma versão compatível e abra o jogo para sincronizar.")?;
+            crate::game_process::integrity::ensure_launchable(root, v)?;
             let exe = install::executable_path(root, v)?;
             ensure!(
                 install::valid_local_unity_player(&exe),
@@ -320,6 +321,8 @@ pub fn refresh(
     ))
 }
 
+fn native_bridge_root() -> PathBuf { crate::game_process::profile::anchor() }
+
 fn clean_stale_requests(folder: &Path) {
     let Ok(entries) = fs::read_dir(folder) else {
         return;
@@ -352,6 +355,12 @@ fn clean_stale_requests(folder: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_ipc_is_at_the_stable_anchor_not_the_selected_package_library() {
+        let relocated = tempfile::tempdir().unwrap();
+        assert_eq!(native_bridge_root(), crate::game_process::profile::anchor());
+        assert_ne!(native_bridge_root(), relocated.path());
+    }
     #[test]
     fn filters_stale_or_wrong_nonce_and_keeps_real_empty_distinct_from_error() {
         let raw = br#"{"schema":"cl2-friends-v1","nonce":"abc","owner":"player123","status":"ok","utc":200,"friends":[]}"#;

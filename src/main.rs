@@ -124,6 +124,11 @@ fn claim_transfer(phase: &AtomicU8, next: u8) -> bool {
     phase.compare_exchange(TRANSFER_OPEN, next, Ordering::AcqRel, Ordering::Acquire).is_ok()
 }
 
+fn complete_intact_repair(phase: &AtomicU8, version: Installed) -> Result<Installed> {
+    anyhow::ensure!(claim_transfer(phase, TRANSFER_COMMITTING), "reparo cancelado antes da conclusão");
+    Ok(version)
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ReportDiscard { Recreate, Close }
 
@@ -147,6 +152,7 @@ struct Model {
     allow_older_once: Option<(String, Instant)>,
     platform: Platform,
     active: Option<Installed>,
+    integrity_blocked: bool,
     disk_snapshot: Option<DisplayDisk>,
     disk_probe_pending: bool,
     disk_probe_after: Instant,
@@ -232,7 +238,7 @@ fn active_identity(active: Option<&Installed>) -> Option<(u64, String, PathBuf)>
 }
 
 fn probe_game_profile(folder: &Path) -> Result<bool> {
-    Ok(install::probe_game_profile(folder)? || game_process::running(folder)?)
+    Ok(game_process::profile::probe(folder)? || game_process::running(folder)?)
 }
 
 enum Notification {
@@ -250,7 +256,7 @@ enum Notification {
     MaintDone(Operation, Result<String>),
     Exported(Result<(PathBuf, String)>),
     Moved(Result<(PathBuf, Arc<install::LauncherLock>)>),
-    Readiness(launcher_health::Readiness, Result<Option<String>>),
+    Readiness(launcher_health::Readiness, Result<Option<String>>, Result<()>),
     ExitDiagnosis(u64, PathBuf, Option<String>),
     PlayerLogOpened(u64, Result<()>),
     ObservationDone(PathBuf, Result<()>),
@@ -258,7 +264,7 @@ enum Notification {
     Activated(Result<Installed>),
     InstallCommitting,
     InviteTest(Result<()>),
-    RollbackReady(Result<(Installed, Option<PathBuf>, install::ProfileLease)>),
+    RollbackReady(Result<(Installed, Option<PathBuf>, game_process::profile::Lease)>),
     Restored(Result<(Installed, Option<PathBuf>)>),
     Friends(u64, Result<costa_livre_launcher::social::Snapshot>),
     BrowserOpened { report: bool, result: Result<()> },
@@ -346,17 +352,7 @@ impl std::fmt::Display for OlderSave {
 impl std::error::Error for OlderSave {}
 
 fn selected_library(anchor: &Path) -> Result<PathBuf> {
-    match fs::read(anchor.join("library-location.json")) {
-        Ok(bytes) => {
-            anyhow::ensure!(bytes.len() <= 16 * 1024, "local da biblioteca inválido");
-            let path: PathBuf = serde_json::from_slice(&bytes)?;
-            anyhow::ensure!(path.is_absolute() && path.is_dir() && install::selected(&path).is_some(),
-                "a biblioteca escolhida está indisponível; reconecte o disco em vez de criar outro perfil");
-            Ok(path)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(anchor.to_owned()),
-        Err(e) => Err(e.into()),
-    }
+    storage_tools::library::selected(anchor)
 }
 // Keep the existing pointer in place when a removable library is missing.
 fn select_library_with_recovery(anchor: &Path) -> Result<Option<PathBuf>> {
@@ -385,11 +381,7 @@ fn select_library_with_recovery(anchor: &Path) -> Result<Option<PathBuf>> {
 }
 
 fn save_library(anchor: &Path, location: &Path) -> Result<()> {
-    let f = tempfile::NamedTempFile::new_in(anchor)?;
-    serde_json::to_writer(f.as_file(), location)?;
-    f.as_file().sync_all()?;
-    f.persist(anchor.join("library-location.json"))?;
-    Ok(())
+    storage_tools::library::remember(anchor, location)
 }
 fn utc_day(seconds: u64) -> String {
     // Convert Unix days to a Gregorian calendar date.
@@ -472,9 +464,14 @@ impl Model {
                 self.maintenance_status = "Verificando arquivos e versão dos saves…".into();
                 std::thread::spawn(move || {
                     let _lock = lock;
+                    let full = (|| -> Result<()> {
+                        let _lease = game_process::profile::lease_all_library(&folder)?;
+                        let version = version.as_ref().context("nenhuma instalação para verificar")?;
+                        game_process::integrity::verify_and_clear_checked(&folder, version, || _lease.check())
+                    })();
                     let readiness = launcher_health::check(&folder, version.as_ref());
                     let warning = version.as_ref().map_or(Ok(None), |v| saves::version_warning(&folder, v));
-                    let _ = tx.send(Notification::Readiness(readiness, warning));
+                    let _ = tx.send(Notification::Readiness(readiness, warning, full));
                 });
             }
             "wine" | "proton" => {
@@ -500,9 +497,10 @@ impl Model {
                 std::thread::spawn(move || {
                     let _lock = lock;
                     let result = (|| -> Result<String> {
-                        let _lease = install::lease_profile(&folder)?;
+                        let _lease = game_process::profile::lease_all_library(&folder)?;
                         anyhow::ensure!(!game_process::running(&folder)?, "feche o jogo antes de fazer backup");
-                        let backup = saves::backup_all(&folder)?.context("nenhum progresso local reconhecido para copiar")?;
+                        let backup = saves::backup_all_checked(&folder, || _lease.check())?
+                            .context("nenhum progresso local reconhecido para copiar")?;
                         Ok(format!("Backup verificado: {}", backup.display()))
                     })();
                     let _ = tx.send(Notification::MaintDone(Operation::Backup, result));
@@ -640,7 +638,7 @@ impl Model {
     }
 
     fn active_complete(&self) -> bool {
-        self.active.as_ref().is_some_and(|v| {
+        !self.integrity_blocked && self.active.as_ref().is_some_and(|v| {
             install::executable_path(&self.folder, v)
                 .is_ok_and(|p| install::valid_local_unity_player(&p))
         })
@@ -707,7 +705,7 @@ impl Model {
         } else { "".into() });
         ui.set_invite_test_pending(self.invite_test_pending);
         ui.set_invite_test_status(self.invite_test_status.as_str().into());
-        let has_game = self.disk_snapshot.as_ref().is_some_and(|disk| disk.valid);
+        let has_game = !self.integrity_blocked && self.disk_snapshot.as_ref().is_some_and(|disk| disk.valid);
         let downloading = self.busy == Busy::Downloading;
         let phase = self.transfer_phase.load(Ordering::Acquire);
         let committing = downloading && phase == TRANSFER_COMMITTING;
@@ -755,7 +753,7 @@ impl Model {
         ui.set_action_text(action.into());
         ui.set_action_enabled(
             self.busy != Busy::Restoring
-                && !self.launch_pending
+                && !self.launch_pending && !self.recovery_pending
                 && self.profile_error.is_none()
                 && (!running || can_background_update)
                 && !downloading
@@ -765,7 +763,7 @@ impl Model {
         ui.set_has_game(has_game && !running && !self.friends_helper && !self.launch_pending);
         ui.set_can_play_installed(
             has_game
-                && !self.launch_pending
+                && !self.launch_pending && !self.recovery_pending
                 && self.profile_error.is_none()
                 && self.busy != Busy::Restoring
                 && !running
@@ -946,6 +944,7 @@ impl Model {
         }
 
         if self.close_pending || self.launch_pending || self.friends_loading
+            || self.recovery_pending
             || self.profile_error.is_some()
             || self.busy == Busy::Restoring
             || (self.busy == Busy::Downloading && !self.game_running())
@@ -990,6 +989,9 @@ impl Model {
         };
         if p.expires <= link::utc() { return ("O convite expirou. Peça um link novo.".into(), false); }
         if self.prefs.offline { return ("Convite salvo. Volte ao modo online para entrar.".into(), false); }
+        if self.integrity_blocked || self.recovery_pending {
+            return ("Verifique ou repare a instalação antes de abrir o convite.".into(), false);
+        }
         if self.active.as_ref().is_none_or(|v| v.tag != p.tag) {
             return (format!("Convite salvo para {}. Instale essa versão na aba Atualizações.", p.tag), false);
         }
@@ -1131,7 +1133,7 @@ impl Model {
     }
 
     fn play_request(&mut self, tx: &mpsc::Sender<Notification>, room: Option<costa_livre_launcher::invite_link::Pending>) {
-        if self.launch_pending || self.close_pending || self.game_running()
+        if self.launch_pending || self.close_pending || self.game_running() || self.recovery_pending || self.integrity_blocked
             || self.busy == Busy::Restoring
             || (self.busy == Busy::Downloading
                 && (!self.prefs.background_downloads
@@ -1170,6 +1172,9 @@ impl Model {
         std::thread::spawn(move || {
             let _lock = lock;
             let result = (|| -> Result<_> {
+                game_process::integrity::ensure_launchable(&folder, &version)?;
+                anyhow::ensure!(!game_process::profile::probe_for_launch(&folder)?,
+                    "o jogo já está aberto no perfil selecionado");
                 if !override_warning && let Ok(Some(warning)) = saves::version_warning(&folder, &version) {
                     return Err(OlderSave(warning).into());
                 }
@@ -1254,6 +1259,7 @@ impl Model {
         let cancel = Arc::clone(&self.cancel);
         let folder = self.folder.clone();
         let rate = self.prefs.download_rate.min(10240);
+        let phase = Arc::clone(&self.transfer_phase);
         std::thread::spawn(move || {
             let result = (|| -> Result<_> {
                 let mut repair_plan = None;
@@ -1265,7 +1271,12 @@ impl Model {
                     if let Some(estimate) = install::repair_estimate(&folder, installed, &candidate, &cancel) {
                         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "reparo cancelado");
                         if estimate.files == 0 {
-                            let _ = events.send(Notification::RepairIntact(installed.clone()));
+                            let _profile = game_process::profile::lease_library(&folder)?;
+                            anyhow::ensure!(!game_process::running(&folder)?, "feche o jogo antes de verificar o reparo");
+                            game_process::integrity::verify_and_clear_checked(&folder, installed, || _profile.check())?;
+                            _profile.check()?;
+                            let version = complete_intact_repair(&phase, installed.clone())?;
+                            let _ = events.send(Notification::RepairIntact(version));
                             return Ok(None);
                         }
                         repair_plan = Some(format!("Reparo: {} arquivo(s), {:.2} MiB. A release exige baixar o pacote inteiro.",
@@ -1315,7 +1326,7 @@ impl Model {
     }
 
     fn uninstall_game(&mut self, tx: mpsc::Sender<Notification>) {
-        if !self.can_maintain() || self.profile_in_use().unwrap_or(true) {
+        if !self.can_maintain() || game_process::profile::probe(&self.folder).unwrap_or(true) {
             self.maintenance_status = "Feche o jogo ou aguarde a tarefa atual.".into();
             return;
         }
@@ -1325,7 +1336,13 @@ impl Model {
         self.busy = Busy::Restoring;
         self.maintenance_status = "Removendo as versões gerenciadas…".into();
         std::thread::spawn(move || {
-            let _ = tx.send(Notification::Uninstalled(install::uninstall_registered(&root, &expected, &lock)));
+            let result = (|| {
+                storage_tools::library::ensure_identity(&root)?;
+                let _guard = game_process::profile::guard(&root)?;
+                _guard.check()?;
+                install::uninstall_registered(&root, &expected, &lock)
+            })();
+            let _ = tx.send(Notification::Uninstalled(result));
         });
     }
 
@@ -1360,6 +1377,10 @@ impl Model {
                 }
             }
             Notification::RepairIntact(version) => {
+                if self.transfer_phase.load(Ordering::Acquire) != TRANSFER_COMMITTING {
+                    self.finish_install(Err(anyhow::anyhow!("reparo cancelado antes da conclusão")));
+                    return;
+                }
                 self.install_checked_intact = true;
                 self.finish_install(Ok(version));
             }
@@ -1438,6 +1459,14 @@ impl Model {
                         if self.prefs.offline { self.message = status.into(); }
                         if !found.activated_target && found.current == Damaged {
                             self.recovery = Some(status.into());
+                            self.integrity_blocked = true;
+                            if let Some(version) = &self.active
+                                && let Err(e) = game_process::integrity::mark(&self.folder, version) {
+                                // Do not erase the only durable evidence when the damage
+                                // record cannot be persisted. Startup must inspect it again.
+                                self.maintenance_status = format!("{status} Não consegui gravar o bloqueio: {e:#}");
+                                return;
+                            }
                         }
                         self.log_maintenance(found.checkpoint.operation,
                             if found.activated_target { Outcome::Succeeded } else { Outcome::Interrupted }, Some(&found.checkpoint.tag));
@@ -1488,6 +1517,8 @@ impl Model {
                         self.launch_diagnostic = None;
                         self.launcher_lock = lock;
                         self.active = install::selected(&self.folder);
+                        self.integrity_blocked = self.active.as_ref().is_some_and(|v|
+                            game_process::integrity::blocked(&self.folder, v).unwrap_or(true));
                         self.disk_snapshot = None;
                         self.refresh_disk_now();
                         self.launcher_update = None;
@@ -1509,16 +1540,25 @@ impl Model {
                     }
                 }
             }
-            Notification::Readiness(check, warning) => {
+            Notification::Readiness(check, warning, full) => {
                 self.busy = Busy::Idle;
+                if full.is_ok() { self.integrity_blocked = false; self.recovery = None; }
+                else { self.integrity_blocked = self.active.as_ref().is_some_and(|version|
+                    game_process::integrity::blocked(&self.folder, version).unwrap_or(true)); }
                 self.missing_runtime = check.missing_runtime;
                 let tag = self.active.as_ref().map(|v| v.tag.clone());
-                self.log_maintenance(Operation::Verify, if check.ready { Outcome::Succeeded } else { Outcome::Failed }, tag.as_deref());
+                self.log_maintenance(Operation::Verify, if check.ready && full.is_ok() { Outcome::Succeeded } else { Outcome::Failed }, tag.as_deref());
                 self.maintenance_status = match warning {
                     Ok(Some(w)) => format!("{}  {}", check.message, w),
                     Ok(None) => check.message,
                     Err(e) => format!("{}  Não consegui verificar a versão dos saves: {e:#}", check.message),
                 };
+                match full {
+                    Ok(()) => self.maintenance_status.push_str(if self.active.as_ref().is_some_and(|v| v.has_hash_inventory()) {
+                        " Verificação completa SHA-256 concluída."
+                    } else { " Verificação legada concluída; esta versão não tem inventário SHA-256." }),
+                    Err(e) => self.maintenance_status = format!("Verificação completa não concluída: {e:#}. {}", self.maintenance_status),
+                }
             }
             Notification::ExitDiagnosis(generation, folder, Some(hint))
                 if self.folder == folder && self.launch_generation == generation && !self.game_running() =>
@@ -1573,6 +1613,8 @@ impl Model {
                 self.log_maintenance(Operation::Uninstall,
                     if result.is_ok() { Outcome::Succeeded } else { Outcome::Failed }, version.as_deref());
                 self.active = install::selected(&self.folder);
+                self.integrity_blocked = self.active.as_ref().is_some_and(|v|
+                    game_process::integrity::blocked(&self.folder, v).unwrap_or(true));
                 self.disk_snapshot = None;
                 self.refresh_disk_now();
                 self.progress = 0.0;
@@ -1866,7 +1908,8 @@ impl Model {
                 let tx = tx.clone();
                 std::thread::spawn(move || {
                     let (_lease, _lock) = (lease, lock);
-                    let result = install::activate_validated_previous(&folder, &old).map(|()| (old, backup));
+                    let result = _lease.check().and_then(|()| install::activate_validated_previous(&folder, &old))
+                        .map(|()| (old, backup));
                     let _ = tx.send(Notification::Restored(result));
                 });
             }
@@ -1888,6 +1931,8 @@ impl Model {
                         self.disk_snapshot = None;
                         self.refresh_disk_now();
                         self.active = Some(v);
+                        self.integrity_blocked = self.active.as_ref().is_some_and(|v|
+                            game_process::integrity::blocked(&self.folder, v).unwrap_or(true));
                         self.recovery = None;
                         self.missing_runtime = None;
                     }
@@ -1944,6 +1989,8 @@ impl Model {
                     has_previous,
                 });
                 self.active = Some(active);
+                self.integrity_blocked = self.active.as_ref().is_some_and(|v|
+                    game_process::integrity::blocked(&self.folder, v).unwrap_or(true));
                 self.refresh_disk_now();
                 self.republished_asset = None;
                 self.allow_older_once = None;
@@ -2104,8 +2151,8 @@ impl Model {
                             let _ = tx.send(Notification::ActivationDeferred(prepared));
                             return;
                         }
-                        Ok(false) => match install::lease_profile(&folder) {
-                            Err(_) if install::probe_game_profile(&folder).is_ok_and(|busy| busy) => {
+                        Ok(false) => match game_process::profile::lease_library(&folder) {
+                            Err(_) if game_process::profile::probe(&folder).is_ok_and(|busy| busy) => {
                                 let _ = tx.send(Notification::ActivationDeferred(prepared));
                                 return;
                             }
@@ -2114,13 +2161,21 @@ impl Model {
                         Err(e) => Err(e),
                     };
                     let result = match lease {
-                        Ok(profile) => prepared.activate_with_commit_and_retention(&folder, &cancel, || {
-                            if !claim_transfer(&phase, TRANSFER_COMMITTING) {
-                                return false;
-                            }
-                            let _ = tx.send(Notification::InstallCommitting);
-                            true
-                        }, &launcher_lock, &profile),
+                        Ok(profile) => {
+                            let activated = prepared.activate_with_commit_and_retention(&folder, &cancel, || {
+                                if profile.check().is_err() || !claim_transfer(&phase, TRANSFER_COMMITTING) {
+                                    return false;
+                                }
+                                let _ = tx.send(Notification::InstallCommitting);
+                                true
+                            }, &launcher_lock, profile.library());
+                            activated.and_then(|version| {
+                                if game_process::integrity::blocked(&folder, &version)? {
+                                    game_process::integrity::verify_and_clear(&folder, &version)?;
+                                }
+                                Ok(version)
+                            })
+                        },
                         Err(e) => {
                             drop(prepared);
                             Err(e.context(
@@ -2517,7 +2572,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let tx = tx.clone();
         ui.on_rollback(move || {
             let mut m = m.borrow_mut();
-            if m.busy != Busy::Idle || m.launch_pending || m.close_pending || m.game_running() || m.friends_loading || m.profile_in_use().unwrap_or(true) {
+            if m.busy != Busy::Idle || m.launch_pending || m.close_pending || m.game_running() || m.friends_loading || game_process::profile::probe(&m.folder).unwrap_or(true) {
                 return;
             }
             let Some(previous) = install::previous(&m.folder) else { return; };
@@ -2535,13 +2590,13 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
             std::thread::spawn(move || {
                 let _lock = lock;
                 let rollback = (|| {
-                    let lease = install::lease_profile(&folder)?;
+                    let lease = game_process::profile::lease_library(&folder)?;
                     let old = install::validate_previous(&folder)?;
                     anyhow::ensure!(old.asset_id == previous.asset_id && old.directory == previous.directory,
                         "a versão anterior mudou; confirme novamente");
                     let selected = install::selected(&folder).context("versão atual não selecionada")?;
                     let backup = saves::profile_for_game(&folder, &selected.executable)?
-                        .map(|profile| saves::backup(&folder, &profile))
+                        .map(|profile| saves::backup_checked(&folder, &profile, || lease.check()))
                         .transpose()?.flatten();
                     Ok((old, backup, lease))
                 })();
@@ -3366,6 +3421,8 @@ fn main() -> Result<()> {
         .into(),
     );
     let active = install::selected(&root);
+    let integrity_blocked = active.as_ref().is_some_and(|v|
+        game_process::integrity::blocked(&root, v).unwrap_or(true));
     let (tx, rx) = mpsc::channel();
     let (history_tasks, history_queue) = mpsc::channel::<(PathBuf, Operation, Outcome, Option<String>)>();
     let history_events = tx.clone();
@@ -3404,6 +3461,7 @@ fn main() -> Result<()> {
         allow_older_once: None,
         platform,
         active,
+        integrity_blocked,
         remote: None,
         radar: None,
         prepared: None,
@@ -3662,7 +3720,7 @@ mod transfer_tests {
     fn disconnected_library_never_creates_another_profile() {
         let root = tempfile::tempdir().unwrap();
         let missing = root.path().join("missing-drive");
-        save_library(root.path(), &missing).unwrap();
+        fs::write(root.path().join("library-location.json"), serde_json::to_vec(&missing).unwrap()).unwrap();
         assert!(selected_library(root.path()).is_err());
         assert!(!missing.exists());
         assert!(root.path().join("library-location.json").is_file());
@@ -3689,5 +3747,20 @@ mod transfer_tests {
         let open = AtomicU8::new(TRANSFER_OPEN);
         assert!(claim_transfer(&open, TRANSFER_COMMITTING));
         assert!(!claim_transfer(&open, TRANSFER_CANCELLED));
+    }
+
+    #[test]
+    fn intact_repair_cannot_report_success_after_cancellation_won_before_event_consumption() {
+        let version: Installed = serde_json::from_str(
+            r#"{"tag":"v1","asset_id":1,"directory":"fixture","executable":"CostaLivre2.exe","published":""}"#).unwrap();
+        let phase = AtomicU8::new(TRANSFER_OPEN);
+        assert!(claim_transfer(&phase, TRANSFER_CANCELLED));
+        assert!(complete_intact_repair(&phase, version.clone()).is_err());
+        let phase = AtomicU8::new(TRANSFER_OPEN);
+        let (tx, rx) = mpsc::channel();
+        tx.send(complete_intact_repair(&phase, version)).unwrap();
+        // The completion exists but the UI has not processed its notification.
+        assert!(!claim_transfer(&phase, TRANSFER_CANCELLED));
+        assert!(rx.recv().unwrap().is_ok());
     }
 }
