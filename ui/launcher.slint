@@ -334,6 +334,16 @@ export component Launcher inherits Window {
     in property <string> runtime-hint;
     in property <bool> runtime-proton;
     in-out property <bool> runtime-guide-open: false;
+    in-out property <bool> pc-check-open: false;
+    in property <bool> pc-check-busy: false;
+    in property <string> pc-check-summary;
+    in property <string> pc-check-video;
+    callback run-pc-check(bool);
+    public function open-pc-check() {
+        root.pc-check-open = true;
+        root.run-pc-check(false);
+    }
+
     in-out property <bool> reduce-motion: false;
     in property <bool> launcher-auto-available;
     in property <bool> launcher-can-check;
@@ -517,7 +527,31 @@ export component Launcher inherits Window {
 
     if root.launcher-mode == 0 && root.page == 0: Rectangle {
         x: root.content-x; y: root.content-top; width: parent.width - 2 * self.x; height: parent.height - root.content-top - root.bottom-space;
-        if !root.runtime-guide-open: Rectangle {
+        if root.pc-check-open: Panel {
+            width: 100%; height: 100%; clip: true;
+            Tag { x: 20px; y: 14px; text: "CENTRAL DO JOGO    /    COMPATIBILIDADE"; }
+            Name { x: 20px; y: 32px; width: parent.width - 40px; text: "Meu PC roda?"; }
+            Action { x: parent.width - 114px; y: 17px; width: 94px; height: 34px; label: "Voltar";
+                pad-focused: root.pad-focus == "pc-back"; activated => { root.pc-check-open = false; } }
+            ScrollView {
+                x: 20px; y: 79px; width: parent.width - 40px; height: max(32px, parent.height - 144px);
+                VerticalLayout {
+                    spacing: 12px; padding-right: 10px;
+                    Text { text: root.pc-check-summary; color: Colors.text; wrap: word-wrap; font-size: 15px; }
+                    Text { text: root.pc-check-video; color: Colors.mint; wrap: word-wrap; font-size: 15px; }
+                    Text { text: "O teste abre uma janela por alguns segundos e não baixa o jogo. Se você usa umu e ainda não tem Proton, o umu pode baixá-lo. Nenhum save é usado.";
+                        color: Colors.muted; wrap: word-wrap; font-size: 13px; }
+                }
+            }
+            HorizontalLayout {
+                x: 20px; y: parent.height - 52px; width: min(430px, parent.width - 40px); height: 36px; spacing: 8px;
+                Action { label: "Verificar este PC"; pad-focused: root.pad-focus == "pc-summary";
+                    available: !root.pc-check-busy; activated => { root.run-pc-check(false); } }
+                Action { label: "Testar vídeo"; pad-focused: root.pad-focus == "pc-video"; prominent: true;
+                    available: !root.pc-check-busy; activated => { root.run-pc-check(true); } }
+            }
+        }
+        if !root.pc-check-open && !root.runtime-guide-open: Rectangle {
             x: 0px; y: 0px; width: parent.width - root.update-width - 16px; height: 100%; clip: true;
             if !Colors.high-contrast: Rectangle {
                 y: parent.height * 0.43; width: 100%; height: parent.height * 0.43; clip: true;
@@ -565,7 +599,7 @@ export component Launcher inherits Window {
                     active: root.city == idx; activated => { root.city = idx; } }
             }
         }
-        if root.runtime-guide-open: Panel {
+        if !root.pc-check-open && root.runtime-guide-open: Panel {
             x: 0px; y: 0px; width: 100%; height: parent.height - 111px; clip: true;
             Rectangle {
                 y: 0px; height: 104px; width: 100%;
@@ -657,8 +691,12 @@ export component Launcher inherits Window {
                 label: root.manage-installed ? "Gerenciar instalação" : "Pasta da biblioteca";
                 pad-focused: root.pad-focus == "manage"; activated => { root.open-manage(); }
             }
+            if !root.runtime-guide-open: Action {
+                x: 18px; y: 282px; width: parent.width - 30px; height: 34px;
+                label: "Meu PC roda?"; pad-focused: root.pad-focus == "pc-open"; activated => { root.open-pc-check(); }
+            }
             if !root.runtime-guide-open && root.launcher-update-available: Action {
-                x: 18px; y: 286px; width: parent.width - 30px; height: 38px;
+                x: 18px; y: 323px; width: parent.width - 30px; height: 32px;
                 label: "Launcher: nova versão"; pad-focused: root.pad-focus == "launcher-notice";
                 activated => { root.set-page-with-mode(4); }
             }

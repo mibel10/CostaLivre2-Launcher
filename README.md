@@ -71,6 +71,21 @@ Instale **Proton via [umu-launcher](https://github.com/Open-Wine-Components/umu-
 
 O perfil fica em `proton-prefix` ou `wine-prefix` dentro da pasta do launcher e não é substituído quando o jogo atualiza. Builds Linux antigas já instaladas ainda abrem direto. A primeira troca de uma instalação Linux nativa para a edição Windows exige clicar em **Atualizar**, mesmo com atualização automática ligada. Essa troca preserva os saves Linux antigos no perfil original, mas **não os importa** para o perfil Windows.
 
+### Meu PC roda?
+
+Na tela **Jogar**, abra **Meu PC roda?** antes de baixar o jogo. A verificação
+consulta espaço na biblioteca e, no Linux, lista a GPU/driver pelo DRM,
+adaptadores Vulkan quando `vulkaninfo` estiver instalado e o runtime que seria
+usado (Wine ou Proton/umu). Se a consulta Vulkan não estiver disponível, isso
+não é tratado como incompatibilidade.
+
+**Testar vídeo** abre uma janela temporária e apresenta um quadro via D3D11.
+No Linux, o teste usa um prefixo temporário separado: não toca em saves nem no
+prefixo do jogo. O umu pode baixar seus próprios componentes se necessário,
+por isso o teste Proton não roda no modo offline. Ver um quadro é uma prova
+do caminho básico de vídeo, não uma confirmação de gameplay ou FPS. O código
+do executável de teste fica em `tools/pc-check/`.
+
 ### Quando o jogo não abrir
 
 Se o processo fechar logo no início ou continuar sem uma janela confirmada, abra **Diagnóstico de abertura** no launcher. **Abrir log desta tentativa** abre o `Player.log` local, se a Unity chegou a gravá-lo; o launcher não exibe um log antigo nem o envia automaticamente. Se nem o runtime conseguiu iniciar a Unity, pode não existir log do jogo.

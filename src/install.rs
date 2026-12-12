@@ -21,7 +21,7 @@ mod resume;
 const MAX_EXPANDED: u64 = 18 * 1024 * 1024 * 1024;
 const MAX_FILES: usize = 60_000;
 
-const INSTALL_RESERVE: u64 = 96 * 1024 * 1024;
+pub(crate) const INSTALL_RESERVE: u64 = 96 * 1024 * 1024;
 const SIZE_BLOCK: u64 = 128 * 1024;
 const MAX_SIZE_REQUESTS: u8 = 16;
 

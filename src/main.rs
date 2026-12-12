@@ -134,6 +134,9 @@ enum ReportDiscard { Recreate, Close }
 
 struct Model {
     folder: PathBuf,
+    pc_check_job: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
+    pc_check_summary: String,
+    pc_check_video: String,
     anchor: PathBuf,
     _anchor_lock: Arc<install::LauncherLock>,
     maintenance_status: String,
@@ -242,6 +245,7 @@ fn probe_game_profile(folder: &Path) -> Result<bool> {
 }
 
 enum Notification {
+    PcCheckDone(PathBuf, bool, String),
     DiskProbe(PathBuf, u64, DisplayDisk, Option<Result<bool>>),
     InstallSpace((u64, String, PathBuf), install::InstallSpace),
     RepairIntact(Installed),
@@ -685,7 +689,36 @@ impl Model {
         self.toast = Some((label.into(), warning, Instant::now() + Duration::from_secs(6)));
     }
 
+    fn start_pc_check(&mut self, video: bool, tx: mpsc::Sender<Notification>) {
+        if self.pc_check_job.is_some() || self.close_pending { return; }
+        if video && (self.game_running() || self.launch_pending || self.busy == Busy::Downloading || self.busy == Busy::Restoring) {
+            self.pc_check_video = "Feche o jogo e aguarde a instalação ou manutenção antes do teste de vídeo.".into();
+            return;
+        }
+        if video {
+            self.pc_check_video = "Abrindo janela de teste… Pode levar até 60 s.".into();
+        } else {
+            self.pc_check_summary = "Verificando este PC…".into();
+            self.pc_check_video.clear();
+        }
+        let folder = self.folder.clone();
+        let package = self.remote.as_ref().map(|offer| offer.size);
+        let offline = self.prefs.offline;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker = std::thread::spawn(move || {
+            let result = if video { costa_livre_launcher::pc_check::video(&folder, offline, &worker_cancel) }
+                else { costa_livre_launcher::pc_check::summary(&folder, package, &worker_cancel) };
+            let _ = tx.send(Notification::PcCheckDone(folder, video, result));
+        });
+        self.pc_check_job = Some((cancel, worker));
+    }
+
     fn paint(&self, ui: &Launcher) {
+        ui.set_pc_check_busy(self.pc_check_job.is_some());
+        ui.set_pc_check_summary(self.pc_check_summary.as_str().into());
+        ui.set_pc_check_video(self.pc_check_video.as_str().into());
+
         self.paint_friends(ui);
         ui.set_offline(self.prefs.offline);
         ui.set_maintenance_status(self.maintenance_status.as_str().into());
@@ -1371,6 +1404,17 @@ impl Model {
 
     fn handle(&mut self, event: Notification, tx: &mpsc::Sender<Notification>) {
         match event {
+            Notification::PcCheckDone(folder, video, result) => {
+                self.pc_check_job.take();
+                if self.folder != folder {
+                    self.pc_check_video.clear();
+                    self.pc_check_summary = "A pasta mudou. Rode a verificação novamente.".into();
+                } else if video {
+                    self.pc_check_video = result;
+                } else {
+                    self.pc_check_summary = result;
+                }
+            }
             Notification::InstallSpace(offer, space) => {
                 if self.install_offer.as_ref() == Some(&offer) {
                     self.install_offer_space = Some(space);
@@ -2272,6 +2316,17 @@ fn sync_preferences_controls(ui: &Launcher, persisted: &Preferences) {
 
 fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notification>) {
     {
+        let state = Rc::clone(state);
+        let weak = ui.as_weak();
+        let tx = tx.clone();
+        ui.on_run_pc_check(move |video| {
+            let mut model = state.borrow_mut();
+            model.start_pc_check(video, tx.clone());
+            if let Some(w) = weak.upgrade() { model.paint(&w); }
+        });
+    }
+
+    {
         let weak = ui.as_weak();
         ui.on_preview_startup_sound(move || {
             if let Some(w) = weak.upgrade() {
@@ -2880,6 +2935,10 @@ fn action_focus_key(label: &str) -> &'static str {
         "Opções no sofá" => "couch-options",
         "Gerenciar instalação" => "manage",
         "Atualização do launcher" => "launcher-notice",
+        "Meu PC roda?" => "pc-open",
+        "Voltar do teste" => "pc-back",
+        "Verificar este PC" => "pc-summary",
+        "Testar vídeo" => "pc-video",
         "Abrir local" => "manage-folder",
         "Verificar arquivos" => "manage-verify",
         "Reparar no painel" => "manage-repair",
@@ -2986,6 +3045,14 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
     }
     match ui.get_page() {
         0 => {
+            if ui.get_pc_check_open() {
+                a.push(("Voltar do teste", |w| w.set_pc_check_open(false)));
+                if !ui.get_pc_check_busy() {
+                    a.push(("Verificar este PC", |w| w.invoke_run_pc_check(false)));
+                    a.push(("Testar vídeo", |w| w.invoke_run_pc_check(true)));
+                }
+                return a;
+            }
             if ui.get_runtime_guide_open() {
                 return vec![
                     ("Voltar ao jogo", |w| w.set_runtime_guide_open(false)),
@@ -3014,6 +3081,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 a.push(("Diagnóstico de abertura", |w| w.invoke_set_page_with_mode(6)));
             }
             a.push(("Gerenciar instalação", Launcher::invoke_open_manage));
+            a.push(("Meu PC roda?", Launcher::invoke_open_pc_check));
             if ui.get_launcher_update_available() {
                 a.push(("Atualização do launcher", |w| w.invoke_set_page_with_mode(4)));
             }
@@ -3158,7 +3226,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
 struct PadUi {
     tab: i32,
     mode: i32,
-    popup: (bool, bool, bool),
+    popup: (bool, bool, bool, bool),
     virtual_sequence: i32,
     showed_controller_tip: bool,
     focus: Option<&'static str>,
@@ -3166,7 +3234,7 @@ struct PadUi {
 }
 impl PadUi {
     fn switch_context(&mut self, ui: &Launcher) {
-        let popup = (ui.get_manage_open(), ui.get_manage_confirm(), ui.get_install_open());
+        let popup = (ui.get_manage_open(), ui.get_manage_confirm(), ui.get_install_open(), ui.get_pc_check_open());
         if self.tab != ui.get_page() || self.mode != ui.get_launcher_mode() || self.popup != popup {
             self.tab = ui.get_page();
             self.mode = ui.get_launcher_mode();
@@ -3220,6 +3288,7 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             PadAction::Back if ui.get_install_open() => ui.set_install_open(false),
             PadAction::Back if ui.get_manage_open() => ui.invoke_close_manage(),
             PadAction::Back if ui.get_launcher_mode() != 0 => ui.invoke_set_mode(0),
+            PadAction::Back if ui.get_page() == 0 && ui.get_pc_check_open() => ui.set_pc_check_open(false),
             PadAction::Back if ui.get_runtime_guide_open() => ui.set_runtime_guide_open(false),
             PadAction::Back => ui.set_page(0),
             PadAction::ScrollPrevious | PadAction::ScrollNext if matches!(ui.get_page(), 1..=3) && !ui.get_manage_open() && !ui.get_install_open() && ui.get_launcher_mode() == 0 => {
@@ -3446,6 +3515,9 @@ fn main() -> Result<()> {
         history_tasks,
         maintenance_cancellable: false,
         folder: root.clone(),
+        pc_check_job: None,
+        pc_check_summary: String::new(),
+        pc_check_video: String::new(),
         anchor,
         _anchor_lock: Arc::clone(&anchor_lock),
         maintenance_status: "Escolha uma ferramenta. Nenhuma operação é iniciada automaticamente aqui.".into(),
@@ -3675,6 +3747,10 @@ fn main() -> Result<()> {
             m.cancel.store(true, Ordering::Relaxed);
         }
         m.cancel_pending_friends();
+        if let Some((cancel, job)) = m.pc_check_job.take() {
+            cancel.store(true, Ordering::Relaxed);
+            let _ = job.join();
+        }
         if m.apply_launcher_on_exit {
             let folder = m.folder.clone();
             m.launcher_update.take().map(|update| (folder, update))
