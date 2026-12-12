@@ -88,6 +88,13 @@ pub(crate) fn check_runtime(root: &Path, exe: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Detect the runtime that would be selected for the Windows build without
+/// creating a prefix or changing the player's runtime preference.
+#[cfg(target_os = "linux")]
+pub(crate) fn preflight_runner(root: &Path) -> Result<Runner> {
+    linux::preflight_runner(root)
+}
+
 /// An absent runner is not a damaged game installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingRuntime {
@@ -273,10 +280,18 @@ pub(crate) mod linux {
     }
 
     fn check_runtime_with_path(root: &Path, path: &std::ffi::OsStr) -> Result<()> {
+        preflight_with_path(root, path).map(|_| ())
+    }
+
+    fn preflight_with_path(root: &Path, path: &std::ffi::OsStr) -> Result<Runner> {
         let runner = choose(root, path)?;
         is_prefix_dir(&runner.prefix(root))?;
         must_have_binary(runner, path)?;
-        Ok(())
+        Ok(runner)
+    }
+
+    pub(super) fn preflight_runner(root: &Path) -> Result<Runner> {
+        preflight_with_path(root, &env::var_os("PATH").unwrap_or_default())
     }
 
     pub(super) fn check_runtime(root: &Path) -> Result<()> {

@@ -80,6 +80,27 @@ fn native_views_render_and_route_actions() {
     });
     ui.show().unwrap();
     render(&window, 1120, 740, "01-inicio");
+    let probes = Rc::new(Cell::new((0, 0)));
+    let count = probes.clone();
+    let weak = ui.as_weak();
+    ui.on_run_pc_check(move |video| {
+        let (read, render) = count.get();
+        count.set(if video { (read, render + 1) } else { (read + 1, render) });
+        let ui = weak.unwrap();
+        ui.set_pc_check_summary("GPU/driver: Intel (i915). Disco: 4 GiB livres.".into());
+    });
+    click(&ui, 935.0, 389.0);
+    assert!(ui.get_pc_check_open());
+    assert_eq!(probes.get(), (1, 0), "opening only runs the read-only check");
+    render(&window, 1120, 740, "26-meu-pc-roda");
+    click(&ui, 380.0, 650.0);
+    assert_eq!(probes.get(), (1, 1), "video test requires an explicit click");
+    ui.set_pc_check_busy(true);
+    click(&ui, 380.0, 650.0);
+    assert_eq!(probes.get(), (1, 1), "no duplicate process while a probe is running");
+    click(&ui, 1020.0, 103.0);
+    assert!(!ui.get_pc_check_open());
+    ui.set_pc_check_busy(false);
     ui.set_page(2);
     slint::platform::update_timers_and_animations();
     render(&window, 1120, 740, "14-amigos-entrada");

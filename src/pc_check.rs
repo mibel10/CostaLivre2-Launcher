@@ -1,0 +1,272 @@
+//! Read-only preflight and an optional, isolated D3D11 presentation test.
+use std::{
+    fs::{self, File},
+    io::Read,
+    path::Path,
+    process::{Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+const RESERVE: u64 = crate::install::INSTALL_RESERVE;
+const GIB: f64 = (1024_u64 * 1024 * 1024) as f64;
+const HELPER: &[u8] = include_bytes!("../assets/pc-check-x64.exe");
+
+fn disk_summary(free: Option<u64>, package: Option<u64>) -> String {
+    let Some(free) = free else { return "Disco: espaço livre não verificado.".into(); };
+    let free_gib = free as f64 / GIB;
+    match package {
+        Some(size) if free <= size.saturating_mul(2).saturating_add(RESERVE) =>
+            format!("Disco: {free_gib:.1} GiB livres. Libere espaço ou troque a pasta de instalação."),
+        Some(_) => format!("Disco: {free_gib:.1} GiB livres. Mínimo do download disponível; a extração é conferida na instalação."),
+        None => format!("Disco: {free_gib:.1} GiB livres. Consulte as atualizações para comparar com o tamanho do jogo."),
+    }
+}
+
+fn existing_volume(root: &Path) -> Option<&Path> {
+    root.ancestors().find(|p| p.is_dir())
+}
+
+pub fn summary(root: &Path, package: Option<u64>, cancel: &AtomicBool) -> String {
+    let space = disk_summary(existing_volume(root).and_then(|p| fs2::available_space(p).ok()), package);
+    #[cfg(target_os = "linux")]
+    {
+        let gpu = linux_gpu(Path::new("/sys/class/drm"));
+        let vk = vulkan_summary(cancel);
+        let runtime = match crate::compat::preflight_runner(root) {
+            Ok(runner) => format!("Runtime: {} encontrado. Use Testar vídeo para verificar se abre uma janela.", runner.label()),
+            Err(e) => format!("Runtime: {e}. {}", e.downcast_ref::<crate::compat::MissingRuntime>()
+                .map_or("Confira o perfil na pasta da biblioteca e tente novamente.", |r| r.next_step())),
+        };
+        format!("{gpu}\n\n{vk}\n\n{space}\n\n{runtime}")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cancel;
+        format!("{space}\n\nRuntime: Windows nativo, sem Wine ou Proton. Use Testar vídeo para identificar a GPU e testar o DirectX 11.")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_gpu(drm: &Path) -> String {
+    let mut rows: Vec<_> = fs::read_dir(drm).into_iter().flatten().flatten().filter_map(|e| {
+        let name = e.file_name();
+        let number = name.to_str()?.strip_prefix("card")?;
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        let dev = e.path().join("device");
+        let vendor = fs::read_to_string(dev.join("vendor")).ok()?;
+        let id = fs::read_to_string(dev.join("device")).ok()?;
+        let driver = fs::read_link(dev.join("driver")).ok()
+            .and_then(|p| p.file_name().map(|part| part.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "não identificado".into());
+        let brand = match vendor.trim() { "0x8086" => "Intel", "0x1002" => "AMD", "0x10de" => "NVIDIA", _ => "PCI" };
+        Some(format!("{brand} {}:{} ({driver})", vendor.trim(), id.trim()))
+    }).collect();
+    rows.sort();
+    rows.dedup();
+    if rows.is_empty() { "GPU: nenhum adaptador PCI identificado pelo DRM.".into() }
+    else { format!("GPU/driver: {}.", rows.into_iter().take(4).collect::<Vec<_>>().join(", ")) }
+}
+
+#[cfg(target_os = "linux")]
+fn vulkan_summary(cancel: &AtomicBool) -> String {
+    let Ok(mut tmp) = tempfile::tempfile() else { return "Vulkan: não verificado.".into(); };
+    let Ok(out) = tmp.try_clone() else { return "Vulkan: não verificado.".into(); };
+    let result = run(Command::new("vulkaninfo").arg("--summary").stdout(out).stderr(Stdio::null()), Duration::from_secs(5), cancel);
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+            "Vulkan: não verificado. Instale vulkan-tools pela sua distro para ver os adaptadores.".into(),
+        Ok(Some(s)) if s.success() => {
+            use std::io::Seek;
+            let mut bytes = Vec::new();
+            if tmp.rewind().is_ok() { let _ = tmp.take(96 * 1024).read_to_end(&mut bytes); }
+            vk_devices(&String::from_utf8_lossy(&bytes))
+        }
+        _ => "Vulkan: o teste não enumerou os adaptadores. Confira o driver e o Vulkan da distro; o Wine ainda pode usar OpenGL.".into(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn vk_devices(output: &str) -> String {
+    let mut hardware = Vec::new();
+    let mut software = Vec::new();
+    let mut kind = "";
+    for line in output.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else { continue; };
+        let value = value.trim();
+        match key.trim() {
+            "deviceType" => kind = value,
+            "deviceName" if !value.is_empty() => {
+                let name: String = value.chars().filter(|c| !c.is_control()).take(100).collect();
+                match kind {
+                    "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU" | "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"
+                    | "PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU" if !software_renderer(&name) => hardware.push(name),
+                    "PHYSICAL_DEVICE_TYPE_CPU" => software.push(name),
+                    _ if software_renderer(&name) => software.push(name),
+                    _ => {}
+                }
+                kind = "";
+            }
+            _ => {}
+        }
+    }
+    if !hardware.is_empty() { format!("Vulkan detectado: {}.", hardware.into_iter().take(3).collect::<Vec<_>>().join(", ")) }
+    else if !software.is_empty() { format!("Vulkan: só renderização por software ({}). Confira o driver antes de usar Proton/DXVK.", software[0]) }
+    else { "Vulkan: nenhum adaptador gráfico confirmado.".into() }
+}
+
+fn software_renderer(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["llvmpipe", "lavapipe", "softpipe", "swiftshader", "basic render", "warp"].iter().any(|term| n.contains(term))
+}
+
+fn run(command: &mut Command, timeout: Duration, cancel: &AtomicBool) -> std::io::Result<Option<ExitStatus>> {
+    if cancel.load(Ordering::Relaxed) { return Ok(None); }
+    command.stdin(Stdio::null());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) if started.elapsed() < timeout && !cancel.load(Ordering::Relaxed) => thread::sleep(Duration::from_millis(50)),
+            other => {
+                #[cfg(target_os = "linux")]
+                if let Ok(pid) = i32::try_from(child.id()) {
+                    unsafe extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+                    // Our child is the leader of a new process group, not the game group.
+                    unsafe { kill(-pid, 9); }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return other;
+            }
+        }
+    }
+}
+
+fn gpu_result(file: &Path) -> Option<(String, u32)> {
+    let mut bytes = Vec::new();
+    File::open(file).ok()?.take(262).read_to_end(&mut bytes).ok()?;
+    if !(6..=260).contains(&bytes.len()) || bytes.len() % 2 != 0 { return None; }
+    let level = u32::from_le_bytes(bytes[..4].try_into().ok()?);
+    if !matches!(level, 0xa000 | 0xa100 | 0xb000 | 0xb100) { return None; }
+    let wide: Vec<_> = bytes[4..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    let name: String = String::from_utf16(&wide).ok()?.chars().filter(|c| !c.is_control()).collect();
+    if name.trim().is_empty() { return None; }
+    Some((name, level))
+}
+
+pub fn video(root: &Path, offline: bool, cancel: &AtomicBool) -> String {
+    video_impl(root, offline, cancel).unwrap_or_else(|e| format!("Teste não iniciado: {e:#}"))
+}
+
+fn video_impl(root: &Path, offline: bool, cancel: &AtomicBool) -> anyhow::Result<String> {
+    #[cfg(target_os = "linux")]
+    let runner = {
+        anyhow::ensure!(std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            "nenhuma sessão gráfica detectada. Abra o launcher no desktop.");
+        let runner = crate::compat::preflight_runner(root)?;
+        anyhow::ensure!(!(offline && runner == crate::compat::Runner::Proton),
+            "o umu pode precisar baixar o Proton. Desative o modo offline para testar, ou escolha Wine.");
+        runner
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = (root, offline);
+    let scratch = tempfile::Builder::new().prefix("cl2-pc-check-").tempdir()?;
+    let exe = scratch.path().join("pc-check-x64.exe");
+    fs::write(&exe, HELPER)?;
+
+    #[cfg(target_os = "linux")]
+    let (mut command, label) = (
+        crate::compat::linux::command_for_runner(scratch.path(), &exe, runner)?,
+        runner.label(),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (mut command, label) = (Command::new(&exe), "Windows");
+    // A new Wine prefix does not need Gecko or Mono for the Win32 probe.
+    #[cfg(target_os = "linux")]
+    if runner == crate::compat::Runner::Wine {
+        command.env("WINEDLLOVERRIDES", "mscoree,mshtml=");
+    }
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let status = run(&mut command, Duration::from_secs(60), cancel)?;
+    let gpu = gpu_result(&scratch.path().join("pc-check-gpu.txt"));
+    Ok(match (status, gpu) {
+        (Some(status), Some((name, level))) if status.success() => {
+            let mode = if software_renderer(&name) { "GPU por software" } else { "Adaptador" };
+            let feature = format!("{}.{}", level >> 12, (level >> 8) & 15);
+            format!("{label}: a janela apresentou um quadro D3D11. {mode}: {name} (feature level {feature}). Não é um teste do jogo nem de FPS.")
+        }
+        (Some(s), _) => {
+            let hint = match s.code() {
+                Some(10) => "Não conseguiu criar a janela. Confira a sessão gráfica.",
+                Some(11) => "Não conseguiu iniciar D3D11. Confira o driver; no Linux, teste Wine/Proton alternativo se estiver instalado.",
+                Some(12) => "Não conseguiu renderizar o quadro. Confira o driver gráfico e o runtime.",
+                Some(13) => "Janela fechada ou nenhum quadro apresentado. Tente novamente sem fechar a janela.",
+                _ => "O teste não confirmou um quadro. Confira a configuração de vídeo e do runtime.",
+            };
+            format!("{label}: {hint} ({s})")
+        }
+        (None, _) => format!("{label}: tempo limite (60 s), sem confirmação. Termine a configuração do runtime e tente novamente."),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_without_metadata_never_claims_installation_fits() {
+        assert!(disk_summary(Some(8 * RESERVE), None).contains("Consulte"));
+        assert!(disk_summary(Some(RESERVE), Some(1)).contains("Libere"));
+        assert!(disk_summary(Some(8 * RESERVE), Some(1)).contains("extração"));
+        assert!(disk_summary(None, Some(1)).contains("não verificado"));
+    }
+
+    #[test]
+    fn capture_requires_a_supported_feature_level_and_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report");
+        assert!(gpu_result(&path).is_none());
+        let mut report = 0xb000_u32.to_le_bytes().to_vec();
+        report.extend("Intel HD Graphics".encode_utf16().flat_map(u16::to_le_bytes));
+        fs::write(&path, &report).unwrap();
+        assert_eq!(gpu_result(&path), Some(("Intel HD Graphics".into(), 0xb000)));
+        report[0] = 0xff;
+        fs::write(&path, &report).unwrap();
+        assert!(gpu_result(&path).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn distinguishes_software_and_hardware_vulkan() {
+        let software = "deviceType = PHYSICAL_DEVICE_TYPE_CPU\ndeviceName = llvmpipe (LLVM)";
+        assert!(vk_devices(software).contains("só renderização por software"));
+        let both = format!("{software}\ndeviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\ndeviceName = Intel HD");
+        assert_eq!(vk_devices(&both), "Vulkan detectado: Intel HD.");
+        assert!(vk_devices("Vulkan Instance Version: 1.3").contains("nenhum adaptador"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_timeout_terminates_child() {
+        let mut process = Command::new("/bin/sleep");
+        let result = run(process.arg("10"), Duration::from_millis(100), &AtomicBool::new(false)).unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn packaged_helper_is_an_x64_windows_gui_binary() {
+        assert_eq!(&HELPER[..2], b"MZ");
+        let pe = u32::from_le_bytes(HELPER[60..64].try_into().unwrap()) as usize;
+        assert_eq!(&HELPER[pe..pe+4], b"PE\0\0");
+        assert_eq!(&HELPER[pe+4..pe+6], &[0x64, 0x86]);
+        assert_eq!(&HELPER[pe+92..pe+94], &[2, 0]); // Windows GUI subsystem
+    }
+}
