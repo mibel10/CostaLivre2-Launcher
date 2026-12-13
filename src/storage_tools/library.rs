@@ -182,10 +182,14 @@ pub fn choose_initial(anchor: &Path, lock: &install::LauncherLock, path: &Path, 
     ensure!(current == path, "a pasta selecionada mudou");
     // Never adopt a pre-existing folder. Create the final directory exclusively
     // before initializing it. Never recursively remove files on errors.
-    let mut create = fs::DirBuilder::new();
     #[cfg(unix)]
-    { use std::os::unix::fs::DirBuilderExt; create.mode(0o700); }
-    create.create(path).context("não consegui criar CostaLivre2; verifique as permissões")?;
+    let created = {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(path);
+    created.context("não consegui criar CostaLivre2; verifique as permissões")?;
     direct(path, true)?;
     ensure!(path.canonicalize()? == path, "a pasta criada foi redirecionada");
     let destination_lock = install::lock(path)?;

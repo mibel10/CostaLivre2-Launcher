@@ -932,7 +932,8 @@ export component Launcher inherits Window {
                                 color: Colors.muted; font-size: 13px; overflow: elide; }
                         }
                         Rule {}
-                        Chapter { text: root.transferring ? "DOWNLOADS   /   " + root.pct : "DOWNLOADS"; }
+                        Chapter { text: root.importing ? "IMPORTAÇÃO   /   " + root.pct :
+                            root.inspecting ? "REPARO" : root.transferring ? "DOWNLOADS   /   " + root.pct : "DOWNLOADS"; }
                         if root.transferring: Name { text: root.phase-title; font-size: root.compact ? 16px : 19px; }
                         if root.transferring: Etapas { amount: root.progress; stage: root.transfer-stage; }
                         if !root.transferring: Note { text: root.offline ? "Downloads pausados no modo offline." : "Nenhuma transferência ativa."; }

@@ -978,8 +978,17 @@ fn exercise_santa_luz(
     ui.set_download_running(false);
     ui.set_busy(false);
     ui.set_transfer_stage(0);
-    ui.set_page(0);
     ui.set_can_cancel_transfer(false);
+    ui.set_refresh_wait("Aguarde 54 s".into());
+    ui.set_recovery_message("Verificando o processo do jogo.".into());
+    ui.set_rollback_explanation("Há uma versão anterior. Para restaurar, feche o jogo e aguarde o fim da operação atual.".into());
+    ui.set_can_rollback(false);
+    ui.set_status_text("Limite de consultas atingido.".into());
+    at_size(590, 520, "46c-aguarde");
+    ui.set_refresh_wait("".into());
+    ui.set_recovery_message("".into());
+    ui.set_rollback_explanation("".into());
+    ui.set_page(0);
     ui.set_action_enabled(true);
     ui.set_action_text("Atualizar".into());
     ui.set_status_text(
