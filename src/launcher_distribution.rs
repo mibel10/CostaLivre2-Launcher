@@ -5,13 +5,11 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
+    fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::Command,
 };
-#[cfg(target_os = "linux")]
-use std::fs::File;
 use tempfile::NamedTempFile;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -372,7 +370,30 @@ pub fn apply(mut prepared: Prepared, root: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+// Both launch paths must observe the installed build reaching the Slint timer.
+// The installer never supplies executable paths or command lines to this process.
+#[cfg(windows)]
+pub fn verify_installed_launcher(expected_version: &str) -> Result<()> {
+    ensure!(VERSION == expected_version, "a versão instalada não corresponde ao pacote");
+    let installed = registered_install().context("pasta de instalação não encontrada")?;
+    let live = std::env::current_exe()?.canonicalize()?;
+    ensure!(live == installed.join("CostaLivre2-Launcher.exe").canonicalize()?,
+        "inicie a atualização pela instalação registrada");
+    let folder = tempfile::Builder::new().prefix("cl2-ready-").tempdir()?;
+    let ready = folder.path().join("ui");
+    let mut child = Command::new(&live)
+        .arg("--launcher-update-handoff")
+        .env("CL2_LAUNCHER_READY", &ready)
+        .spawn()?;
+    let result = wait_for_ready(&mut child, &ready, VERSION, std::time::Duration::from_secs(25));
+    if result.is_err() {
+        // Only this child, never a process named by input to the launcher.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
 fn wait_for_ready(
     child: &mut std::process::Child,
     ready: &Path,
@@ -407,7 +428,6 @@ fn wait_for_ready(
     }
 }
 
-#[cfg(target_os = "linux")]
 pub fn acknowledge_start() -> Result<()> {
     let Some(ready) = std::env::var_os("CL2_LAUNCHER_READY") else {
         // Backward compatible with versions that passed only the CLI flag.
@@ -416,9 +436,11 @@ pub fn acknowledge_start() -> Result<()> {
     acknowledge_file(PathBuf::from(ready))
 }
 
-#[cfg(target_os = "linux")]
 fn acknowledge_file(ready: PathBuf) -> Result<()> {
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
 
     let root = ready.parent().context("diretório de confirmação ausente")?;
     let temporary = std::env::temp_dir().canonicalize()?;
@@ -429,13 +451,17 @@ fn acknowledge_file(ready: PathBuf) -> Result<()> {
         "diretório de atualização inválido"
     );
     let metadata = fs::symlink_metadata(root)?;
+    #[cfg(windows)]
+    ensure!(metadata.is_dir() && metadata.file_attributes() & 0x400 == 0,
+        "diretório de atualização redirecionado");
+    #[cfg(target_os = "linux")]
     ensure!(metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
         "diretório de atualização não é privado");
     fs::OpenOptions::new().create_new(true).write(true).open(ready)?
         .write_all(VERSION.as_bytes()).context("confirmar abertura do launcher")
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod readiness_tests {
     use super::*;
     use std::time::Duration;
@@ -444,16 +470,22 @@ mod readiness_tests {
     fn rejects_process_that_exits_after_successful_spawn() {
         let dir = tempfile::tempdir().unwrap();
         let ready = dir.path().join("ready");
-        let mut child = Command::new("/bin/sh").args(["-c", "exit 23"]).spawn().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "no_matching_test_for_readiness"]).spawn().unwrap();
         let error = wait_for_ready(&mut child, &ready, VERSION, Duration::from_secs(2)).unwrap_err();
         assert!(error.to_string().contains("fechou antes"));
     }
 
     #[test]
     fn acknowledgement_is_private_and_cannot_overwrite() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::Builder::new().prefix("cl2-ready-")
-            .permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("cl2-ready-");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir().unwrap();
         let ready = dir.path().join("ui");
         acknowledge_file(ready.clone()).unwrap();
         assert_eq!(fs::read(&ready).unwrap(), VERSION.as_bytes());
@@ -462,10 +494,19 @@ mod readiness_tests {
     }
 
     #[test]
+    fn helper_stays_open_only_for_the_readiness_test() {
+        if std::env::var_os("CL2_TEST_HANDOFF_WAIT").is_some() {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+
+    #[test]
     fn only_matching_readiness_confirmation_allows_the_handoff() {
         let dir = tempfile::tempdir().unwrap();
         let ready = dir.path().join("ready");
-        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "launcher_distribution::readiness_tests::helper_stays_open_only_for_the_readiness_test"])
+            .env("CL2_TEST_HANDOFF_WAIT", "1").spawn().unwrap();
         fs::write(&ready, b"0.0.0").unwrap();
         let stale = wait_for_ready(&mut child, &ready, VERSION, Duration::from_millis(150));
         fs::write(&ready, VERSION.as_bytes()).unwrap();

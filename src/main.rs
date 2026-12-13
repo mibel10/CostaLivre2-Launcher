@@ -3923,6 +3923,14 @@ fn main() -> Result<()> {
     if let Some(result) = costa_livre_launcher::pc_check::probe_child() {
         return Ok(result?);
     }
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--verify-launcher-update") {
+        let mut args = std::env::args_os().skip(2);
+        let version = args.next().and_then(|v| v.into_string().ok())
+            .context("versão esperada ausente")?;
+        anyhow::ensure!(args.next().is_none(), "argumentos de atualização inválidos");
+        return distribution::verify_installed_launcher(&version);
+    }
     let platform = Platform::current()?;
     if std::env::args().any(|a| a == "--launcher-version") {
         println!("{}", distribution::VERSION);
@@ -3959,7 +3967,7 @@ fn main() -> Result<()> {
         room_link::store(&anchor, &invite)?;
     }
     let pending_room_link = room_link::load(&anchor);
-    let restarting = cfg!(target_os = "linux") && std::env::args().any(|a| a == "--launcher-update-handoff");
+    let restarting = std::env::args_os().skip(1).eq([std::ffi::OsString::from("--launcher-update-handoff")]);
     let anchor_lock = Arc::new(match open_launcher_lock(&anchor, restarting) {
         Ok(lock) => lock,
         // The first instance reads the same atomically replaced pending file.
@@ -4191,7 +4199,6 @@ fn main() -> Result<()> {
     let mut background_dirty = false;
     let mut prior_minimized = false;
     let mut next_visibility_probe = Instant::now();
-    #[cfg(target_os = "linux")]
     let mut awaiting_update_ack = restarting;
     timer.start(TimerMode::Repeated, launcher_tick_interval(false), move || {
         if let Some(ui) = weak.upgrade() {
@@ -4208,7 +4215,6 @@ fn main() -> Result<()> {
                     t.set_interval(launcher_tick_interval(minimized));
                 }
             }
-            #[cfg(target_os = "linux")]
             if std::mem::take(&mut awaiting_update_ack) {
                 if let Err(err) = distribution::acknowledge_start() {
                     eprintln!("Falha ao confirmar a atualização: {err:#}");
