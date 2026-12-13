@@ -7,7 +7,8 @@ export global Colors {
     in-out property <bool> reduced-motion: false;
     in-out property <bool> modal-open: false;
     in-out property <bool> light-mode: false;
-    out property <bool> animate-ui: !reduced-motion && !light-mode;
+    in-out property <bool> suspended: false;
+    out property <bool> animate-ui: !reduced-motion && !light-mode && !suspended;
     in-out property <bool> high-contrast: false;
     in-out property <float> panel-opacity: 1;
     out property <color> background: high-contrast ? #020a0f : #07161e;

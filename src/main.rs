@@ -655,14 +655,17 @@ impl Model {
         })
     }
 
-    fn probe_disk(&mut self, tx: &mpsc::Sender<Notification>) {
+    fn probe_disk(&mut self, tx: &mpsc::Sender<Notification>, minimized: bool) {
         let now = Instant::now();
         if self.disk_probe_pending || now < self.disk_probe_after || self.busy == Busy::Restoring {
             return;
         }
         self.disk_probe_pending = true;
-        let low_activity = self.prefs.appearance.light_launcher && self.game_running()
-            && (self.startup_noted || self.game_external) && !self.process_verifying && self.prepared.is_none();
+        let steady_game = self.game_running() && (self.startup_noted || self.game_external);
+        let quiet = self.busy == Busy::Idle && self.child.is_none() && !self.game_external;
+        let low_activity = (minimized && (quiet || steady_game)
+            || self.prefs.appearance.light_launcher && steady_game)
+            && !self.process_verifying && !self.launch_pending && self.prepared.is_none();
         self.disk_probe_after = now + Duration::from_secs(if low_activity { 8 } else { 2 });
         let folder = self.folder.clone();
         let active = self.active.clone();
@@ -3695,6 +3698,17 @@ fn offline_status(installed: bool) -> &'static str {
     }
 }
 
+fn launcher_tick_interval(minimized: bool) -> Duration {
+    Duration::from_millis(if minimized { 300 } else { 55 })
+}
+
+#[cfg(test)]
+#[test]
+fn minimized_tick_keeps_background_tasks_alive_without_foreground_cadence() {
+    assert_eq!(launcher_tick_interval(false), Duration::from_millis(55));
+    assert_eq!(launcher_tick_interval(true), Duration::from_millis(300));
+}
+
 fn main() -> Result<()> {
     let platform = Platform::current()?;
     if std::env::args().any(|a| a == "--launcher-version") {
@@ -3933,7 +3947,8 @@ fn main() -> Result<()> {
         if let Some(ui) = close_view.upgrade() { model.paint(&ui); }
         CloseRequestResponse::KeepWindowShown
     });
-    let timer = Timer::default();
+    let timer = Rc::new(Timer::default());
+    let rate_control = Rc::downgrade(&timer);
     {
         let mut state = state.borrow_mut();
         let root = state.folder.clone();
@@ -3957,10 +3972,26 @@ fn main() -> Result<()> {
     let mut progress_dirty = false;
     let mut read_next_room_link = Instant::now();
     let mut fit_desktop = true;
+    let mut background_dirty = false;
+    let mut prior_minimized = false;
+    let mut next_visibility_probe = Instant::now();
     #[cfg(target_os = "linux")]
     let mut awaiting_update_ack = restarting;
-    timer.start(TimerMode::Repeated, Duration::from_millis(55), move || {
+    timer.start(TimerMode::Repeated, launcher_tick_interval(false), move || {
         if let Some(ui) = weak.upgrade() {
+            // X11 may need a round trip. Wayland may not expose minimization at all.
+            let minimized = if Instant::now() >= next_visibility_probe {
+                next_visibility_probe = Instant::now() + Duration::from_millis(240);
+                ui.window().with_winit_window(|window| window.is_minimized()).flatten().unwrap_or(false)
+            } else { prior_minimized };
+            let restored = prior_minimized && !minimized;
+            if minimized != prior_minimized {
+                prior_minimized = minimized;
+                ui.set_host_minimized(minimized);
+                if let Some(t) = rate_control.upgrade() {
+                    t.set_interval(launcher_tick_interval(minimized));
+                }
+            }
             #[cfg(target_os = "linux")]
             if std::mem::take(&mut awaiting_update_ack) {
                 if let Err(err) = distribution::acknowledge_start() {
@@ -3999,10 +4030,19 @@ fn main() -> Result<()> {
                 }
             }
             for event in rx.try_iter() {
-                if matches!(event, Notification::Progress(..)) {
-                    progress_dirty = true;
-                } else {
-                    changed = true;
+                match &event {
+                    Notification::Progress(..) => progress_dirty = true,
+                    Notification::DiskProbe(folder, revision, disk, profile) => {
+                        let current = model.folder == *folder && model.process_probe_revision == *revision;
+                        let profile_changed = profile.as_ref().is_some_and(|p| match p {
+                            Ok(running) => *running != model.game_external || model.profile_error.is_some(),
+                            Err(_) => true,
+                        });
+                        changed |= current && (model.disk_snapshot.as_ref() != Some(disk)
+                            || profile_changed || model.process_verifying || model.pending_exit.is_some()
+                            || model.process_probe_notice.is_some());
+                    }
+                    _ => changed = true,
                 }
                 model.handle(event, &tx);
                 if ui.get_auto_update() != model.prefs.auto {
@@ -4022,7 +4062,7 @@ fn main() -> Result<()> {
                 progress_dirty = false;
                 changed = true;
             }
-            model.probe_disk(&tx);
+            model.probe_disk(&tx, minimized);
             if !model.prefs.offline && !model.close_pending && (ui.get_page() == 2 || model.prefs.invite_notifications)
                 && (model.game_running() || model.friends.as_ref().is_some_and(|v| v.live))
                 && Instant::now() >= model.next_friends_refresh
@@ -4030,13 +4070,20 @@ fn main() -> Result<()> {
                 && (model.busy != Busy::Downloading || model.game_running())
             {
                 model.refresh_friends(tx.clone(), false);
-                changed = true;
+                changed |= model.friends_loading;
             }
-            if model.tick(&tx) || changed {
-                model.paint(&ui);
+            let paint_needed = model.tick(&tx) || changed;
+            if minimized {
+                let _ = pad.borrow_mut().poll(false);
+                background_dirty |= paint_needed;
+            } else {
+                if paint_needed || std::mem::take(&mut background_dirty) || restored {
+                    background_dirty = false;
+                    model.paint(&ui);
+                }
+                drop(model);
+                poll_pad(&ui, &mut pad.borrow_mut(), &mut nav.borrow_mut());
             }
-            drop(model);
-            poll_pad(&ui, &mut pad.borrow_mut(), &mut nav.borrow_mut());
         }
     });
     if !ui.get_reduce_motion() && !ui.get_low_profile() && !ui.get_launcher_light() {

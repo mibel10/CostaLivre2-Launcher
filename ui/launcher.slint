@@ -240,6 +240,11 @@ export component Launcher inherits Window {
     callback apply-launcher-update();
     callback toggle-desktop-launcher();
     in-out property <bool> splash-visible: false;
+    in property <bool> host-minimized: false;
+    changed host-minimized => {
+        Colors.suspended = root.host-minimized;
+        if root.host-minimized { root.splash-visible = false; root.revealing = false; }
+    }
     changed reduce-motion => { Colors.reduced-motion = root.reduce-motion; }
     changed low-profile => { Colors.light-mode = root.low-profile || root.launcher-light; }
     changed launcher-light => { Colors.light-mode = root.low-profile || root.launcher-light; }
