@@ -608,7 +608,7 @@ export component Launcher inherits Window {
                     Action { label: "Testar vídeo"; icon: @image-url("../assets/coast-screen.svg");
                         pad-focused: root.pad-focus == "pc-video"; primary: true;
                         available: !root.pc-check-busy; activated => { root.run-pc-check(true); } }
-                    if root.pc-report-ready: Action { label: "Exportar .txt"; pad-focused: root.pad-focus == "pc-export";
+                    Action { label: "Exportar .txt"; pad-focused: root.pad-focus == "pc-export"; available: root.pc-report-ready;
                         activated => { root.export-pc-report(); } }
                 }
                 if !root.pc-check-open: Action {
@@ -694,8 +694,12 @@ export component Launcher inherits Window {
                         if root.pending-room-text != "": Note { text: root.pending-room-text; }
                         if root.has-pending-room: invite-row := HorizontalLayout {
                             spacing: 7px; height: 42px;
-                            if root.pending-room-ready && root.room-link-input == "": Action {
-                                label: "Entrar"; primary: true; pad-focused: root.pad-focus == "friends-enter-room"; reveal(y,h) => { inbox.reveal-row(invite-row.y,h); } activated => { root.enter-room-link(); }
+                            // Keep the action mounted while editing the field: mounting a focused
+                            // conditional item during layout can recurse into Slint's focus geometry.
+                            Action {
+                                label: "Entrar"; primary: true; pad-focused: root.pad-focus == "friends-enter-room";
+                                available: root.pending-room-ready && root.room-link-input == "";
+                                reveal(y,h) => { inbox.reveal-row(invite-row.y,h); } activated => { root.enter-room-link(); }
                             }
                             Action { label: "Remover"; pad-focused: root.pad-focus == "friends-discard-room"; reveal(y,h) => { inbox.reveal-row(invite-row.y,h); } activated => { root.discard-room-link(); } }
                         }
