@@ -206,6 +206,7 @@ fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
     }
     assert_eq!(ui.get_settings_group(), 0);
     ui.set_desktop_launcher_action("Remover launcher do menu".into());
+    ui.set_desktop_available(true);
     let asks = Rc::new(Cell::new(0));
     let requests = asks.clone();
     let weak = ui.as_weak();
@@ -222,6 +223,12 @@ fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
         "same-tick confirmations cannot remove a desktop entry"
     );
     assert!(ui.get_confirm_desktop_removal());
+    ui.set_desktop_available(false);
+    sync(&ui, &mut nav);
+    assert_ne!(ui.get_pad_focus(), "settings-launcher-desktop");
+    assert!(!ui.get_confirm_desktop_removal());
+    ui.set_desktop_available(true);
+    sync(&ui, &mut nav);
     select(&ui, &mut nav, "settings-beta");
     ui.set_settings_group(2); // a mouse changed sections before confirmation
     sync(&ui, &mut nav);

@@ -134,6 +134,9 @@ enum ReportDiscard { Recreate, Close }
 
 struct Model {
     folder: PathBuf,
+    desktop_action: Option<distribution::DesktopAction>,
+    desktop_status: String,
+    desktop_working: bool,
     pc_check_job: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
     pc_check_summary: String,
     pc_check_video: String,
@@ -250,6 +253,7 @@ fn probe_game_profile(folder: &Path) -> Result<bool> {
 }
 
 enum Notification {
+    DesktopDone(Result<&'static str>),
     PcCheckDone(PathBuf, bool, String),
     PcReportExported(Result<PathBuf>),
     DiskProbe(PathBuf, u64, DisplayDisk, Option<Result<bool>>),
@@ -772,6 +776,8 @@ impl Model {
             else if stage == 2 || self.progress == 0.0 && self.active_transfer.as_ref().is_some_and(|(op, _)| *op == Operation::Repair) {
                 "Verificando…"
             } else { "Baixando…" }
+        } else if self.desktop_working {
+            "Alterando menu…"
         } else if self.busy == Busy::Restoring {
             "Restaurando…"
         } else if self.launch_pending {
@@ -830,10 +836,13 @@ impl Model {
         ui.set_launcher_update_available(self.launcher_available.is_some() || self.launcher_update.is_some());
         ui.set_manage_installed(self.active.is_some());
         ui.set_manage_allowed(self.can_maintain());
+        ui.set_desktop_launcher_action(self.desktop_action.map_or("", |action| action.label()).into());
+        ui.set_desktop_launcher_status(self.desktop_status.as_str().into());
+        ui.set_desktop_available(self.can_maintain() && !self.launcher_update_busy && self.launcher_update.is_none());
         let managed_path = self.active.as_ref().and_then(|v| install::executable_path(&self.folder, v).ok())
             .and_then(|p| p.parent().map(Path::to_owned)).unwrap_or_else(|| self.folder.clone());
         ui.set_manage_location(managed_path.to_string_lossy().into_owned().into());
-        ui.set_launcher_can_check(!self.prefs.offline && self.launcher_update_supported
+        ui.set_launcher_can_check(!self.prefs.offline && !self.desktop_working && self.launcher_update_supported
             && !self.launcher_update_busy && self.launcher_update.is_none());
         ui.set_launcher_can_apply(self.can_apply_launcher_update());
         ui.set_launcher_update_ready(self.launcher_update.is_some());
@@ -1449,7 +1458,7 @@ impl Model {
     }
 
     fn check_launcher_catalog(&mut self, tx: mpsc::Sender<Notification>) {
-        if self.prefs.offline || self.launcher_update_busy || self.launcher_update.is_some() { return; }
+        if self.prefs.offline || self.desktop_working || self.launcher_update_busy || self.launcher_update.is_some() { return; }
         self.launcher_update_busy = true;
         self.launcher_update_message = "Buscando nova versão do launcher…".into();
         std::thread::spawn(move || { let _ = tx.send(Notification::LauncherCatalog(distribution::check_offer())); });
@@ -1477,7 +1486,7 @@ impl Model {
     }
 
     fn check_launcher_update(&mut self, tx: mpsc::Sender<Notification>) {
-        if self.prefs.offline || !self.launcher_update_supported
+        if self.prefs.offline || self.desktop_working || !self.launcher_update_supported
             || self.launcher_update_busy || self.launcher_update.is_some() {
             return;
         }
@@ -1501,6 +1510,17 @@ impl Model {
 
     fn handle(&mut self, event: Notification, tx: &mpsc::Sender<Notification>) {
         match event {
+            Notification::DesktopDone(result) => {
+                self.busy = Busy::Idle;
+                self.desktop_working = false;
+                self.desktop_status = match result {
+                    Ok(message) => {
+                        self.desktop_action = None;
+                        message.to_owned()
+                    }
+                    Err(error) => format!("{error:#}"),
+                };
+            }
             Notification::PcReportExported(result) => {
                 self.pc_export_busy = false;
                 self.pc_export_status = match result {
@@ -2692,28 +2712,35 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
     {
         let model = Rc::clone(state);
         let weak = ui.as_weak();
+        let tx = tx.clone();
         ui.on_toggle_desktop_launcher(move || {
-            if let Some(w) = weak.upgrade() {
-                let m = model.borrow();
-                if m.close_pending || m.launch_pending || m.busy != Busy::Idle || m.game_running() {
-                    w.set_desktop_launcher_status("Aguarde a operação atual e feche o jogo antes de continuar.".into());
-                    return;
-                }
-                // Removal touches only the installed launcher, icon and application-menu entry.
-                if distribution::desktop_mode() == "Remover launcher do menu" && !w.get_confirm_desktop_removal() {
-                    w.set_confirm_desktop_removal(true);
-                    return;
-                }
-                let result = distribution::toggle_desktop();
+            let Some(w) = weak.upgrade() else { return; };
+            let mut m = model.borrow_mut();
+            let Some(action) = m.desktop_action else { return; };
+            if !m.can_maintain() || m.launcher_update_busy || m.launcher_update.is_some() {
                 w.set_confirm_desktop_removal(false);
-                match result {
-                    Ok(message) => {
-                        w.set_desktop_launcher_status(message.into());
-                        w.set_desktop_launcher_action("".into());
-                    }
-                    Err(e) => w.set_desktop_launcher_status(format!("{e:#}").into()),
-                }
+                return;
             }
+            if action == distribution::DesktopAction::Remove && !w.get_confirm_desktop_removal() {
+                w.set_confirm_desktop_removal(true);
+                return;
+            }
+            w.set_confirm_desktop_removal(false);
+            let sender = tx.clone();
+            // Hold the existing exclusive maintenance gate through copy, sync and rename.
+            // The window stays responsive; closing defers until DesktopDone.
+            match std::thread::Builder::new().name("cl2-menu".into()).spawn(move || {
+                let result = distribution::apply_desktop(action);
+                let _ = sender.send(Notification::DesktopDone(result));
+            }) {
+                Ok(_) => {
+                    m.busy = Busy::Restoring;
+                    m.desktop_working = true;
+                    m.desktop_status = "Atualizando o menu de aplicativos…".into();
+                }
+                Err(error) => m.desktop_status = format!("Não foi possível iniciar: {error}"),
+            }
+            m.paint(&w);
         });
     }
     {
@@ -3503,7 +3530,7 @@ fn settings_actions(ui: &Launcher, a: &mut Vec<UiAction>) {
             if ui.get_launcher_update_available() && !ui.get_launcher_auto_available() {
                 a.push(("Releases do launcher", |w| w.invoke_manage_action("launcher-releases".into())));
             }
-            if !ui.get_desktop_launcher_action().is_empty() {
+            if ui.get_desktop_available() && !ui.get_desktop_launcher_action().is_empty() {
                 a.push(("Instalação no menu", Launcher::invoke_toggle_desktop_launcher));
             }
             if !ui.get_download_running() && !ui.get_restoring() {
@@ -3784,7 +3811,7 @@ fn update_controller_hint(
             !ui.get_runtime_help().is_empty(),
             ui.get_launcher_can_check(),
             ui.get_launcher_can_apply(),
-            !ui.get_desktop_launcher_action().is_empty(),
+            ui.get_desktop_available() && !ui.get_desktop_launcher_action().is_empty(),
             ui.get_manage_open(),
             ui.get_manage_confirm(),
             ui.get_manage_allowed(),
@@ -3964,7 +3991,6 @@ fn main() -> Result<()> {
     let previous_update_error = fs::read_to_string(&update_error_file).ok();
     if previous_update_error.is_some() { let _ = fs::remove_file(update_error_file); }
     ui.set_launcher_auto_available(launcher_update_supported);
-    ui.set_desktop_launcher_action(distribution::desktop_mode().into());
     ui.set_background_downloads(prefs.background_downloads);
     ui.set_download_rate(prefs.download_rate.min(10240) as i32);
     ui.set_city(i32::from(prefs.city.min(2)));
@@ -4040,6 +4066,9 @@ fn main() -> Result<()> {
         } else {
             "Confira se há uma nova versão do launcher.".into()
         },
+        desktop_action: distribution::desktop_mode(),
+        desktop_status: String::new(),
+        desktop_working: false,
         apply_launcher_on_exit: false,
         busy: Busy::Idle,
         close_pending: false,

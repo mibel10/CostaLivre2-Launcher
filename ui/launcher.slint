@@ -236,7 +236,9 @@ export component Launcher inherits Window {
     in property <string> launcher-update-status;
     in-out property <string> desktop-launcher-action;
     in-out property <string> desktop-launcher-status;
+    in property <bool> desktop-available;
     in-out property <bool> confirm-desktop-removal;
+    changed desktop-available => { if (!root.desktop-available) { root.confirm-desktop-removal = false; } }
     callback check-launcher-update();
     callback apply-launcher-update();
     callback toggle-desktop-launcher();
@@ -948,6 +950,7 @@ export component Launcher inherits Window {
                         if root.desktop-launcher-action != "": Action {
                             label: root.confirm-desktop-removal ? "Confirmar remoção do launcher" : root.desktop-launcher-action;
                             pad-focused: root.pad-focus == "settings-launcher-desktop"; reveal(y, h) => { versions.reveal-row(y, h); }
+                            available: root.desktop-available;
                             destructive: root.confirm-desktop-removal; activated => { root.toggle-desktop-launcher(); }
                         }
                         if root.desktop-launcher-status != "": Note { text: root.desktop-launcher-status; }

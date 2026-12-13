@@ -5,11 +5,13 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::Command,
 };
+#[cfg(target_os = "linux")]
+use std::fs::File;
 use tempfile::NamedTempFile;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -584,17 +586,25 @@ fn desktop_source() -> Result<(PathBuf, bool)> {
     Ok((native_executable()?, false))
 }
 
-pub fn desktop_mode() -> &'static str {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopAction { Install, Remove }
+
+impl DesktopAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Install => "Instalar neste PC",
+            Self::Remove => "Remover launcher do menu",
+        }
+    }
+}
+
+pub fn desktop_mode() -> Option<DesktopAction> {
     #[cfg(target_os = "linux")]
     if let Ok((current, legacy)) = desktop_source()
         && let Ok((target, _)) = desktop_paths(legacy) {
-        return if current == target {
-            "Remover launcher do menu"
-        } else {
-            "Instalar neste PC"
-        };
+        return Some(if current == target { DesktopAction::Remove } else { DesktopAction::Install });
     }
-    ""
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -608,75 +618,88 @@ fn put(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn toggle_desktop() -> Result<&'static str> {
+pub fn apply_desktop(action: DesktopAction) -> Result<&'static str> {
     #[cfg(target_os = "linux")]
     {
         let (source, legacy) = desktop_source()?;
         let (target, data) = desktop_paths(legacy)?;
-        let menu = data.join("applications/costalivre2-launcher.desktop");
-        let icon = data.join("icons/hicolor/256x256/apps/costalivre2-launcher.png");
-        if source == target {
-            for path in [
-                &menu,
-                &icon,
-                &target,
-                &target.with_file_name(if legacy {
-                    ".CostaLivre2-Launcher.AppImage.previous"
-                } else { ".CostaLivre2-Launcher.previous" }),
-            ] {
-                match fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            return Ok("Launcher removido. O jogo e os saves foram preservados.");
-        }
         let (other_installation, _) = desktop_paths(!legacy)?;
-        match fs::symlink_metadata(&other_installation) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Ok(_) => bail!("remova primeiro a edição anterior pelo próprio launcher para preservar os atalhos"),
-            Err(e) => return Err(e.into()),
-        }
-        let parent = target.parent().context("pasta do launcher inválida")?;
-        fs::create_dir_all(parent)?;
-        let mut f = NamedTempFile::new_in(parent)?;
-        io::copy(&mut File::open(source)?, f.as_file_mut())?;
-        seal_executable(f.as_file())?;
-        f.persist_noclobber(&target)
-            .context("já existe um launcher instalado; abra-o pelo menu")?;
-        let written = (|| -> Result<()> {
-            put(&icon, include_bytes!("../assets/costa-livre-2.png"))?;
-            let dest = target.to_str().context("caminho não é UTF-8")?;
-            ensure!(!dest.chars().any(char::is_control), "caminho inválido");
-            let mut exec = String::new();
-            for ch in dest.chars() {
-                match ch {
-                    '\\' => exec.push_str(r"\\\\"),
-                    '"' | '$' | '`' => {
-                        exec.push_str(r"\\");
-                        exec.push(ch);
-                    }
-                    '%' => exec.push_str("%%"),
-                    _ => exec.push(ch),
-                }
-            }
-            let desktop = format!(
-                "[Desktop Entry]\nType=Application\nName=Costa Livre 2 Launcher\nIcon=costalivre2-launcher\nCategories=Game;\nTerminal=false\nExec=\"{exec}\" %u\nMimeType=x-scheme-handler/costalivre2;\n"
-            );
-            put(&menu, desktop.as_bytes())?;
-            Ok(())
-        })();
-        if let Err(e) = written {
-            let _ = fs::remove_file(&target);
-            return Err(e);
-        }
-        return Ok("Instalado no menu. Na próxima vez, abra pelo atalho Costa Livre 2 Launcher.");
+        update_menu(action, source, legacy, target, data, other_installation)
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(target_os = "linux"))]
     {
+        let _ = action;
         bail!("use o instalador Windows")
     }
+}
+
+#[cfg(target_os = "linux")]
+fn update_menu(
+    action: DesktopAction, source: PathBuf, legacy: bool, target: PathBuf,
+    data: PathBuf, other_installation: PathBuf,
+) -> Result<&'static str> {
+    // A delayed install must never become an uninstall (or vice versa).
+    ensure!((source == target) == (action == DesktopAction::Remove),
+        "a instalação mudou; reabra o launcher para conferir");
+    let parent = target.parent().context("pasta do launcher inválida")?;
+    fs::create_dir_all(parent)?;
+    let _guard = UpdateLock::open(parent)?;
+    let menu = data.join("applications/costalivre2-launcher.desktop");
+    let icon = data.join("icons/hicolor/256x256/apps/costalivre2-launcher.png");
+    if source == target {
+        for path in [
+            &menu,
+            &icon,
+            &target,
+            &target.with_file_name(if legacy {
+                ".CostaLivre2-Launcher.AppImage.previous"
+            } else { ".CostaLivre2-Launcher.previous" }),
+        ] {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        return Ok("Launcher removido. O jogo e os saves foram preservados.");
+    }
+    match fs::symlink_metadata(&other_installation) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => bail!("remova primeiro a edição anterior pelo próprio launcher para preservar os atalhos"),
+        Err(e) => return Err(e.into()),
+    }
+    let mut f = NamedTempFile::new_in(parent)?;
+    io::copy(&mut File::open(source)?, f.as_file_mut())?;
+    seal_executable(f.as_file())?;
+    f.persist_noclobber(&target)
+        .context("já existe um launcher instalado; abra-o pelo menu")?;
+    let written = (|| -> Result<()> {
+        put(&icon, include_bytes!("../assets/costa-livre-2.png"))?;
+        let dest = target.to_str().context("caminho não é UTF-8")?;
+        ensure!(!dest.chars().any(char::is_control), "caminho inválido");
+        let mut exec = String::new();
+        for ch in dest.chars() {
+            match ch {
+                '\\' => exec.push_str(r"\\\\"),
+                '"' | '$' | '`' => {
+                    exec.push_str(r"\\");
+                    exec.push(ch);
+                }
+                '%' => exec.push_str("%%"),
+                _ => exec.push(ch),
+            }
+        }
+        let desktop = format!(
+            "[Desktop Entry]\nType=Application\nName=Costa Livre 2 Launcher\nIcon=costalivre2-launcher\nCategories=Game;\nTerminal=false\nExec=\"{exec}\" %u\nMimeType=x-scheme-handler/costalivre2;\n"
+        );
+        put(&menu, desktop.as_bytes())?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&target);
+        return Err(e);
+    }
+    Ok("Instalado no menu. Na próxima vez, abra pelo atalho Costa Livre 2 Launcher.")
 }
 
 /// A user-requested desktop shortcut to the launcher, not to a versioned game executable.
@@ -779,6 +802,33 @@ mod tests {
         assert!(body.contains("Exec=\"/home/test/Downloads/Costa Livre 100%%.AppImage\""));
         assert!(desktop_shortcut_body(Path::new("/tmp/game\nTerminal=true")).is_err());
         assert!(desktop_shortcut_body(Path::new("game")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn menu_changes_recheck_the_intent_and_exclude_concurrent_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("original");
+        let installed = temp.path().join("CostaLivre2-Launcher");
+        let other = temp.path().join("other");
+        let data = temp.path().join("data");
+        let menu = data.join("applications/costalivre2-launcher.desktop");
+        fs::write(&src, b"native launcher test fixture").unwrap();
+        let run = |action, source: &Path| {
+            update_menu(action, source.to_owned(), false, installed.clone(), data.clone(), other.clone())
+        };
+        let lock = UpdateLock::open(temp.path()).unwrap();
+        assert!(run(DesktopAction::Install, &src).is_err());
+        assert!(!installed.exists());
+        drop(lock);
+        run(DesktopAction::Install, &src).unwrap();
+        assert!(menu.is_file());
+        assert_eq!(fs::read(&src).unwrap(), fs::read(&installed).unwrap());
+        assert!(run(DesktopAction::Remove, &src).is_err());
+        assert!(run(DesktopAction::Install, &installed).is_err());
+        assert!(installed.exists() && menu.exists());
+        run(DesktopAction::Remove, &installed).unwrap();
+        assert!(src.exists() && !installed.exists() && !menu.exists());
     }
 
     #[test]
