@@ -163,6 +163,9 @@ export component Launcher inherits Window {
     in property <string> pc-check-summary;
     in property <string> pc-check-video;
     callback run-pc-check(bool);
+    in property <bool> pc-report-ready: false;
+    in property <string> pc-export-status;
+    callback export-pc-report();
     public function open-pc-check() {
         root.runtime-guide-open = false;
         root.pc-check-open = true;
@@ -561,6 +564,7 @@ export component Launcher inherits Window {
                             alignment: start; spacing: 10px;
                             Chapter { text: "01   /   EQUIPAMENTO E ESPAÇO"; }
                             Note { text: root.pc-check-summary; color: Colors.text; font-size: 15px; }
+                            if root.pc-export-status != "": Note { text: root.pc-export-status; color: Colors.sand; }
                             Rule {}
                             Chapter { text: "02   /   TESTE DE VÍDEO"; }
                             if root.pc-check-video != "": Note { text: root.pc-check-video; color: Colors.text; font-size: 15px; }
@@ -592,12 +596,14 @@ export component Launcher inherits Window {
                 }
                 Rule { x: root.pad; width: parent.width - 2 * self.x; y: parent.height - 73px; }
                 if root.pc-check-open: HorizontalLayout {
-                    x: root.pad; y: parent.height - 58px; width: min(440px, parent.width - 2 * self.x); height: 42px; spacing: 8px;
+                    x: root.pad; y: parent.height - 58px; width: min(600px, parent.width - 2 * self.x); height: 42px; spacing: 8px;
                     Action { label: root.pc-check-busy ? "Verificando…" : "Verificar este PC"; pad-focused: root.pad-focus == "pc-summary";
                         available: !root.pc-check-busy; activated => { root.run-pc-check(false); } }
                     Action { label: "Testar vídeo"; icon: @image-url("../assets/coast-screen.svg");
                         pad-focused: root.pad-focus == "pc-video"; primary: true;
                         available: !root.pc-check-busy; activated => { root.run-pc-check(true); } }
+                    if root.pc-report-ready: Action { label: "Exportar .txt"; pad-focused: root.pad-focus == "pc-export";
+                        activated => { root.export-pc-report(); } }
                 }
                 if !root.pc-check-open: Action {
                     x: root.pad; y: parent.height - 58px; width: 240px;

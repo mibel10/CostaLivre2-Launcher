@@ -59,13 +59,19 @@ void pc_check_entry(void) {
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     desc.OutputWindow = window;
     desc.Windowed = TRUE;
-    static const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+    static const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
     D3D_FEATURE_LEVEL level;
     IDXGISwapChain *swap = 0;
     ID3D11Device *device = 0;
     ID3D11DeviceContext *ctx = 0;
-    if (FAILED(D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
-        levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &desc, &swap, &device, &level, &ctx))) ExitProcess(11);
+    HRESULT created = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
+        levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &desc, &swap, &device, &level, &ctx);
+    // Older D3D11 runtimes reject an explicit 11_1 request with E_INVALIDARG.
+    if (created == E_INVALIDARG) {
+        created = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
+            levels + 1, ARRAYSIZE(levels) - 1, D3D11_SDK_VERSION, &desc, &swap, &device, &level, &ctx);
+    }
+    if (FAILED(created)) ExitProcess(11);
     static const GUID texture2d = {0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
     ID3D11Texture2D *surface = 0;
     ID3D11RenderTargetView *view = 0;

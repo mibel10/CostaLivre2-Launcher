@@ -137,6 +137,9 @@ struct Model {
     pc_check_job: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
     pc_check_summary: String,
     pc_check_video: String,
+    pc_check_ready: bool,
+    pc_export_busy: bool,
+    pc_export_status: String,
     anchor: PathBuf,
     _anchor_lock: Arc<install::LauncherLock>,
     maintenance_status: String,
@@ -246,6 +249,7 @@ fn probe_game_profile(folder: &Path) -> Result<bool> {
 
 enum Notification {
     PcCheckDone(PathBuf, bool, String),
+    PcReportExported(Result<PathBuf>),
     DiskProbe(PathBuf, u64, DisplayDisk, Option<Result<bool>>),
     InstallSpace((u64, String, PathBuf), install::InstallSpace),
     RepairIntact(Installed),
@@ -690,7 +694,8 @@ impl Model {
     }
 
     fn start_pc_check(&mut self, video: bool, tx: mpsc::Sender<Notification>) {
-        if self.pc_check_job.is_some() || self.close_pending { return; }
+        if self.pc_check_job.is_some() || self.pc_export_busy || self.close_pending { return; }
+        self.pc_export_status.clear();
         if video && (self.game_running() || self.launch_pending || self.busy == Busy::Downloading || self.busy == Busy::Restoring) {
             self.pc_check_video = "Feche o jogo e aguarde a instalação ou manutenção antes do teste de vídeo.".into();
             return;
@@ -698,6 +703,7 @@ impl Model {
         if video {
             self.pc_check_video = "Abrindo janela de teste… Pode levar até 60 s.".into();
         } else {
+            self.pc_check_ready = false;
             self.pc_check_summary = "Verificando este PC…".into();
             self.pc_check_video.clear();
         }
@@ -715,7 +721,9 @@ impl Model {
     }
 
     fn paint(&self, ui: &Launcher) {
-        ui.set_pc_check_busy(self.pc_check_job.is_some());
+        ui.set_pc_check_busy(self.pc_check_job.is_some() || self.pc_export_busy);
+        ui.set_pc_report_ready(self.pc_check_ready && self.pc_check_job.is_none() && !self.pc_export_busy);
+        ui.set_pc_export_status(self.pc_export_status.as_str().into());
         ui.set_pc_check_summary(self.pc_check_summary.as_str().into());
         ui.set_pc_check_video(self.pc_check_video.as_str().into());
 
@@ -1404,14 +1412,23 @@ impl Model {
 
     fn handle(&mut self, event: Notification, tx: &mpsc::Sender<Notification>) {
         match event {
+            Notification::PcReportExported(result) => {
+                self.pc_export_busy = false;
+                self.pc_export_status = match result {
+                    Ok(path) => format!("Relatório salvo em {}", path.display()),
+                    Err(_) => "Não foi possível salvar o relatório. Confira permissões e espaço.".into(),
+                };
+            }
             Notification::PcCheckDone(folder, video, result) => {
                 self.pc_check_job.take();
                 if self.folder != folder {
                     self.pc_check_video.clear();
+                    self.pc_check_ready = false;
                     self.pc_check_summary = "A pasta mudou. Rode a verificação novamente.".into();
                 } else if video {
                     self.pc_check_video = result;
                 } else {
+                    self.pc_check_ready = true;
                     self.pc_check_summary = result;
                 }
             }
@@ -2350,6 +2367,31 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
     }
 
     {
+        let state = Rc::clone(state);
+        let weak = ui.as_weak();
+        let tx = tx.clone();
+        ui.on_export_pc_report(move || {
+            let mut model = state.borrow_mut();
+            if !model.pc_check_ready || model.pc_check_job.is_some() || model.pc_export_busy { return; }
+            let report = model.pc_check_summary.split_once("\n\nRuntime:")
+                .map_or(model.pc_check_summary.as_str(), |(summary, _)| summary)
+                .to_owned();
+            let video = model.pc_check_video.split_once(": ").map_or("", |(_, result)| result);
+            let video = if video.starts_with("a janela apresentou um quadro D3D11.") { video.to_owned() } else { String::new() };
+            let directory = model.anchor.join("Diagnosticos");
+            let events = tx.clone();
+            model.pc_export_busy = true;
+            model.pc_export_status = "Salvando relatório…".into();
+            std::thread::spawn(move || {
+                let _ = events.send(Notification::PcReportExported(
+                    costa_livre_launcher::pc_check::export_report(&directory, &report, &video)
+                ));
+            });
+            if let Some(w) = weak.upgrade() { model.paint(&w); }
+        });
+    }
+
+    {
         let weak = ui.as_weak();
         ui.on_preview_startup_sound(move || {
             if let Some(w) = weak.upgrade() {
@@ -2984,6 +3026,7 @@ fn action_focus_key(label: &str) -> &'static str {
         "Voltar do teste" => "pc-back",
         "Verificar este PC" => "pc-summary",
         "Testar vídeo" => "pc-video",
+        "Exportar diagnóstico" => "pc-export",
         "Abrir local" => "manage-folder",
         "Verificar arquivos" => "manage-verify",
         "Reparar no painel" => "manage-repair",
@@ -3131,6 +3174,9 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 if !ui.get_pc_check_busy() {
                     a.push(("Verificar este PC", |w| w.invoke_run_pc_check(false)));
                     a.push(("Testar vídeo", |w| w.invoke_run_pc_check(true)));
+                    if ui.get_pc_report_ready() {
+                        a.push(("Exportar diagnóstico", Launcher::invoke_export_pc_report));
+                    }
                 }
                 return a;
             }
@@ -3548,6 +3594,7 @@ fn update_controller_hint(
             ui.get_install_can_confirm(),
             ui.get_pc_check_open(),
             ui.get_pc_check_busy(),
+            ui.get_pc_report_ready(),
             ui.get_launcher_auto_available(),
             ui.get_launcher_update_ready(),
             !ui.get_launch_diagnostic().is_empty(),
@@ -3745,6 +3792,9 @@ fn main() -> Result<()> {
         pc_check_job: None,
         pc_check_summary: String::new(),
         pc_check_video: String::new(),
+        pc_check_ready: false,
+        pc_export_busy: false,
+        pc_export_status: String::new(),
         anchor,
         _anchor_lock: Arc::clone(&anchor_lock),
         maintenance_status: "Escolha uma ferramenta. Nenhuma operação é iniciada automaticamente aqui.".into(),

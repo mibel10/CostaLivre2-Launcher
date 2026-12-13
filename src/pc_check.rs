@@ -28,18 +28,117 @@ fn existing_volume(root: &Path) -> Option<&Path> {
     root.ancestors().find(|p| p.is_dir())
 }
 
+fn clean_value(value: &str) -> String {
+    value.chars().filter(|c| !c.is_control()).take(150).collect::<String>().trim().to_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn value_for<'a>(text: &'a str, name: &str, separator: char) -> Option<&'a str> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once(separator)?;
+        let value = value.trim();
+        (key.trim() == name && !value.is_empty()).then_some(value)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_text_bounded(path: &str, max: u64) -> Option<String> {
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.take(max).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8(bytes).ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_basics(os: &str, cpu: &str, memory: &str) -> String {
+    let os = value_for(os, "PRETTY_NAME", '=').map_or_else(|| "Linux".into(), |v| clean_value(v.trim_matches('"')));
+    let cpu = value_for(cpu, "model name", ':').map_or_else(|| "modelo não verificado".into(), clean_value);
+    let ram = value_for(memory, "MemTotal", ':').and_then(|v| {
+        let mut fields = v.split_whitespace();
+        let kib: u64 = fields.next()?.parse().ok()?;
+        (fields.next()? == "kB").then(|| kib as f64 / (1024.0 * 1024.0))
+    });
+    let ram_label = ram.map_or_else(|| "não verificada".into(), |g| format!("{g:.1} GiB visíveis ao sistema"));
+    let advice = if ram.is_some_and(|g| g < 5.0) {
+        "\nPerfil sugerido para pouca RAM: Baixo, 720p e texturas baixas. Não é previsão de FPS."
+    } else { "" };
+    format!("{os} · {}\nCPU: {cpu}\nRAM: {ram_label}.{advice}", std::env::consts::ARCH)
+}
+
+#[cfg(target_os = "linux")]
+fn opengl_summary(cancel: &AtomicBool) -> String {
+    if std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
+        return "OpenGL (X11): não verificado; DISPLAY ausente. Não indica falta de suporte em Wayland/EGL.".into();
+    }
+    let Ok(mut output) = tempfile::tempfile() else { return "OpenGL: não verificado.".into(); };
+    let Ok(stdout) = output.try_clone() else { return "OpenGL: não verificado.".into(); };
+    let mut command = Command::new("glxinfo");
+    command.arg("-B").env("LC_ALL", "C").stdout(stdout).stderr(Stdio::null());
+    match run(&mut command, Duration::from_secs(4), cancel) {
+        Ok(Some(status)) if status.success() => {
+            use std::io::Seek as _;
+            let mut bytes = Vec::new();
+            if output.rewind().is_err() || output.take(32 * 1024).read_to_end(&mut bytes).is_err() {
+                return "OpenGL (X11): saída não legível.".into();
+            }
+            glx_summary(&String::from_utf8_lossy(&bytes))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+            "OpenGL (X11): não verificado; glxinfo não encontrado.".into(),
+        _ => "OpenGL (X11): diagnóstico sem resultado; confira a sessão gráfica e o driver.".into(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn glx_summary(output: &str) -> String {
+    let info = |key| value_for(output, key, ':');
+    let Some(renderer) = info("OpenGL renderer string").map(clean_value).filter(|v| !v.is_empty()) else {
+        return "OpenGL (X11): nenhum renderizador confirmado.".into();
+    };
+    let version = info("OpenGL core profile version string").or_else(|| info("OpenGL version string"))
+        .map_or_else(|| "versão não informada".into(), clean_value);
+    let mode = if software_renderer(&renderer) || info("Accelerated").is_some_and(|v| v.eq_ignore_ascii_case("no")) {
+        "software"
+    } else if info("Accelerated").is_some_and(|v| v.eq_ignore_ascii_case("yes")) {
+        "aceleração reportada pelo GLX"
+    } else { "tipo não confirmado" };
+    let vram = info("Video memory").map(clean_value);
+    let memory = vram.map_or_else(String::new, |m| format!(" Memória reportada: {m} (pode ser compartilhada)."));
+    format!("OpenGL (X11): {version}; {renderer} ({mode}).{memory}")
+}
+
+/// Exports the already displayed report; does not include account, installation paths or network logs.
+pub fn export_report(directory: &Path, summary: &str, video: &str) -> anyhow::Result<std::path::PathBuf> {
+    use std::io::Write as _;
+    anyhow::ensure!(!summary.trim().is_empty() && summary.len() <= 32 * 1024 && video.len() <= 4096,
+        "rode o diagnóstico antes de exportar");
+    fs::create_dir_all(directory)?;
+    let mut report = tempfile::Builder::new().prefix("diagnostico-cl2-").suffix(".txt").tempfile_in(directory)?;
+    writeln!(report, "Costa Livre 2 Launcher · diagnóstico técnico\nVersão: {}\n\n{summary}", env!("CARGO_PKG_VERSION"))?;
+    if !video.trim().is_empty() {
+        writeln!(report, "\nTeste de vídeo: {video}")?;
+    }
+    report.as_file().sync_all()?;
+    let (_, path) = report.keep()?;
+    Ok(path)
+}
+
 pub fn summary(root: &Path, package: Option<u64>, cancel: &AtomicBool) -> String {
     let space = disk_summary(existing_volume(root).and_then(|p| fs2::available_space(p).ok()), package);
     #[cfg(target_os = "linux")]
     {
         let gpu = linux_gpu(Path::new("/sys/class/drm"));
+        let os = read_text_bounded("/etc/os-release", 8 * 1024).unwrap_or_default();
+        let cpu = read_text_bounded("/proc/cpuinfo", 16 * 1024).unwrap_or_default();
+        let memory = read_text_bounded("/proc/meminfo", 16 * 1024).unwrap_or_default();
+        let basics = linux_basics(&os, &cpu, &memory);
+        let gl = opengl_summary(cancel);
         let vk = vulkan_summary(cancel);
         let runtime = match crate::compat::preflight_runner(root) {
             Ok(runner) => format!("Runtime: {} encontrado. Use Testar vídeo para verificar se abre uma janela.", runner.label()),
             Err(e) => format!("Runtime: {e}. {}", e.downcast_ref::<crate::compat::MissingRuntime>()
                 .map_or("Confira o perfil na pasta da biblioteca e tente novamente.", |r| r.next_step())),
         };
-        format!("{gpu}\n\n{vk}\n\n{space}\n\n{runtime}")
+        format!("{basics}\n\n{gpu}\n\n{gl}\n\n{vk}\n\n{space}\n\n{runtime}")
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -220,6 +319,36 @@ fn video_impl(root: &Path, offline: bool, cancel: &AtomicBool) -> anyhow::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn glx_software_is_not_reported_as_accelerated_and_absence_is_unknown() {
+        let sw = glx_summary("OpenGL renderer string: llvmpipe (LLVM)\nAccelerated: yes\nOpenGL core profile version string: 4.5 Mesa");
+        assert!(sw.contains("(software)") && sw.contains("4.5 Mesa"));
+        assert!(glx_summary("OpenGL renderer string: Intel HD 4400").contains("tipo não confirmado"));
+        assert!(glx_summary("OpenGL renderer string: Intel HD 4400\nAccelerated: yes").contains("aceleração reportada"));
+        assert!(glx_summary("OpenGL version string: 4.6 Mesa").contains("nenhum renderizador confirmado"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inventory_never_assumes_unknown_ram_and_labels_low_preset() {
+        let info = linux_basics("PRETTY_NAME=\"CachyOS\"", "model name: Intel Core i5-4210U", "MemTotal: 4100000 kB");
+        assert!(info.contains("CachyOS") && info.contains("i5-4210U") && info.contains("720p"));
+        assert!(!linux_basics("", "", "MemTotal: 123 MB").contains("720p"));
+    }
+
+    #[test]
+    fn export_keeps_previous_reports_and_rejects_empty_or_oversized_content() {
+        let directory = tempfile::tempdir().unwrap();
+        let a = export_report(directory.path(), "GPU: só software", "").unwrap();
+        let b = export_report(directory.path(), "GPU: teste", "Um quadro apresentado").unwrap();
+        assert_ne!(a, b);
+        assert!(fs::read_to_string(a).unwrap().contains("só software"));
+        assert!(fs::read_to_string(b).unwrap().contains("Um quadro apresentado"));
+        assert!(export_report(directory.path(), "", "").is_err());
+        assert!(export_report(directory.path(), &"X".repeat(32_769), "").is_err());
+    }
 
     #[test]
     fn disk_without_metadata_never_claims_installation_fits() {
