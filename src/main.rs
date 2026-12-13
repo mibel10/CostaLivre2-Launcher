@@ -1073,6 +1073,9 @@ impl Model {
                 .set(Some(self.friends_revision));
         }
         ui.set_social_message(self.friends_status.clone().into());
+        ui.set_social_profile(self.friends.as_ref().filter(|_| !self.prefs.offline)
+            .map(|snapshot| format!("Conta Unity •{}", snapshot.owner_suffix()))
+            .unwrap_or_else(|| "Conta não sincronizada".into()).into());
         let count = self
             .friends
             .as_ref()

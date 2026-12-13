@@ -291,6 +291,7 @@ export component Launcher inherits Window {
     in property <float> progress;
     in property <[FriendRow]> friends-rows;
     in property <string> social-message;
+    in property <string> social-profile: "Conta não sincronizada";
     in property <bool> social-loading;
     in property <bool> social-sync-enabled;
     callback social-refresh();
@@ -700,8 +701,14 @@ export component Launcher inherits Window {
                         }
                         if root.invite-count != "": Note { text: root.invite-count; color: Colors.sand; }
                         Rule {}
-                        Chapter { text: "CONTA DO JOGO"; }
-                        Note { text: "No jogo, abra Online → Amigos. A conta e o login ficam no jogo."; }
+                        Chapter { text: "PERFIL"; }
+                        Rectangle {
+                            height: 59px; border-radius: 8px; background: Colors.inset;
+                            Image { source: @image-url("../assets/coast-friends.svg"); x: 12px; y: 19px; width: 21px; height: 21px; colorize: Colors.accent; }
+                            Text { x: 43px; y: 0px; height: parent.height; width: parent.width - 53px;
+                                text: root.social-profile; vertical-alignment: center; overflow: elide; color: Colors.text; }
+                        }
+                        Note { text: "Login feito pelo jogo. A lista de amigos não dá permissão para entrar em salas."; }
                     }
                 }
             }
@@ -749,13 +756,23 @@ export component Launcher inherits Window {
                     scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
                     VerticalLayout {
                         padding-right: 12px; spacing: 11px; alignment: start;
-                        Chapter { text: root.transferring ? "TRANSFERÊNCIA   /   " + root.pct : "VERSÃO INSTALADA"; }
-                        Name { text: root.transferring ? root.phase-title : root.version-text; font-size: root.compact ? 18px : 24px; }
+                        Chapter { text: "BIBLIOTECA"; }
+                        Rectangle {
+                            height: 68px; border-radius: 8px; background: Colors.inset;
+                            Image { source: @image-url("../assets/coast-folder.svg"); x: 12px; y: 23px; width: 23px; height: 23px; colorize: Colors.accent; }
+                            Text { x: 45px; y: 10px; width: parent.width - 55px; text: "Costa Livre 2";
+                                color: Colors.text; font-size: 17px; font-weight: 700; overflow: elide; }
+                            Text { x: 45px; y: 37px; width: parent.width - 55px; text: root.version-text;
+                                color: Colors.muted; font-size: 13px; overflow: elide; }
+                        }
+                        Rule {}
+                        Chapter { text: root.transferring ? "DOWNLOADS   /   " + root.pct : "DOWNLOADS"; }
+                        if root.transferring: Name { text: root.phase-title; font-size: root.compact ? 16px : 19px; }
                         if root.transferring: Etapas { amount: root.progress; stage: root.transfer-stage; }
+                        if !root.transferring: Note { text: root.offline ? "Downloads pausados no modo offline." : "Nenhuma transferência ativa."; }
                         Note { text: root.status-text; color: Colors.text; }
                         if root.release-diagnostic != "": Note { text: root.release-diagnostic; color: Colors.warning; }
-                        Rule {}
-                        Tag { text: "DISPONÍVEL"; }
+                        Tag { text: "VERSÃO NO CANAL"; }
                         Note { text: root.available-text + (root.release-channel == "" ? "" : "   /   " + root.release-channel); color: Colors.text; }
                         Note { text: root.radar-size; }
                         Tag { text: "PASTA DO JOGO"; }
