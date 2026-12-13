@@ -12,6 +12,29 @@ use std::{
 };
 
 const MAX_BYTES: u64 = 350_000;
+const SNAPSHOT_TTL: u64 = 45;
+
+impl Friend {
+    pub fn visible_presence(&self) -> (&str, bool) {
+        let state = self.state.trim().to_lowercase();
+        let activity = state.split_once('·').map_or(state.as_str(), |(name, _)| name.trim());
+        if self.online && matches!(activity, "caos" | "chaos" | "futebol" | "football" | "em prova" | "racing"
+            | "de lancha" | "boating" | "dirigindo" | "driving" | "explorando" | "exploring" | "em partida" | "in match") {
+            return ("Jogando Costa Livre 2", true);
+        }
+        match state.as_str() {
+            "offline" | "invisível" | "invisible" => ("Offline · último acesso indisponível", false),
+            "away" | "ausente" => ("Ausente", true),
+            "busy" | "ocupado" | "do not disturb" | "não perturbe" if self.online => ("Ocupado", true),
+            "na sala" | "in room" if self.online => ("Em uma sala", true),
+            "menu" | "no menu" if self.online => ("No menu", true),
+            "jogando costa livre 2" | "playing costa livre 2" if self.online => ("Jogando Costa Livre 2", true),
+            "desconhecido" | "unknown" => ("Presença não confirmada", false),
+            _ if self.online => ("Online · atividade indisponível", true),
+            _ => ("Presença não confirmada", false),
+        }
+    }
+}
 #[derive(Debug, Deserialize)]
 pub struct Friend {
     pub name: String,
@@ -38,6 +61,10 @@ pub struct Snapshot {
     pub live: bool,
 }
 impl Snapshot {
+    pub fn live_ttl(&self, now: u64) -> Option<Duration> {
+        self.live.then(|| Duration::from_secs(SNAPSHOT_TTL.saturating_sub(now.saturating_sub(self.utc))))
+    }
+
     pub fn owner_key(&self) -> &str {
         &self.owner
     }
@@ -99,8 +126,8 @@ fn decode(data: &[u8], nonce: &str, utc: u64) -> Result<Snapshot> {
     ensure!(
         snap.schema == "cl2-friends-v1"
             && snap.nonce == nonce
-            && snap.utc <= utc + 2
-            && utc.saturating_sub(snap.utc) <= 45
+            && snap.utc <= utc.saturating_add(2)
+            && utc.saturating_sub(snap.utc) < SNAPSHOT_TTL
             && snap.friends.len() <= 300,
         "resposta inválida ou antiga"
     );
@@ -158,7 +185,7 @@ fn decode(data: &[u8], nonce: &str, utc: u64) -> Result<Snapshot> {
             .collect();
     }
     snap.friends
-        .sort_by_cached_key(|friend| (!friend.online, friend.name.to_lowercase()));
+        .sort_by_cached_key(|friend| (!friend.visible_presence().1, friend.name.to_lowercase()));
     Ok(snap)
 }
 
@@ -405,5 +432,36 @@ mod tests {
         assert_eq!(snap.owner_suffix(), "yer123");
         assert_eq!(snap.friends[0].state, "Santa Luz");
         assert!(snap.friends[0].online);
+    }
+}
+
+#[cfg(test)]
+mod presence_regressions {
+    use super::*;
+    #[test]
+    fn recognized_presence_is_not_replaced_by_a_false_legacy_online_flag() {
+        let mut friend = Friend { name: "Jogador".into(), state: "Ausente".into(), online: false };
+        assert_eq!(friend.visible_presence(), ("Ausente", true));
+        friend.online = true;
+        friend.state = "INVISÍVEL".into();
+        assert!(!friend.visible_presence().1);
+        friend.state = "Ocupado".into();
+        assert_eq!(friend.visible_presence(), ("Ocupado", true));
+        friend.state = "Dirigindo · 2 vagas".into();
+        assert_eq!(friend.visible_presence(), ("Jogando Costa Livre 2", true));
+        friend.state = "Room name that must not be displayed as trusted presence".into();
+        assert_eq!(friend.visible_presence(), ("Online · atividade indisponível", true));
+        friend.online = false;
+        assert_eq!(friend.visible_presence(), ("Presença não confirmada", false));
+    }
+    #[test]
+    fn presence_ttl_cannot_be_extended_by_a_future_timestamp() {
+        let mut snapshot = Snapshot { schema: String::new(), nonce: String::new(), owner: String::new(),
+            status: String::new(), utc: 100, friends: vec![], invites: vec![], live: true };
+        assert_eq!(snapshot.live_ttl(98), Some(Duration::from_secs(45)));
+        assert_eq!(snapshot.live_ttl(144), Some(Duration::from_secs(1)));
+        assert_eq!(snapshot.live_ttl(145), Some(Duration::ZERO));
+        snapshot.live = false;
+        assert_eq!(snapshot.live_ttl(100), None);
     }
 }

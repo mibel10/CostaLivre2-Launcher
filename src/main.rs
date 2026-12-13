@@ -216,6 +216,7 @@ struct Model {
     friends_helper: bool,
     friends_cancel: Option<Arc<AtomicBool>>,
     friends_stale: bool,
+    friends_live_until: Option<Instant>,
     game_external: bool,
     friends_status: String,
     friends: Option<costa_livre_launcher::social::Snapshot>,
@@ -627,6 +628,8 @@ impl Model {
         self.friends_revision = self.friends_revision.wrapping_add(1);
         self.cancel_pending_friends();
         self.friends = None;
+        self.friends_live_until = None;
+        self.friends_stale = false;
         self.invite_tracker = invites::InviteTracker::default();
         self.friends_status = if self.game_running() {
             "Processo do jogo em execução. Aguarde a sincronização de Amigos.".into()
@@ -1056,22 +1059,9 @@ impl Model {
             let model = rows
                 .into_iter()
                 .flatten()
-                .map(|f| FriendRow {
-                    label: f.name.clone().into(),
-                    detail: if !live {
-                        "Presença não confirmada".into()
-                    } else if f.online {
-                        if f.state.eq_ignore_ascii_case("Menu") {
-                            "No menu".into()
-                        } else if f.state.is_empty() || f.state.eq_ignore_ascii_case("Online") {
-                            "Online · atividade indisponível".into()
-                        } else {
-                            f.state.clone().into()
-                        }
-                    } else {
-                        "Offline · último acesso indisponível".into()
-                    },
-                    online: live && f.online,
+                .map(|f| {
+                    let (detail, online) = if live { f.visible_presence() } else { ("Presença não confirmada", false) };
+                    FriendRow { label: f.name.clone().into(), detail: detail.into(), online }
                 })
                 .collect::<Vec<_>>();
             ui.set_friends_rows(slint::ModelRc::new(slint::VecModel::from(model)));
@@ -1722,8 +1712,10 @@ impl Model {
                 self.friends_cancel = None;
                 match result {
                     Ok(snapshot) => {
-                        self.friends_stale = false;
-                        if snapshot.live {
+                        let ttl = snapshot.live_ttl(costa_livre_launcher::invite_link::utc());
+                        self.friends_live_until = ttl.map(|ttl| Instant::now() + ttl);
+                        self.friends_stale = ttl.is_some_and(|ttl| ttl.is_zero());
+                        if snapshot.live && !self.friends_stale {
                             let new = self
                                 .invite_tracker
                                 .observe(snapshot.owner_key(), &snapshot.invites);
@@ -1747,6 +1739,7 @@ impl Model {
                     }
                     Err(e) => {
                         self.friends_stale = true;
+                        self.friends_live_until = None;
                         self.report_stage = reports::Stage::Friends;
                         self.friends_status = if self.friends.is_some() {
                             format!("Lista anterior (desatualizada). {e}")
@@ -2119,6 +2112,13 @@ impl Model {
     }
 
     fn tick(&mut self, tx: &mpsc::Sender<Notification>) -> bool {
+        if self.friends_live_until.is_some_and(|until| Instant::now() >= until) {
+            self.friends_live_until = None;
+            self.friends_stale = true;
+            self.friends_revision = self.friends_revision.wrapping_add(1);
+            self.friends_status = "A presença anterior expirou. Sincronize para atualizar.".into();
+            return true;
+        }
         if self.toast.as_ref().is_some_and(|(_, _, until)| Instant::now() >= *until) {
             self.toast = None;
             return true;
@@ -2470,7 +2470,8 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                     Ok(()) => {
                         m.prefs = next;
                         if m.prefs.offline {
-                            m.cancel_pending_friends();
+                            m.advance_social_session();
+                            m.friends_status = "Modo offline. A lista só sincroniza quando voltar online.".into();
                             m.remote = None;
                             m.radar = None;
                             m.launcher_available = None;
@@ -3868,6 +3869,7 @@ fn main() -> Result<()> {
         friends_helper: false,
         friends_cancel: None,
         friends_stale: false,
+        friends_live_until: None,
         game_external: false,
         friends_status: "Abra o jogo e conecte ao menu Amigos. Depois clique em Sincronizar."
             .into(),
