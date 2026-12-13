@@ -2580,7 +2580,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                     w.set_desktop_launcher_status("Aguarde a operação atual e feche o jogo antes de continuar.".into());
                     return;
                 }
-                // Removal touches only the installed AppImage, icon and application-menu entry.
+                // Removal touches only the installed launcher, icon and application-menu entry.
                 if distribution::desktop_mode() == "Remover launcher do menu" && !w.get_confirm_desktop_removal() {
                     w.set_confirm_desktop_removal(true);
                     return;
@@ -3823,7 +3823,7 @@ fn main() -> Result<()> {
         launcher_update_message: if let Some(error) = previous_update_error {
             format!("A atualização anterior falhou: {error}")
         } else if !launcher_update_supported {
-            "Abra o AppImage ou instale usando o Setup para atualizar.".into()
+            "Atualização automática indisponível nesta instalação. Consulte as versões oficiais.".into()
         } else {
             "Confira se há uma nova versão do launcher.".into()
         },

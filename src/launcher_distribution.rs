@@ -1,11 +1,12 @@
 //! Distribution of this application, not the game or its saves.
 use anyhow::{Context, Result, bail, ensure};
 use costa_livre_launcher::release;
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -14,11 +15,14 @@ use tempfile::NamedTempFile;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const API: &str = "https://api.github.com/repos/mibel10/CostaLivre2-Launcher/releases";
 const RELEASES: &str = "https://github.com/mibel10/CostaLivre2-Launcher/releases";
+// Intentionally separate from the game's release key.
+const UPDATE_KEY: Option<&str> = option_env!("CL2_LAUNCHER_UPDATE_PUBLIC_KEY");
+const MANIFEST_CONTEXT: &str = "costalivre2-launcher-update-v1";
 const MAX_PACKAGE: u64 = 128 * 1024 * 1024;
 #[cfg(windows)]
 const PACKAGE: &str = "CostaLivre2-Launcher-Setup-x64.exe";
 #[cfg(not(windows))]
-const PACKAGE: &str = "CostaLivre2-Launcher-Linux-x64.AppImage";
+const PACKAGE: &str = "CostaLivre2-Launcher-Linux-x64";
 #[derive(Deserialize)]
 struct GithubRelease {
     tag_name: String,
@@ -41,11 +45,13 @@ pub struct Update {
     url: String,
     size: u64,
     sha256: String,
+    tag: String,
 }
 
 pub struct Prepared {
     pub version: String,
     package: NamedTempFile,
+    proof: Update,
 }
 
 fn version(s: &str) -> Result<[u32; 3]> {
@@ -101,7 +107,7 @@ fn choose_update(
         ensure!(chosen.as_ref().is_none_or(|(best, _)| key != *best), "duas opções para a mesma versão do launcher");
         chosen = Some((key, Update {
             version: number.to_owned(), url: format!("{RELEASES}/download/{}/{filename}", release.tag_name),
-            size: asset.size, sha256: sha256.to_owned(),
+            size: asset.size, sha256: sha256.to_owned(), tag: release.tag_name,
         }));
     }
     match chosen {
@@ -168,21 +174,68 @@ pub fn check_version() -> Result<Option<String>> {
     Ok(check_offer()?.map(|update| update.version))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedManifest {
+    schema: String,
+    release: String,
+    filename: String,
+    target: String,
+    bytes: u64,
+    sha256: String,
+}
+
+fn verify_signed_manifest(raw: &[u8], signature: &str, key: &str, update: &Update, filename: &str, target: &str) -> Result<()> {
+    ensure!(raw.len() <= 16 * 1024 && signature.trim().len() == 128 && key.len() == 64,
+        "assinatura ou manifesto do launcher inválido");
+    let public: [u8; 32] = hex::decode(key)?.try_into()
+        .map_err(|_| anyhow::anyhow!("chave pública do launcher inválida"))?;
+    let signature = Signature::from_slice(&hex::decode(signature.trim())?)?;
+    VerifyingKey::from_bytes(&public)?.verify_strict(raw, &signature)
+        .context("assinatura Ed25519 do launcher inválida")?;
+    let manifest: SignedManifest = serde_json::from_slice(raw)?;
+    ensure!(
+        manifest.schema == MANIFEST_CONTEXT && manifest.release == update.tag
+            && manifest.filename == filename && manifest.target == target
+            && manifest.bytes == update.size && manifest.sha256.eq_ignore_ascii_case(&update.sha256),
+        "manifesto assinado não corresponde à oferta do launcher"
+    );
+    Ok(())
+}
+
+fn configured_update_key() -> Option<&'static str> {
+    UPDATE_KEY.filter(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn check_signature(net: &reqwest::blocking::Client, update: &Update) -> Result<()> {
+    let key = configured_update_key().context("Esta compilação não possui a chave pública do launcher. Baixe pelo site oficial.")?;
+    let endpoint = format!("{RELEASES}/download/{}/{PACKAGE}", update.tag);
+    let manifest = bounded(net.get(format!("{endpoint}.manifest.json")).send()?.error_for_status()?, 16 * 1024)
+        .context("não foi possível obter o manifesto assinado do launcher")?;
+    let signature = bounded(net.get(format!("{endpoint}.manifest.sig")).send()?.error_for_status()?, 256)
+        .context("não foi possível obter a assinatura do launcher")?;
+    let target = if cfg!(windows) { "windows-x86_64" } else { "linux-x86_64" };
+    verify_signed_manifest(&manifest, std::str::from_utf8(&signature)?, key, update, PACKAGE, target)
+}
+
 pub fn prepare(root: &Path, update: Update) -> Result<Prepared> {
     ensure!(
         updates_supported(),
-        "instale o launcher pelo Setup ou abra pelo AppImage"
+        "instale o launcher pelo Setup ou use o executável nativo num diretório pessoal gravável"
     );
     let net = release::client()?;
+    check_signature(&net, &update)?;
     // Install the exact asset the user saw. If the release changes, size/hash
     // verification rejects it instead of silently picking another release.
-    let response = net.get(&update.url).send()?.error_for_status()?;
+    let response = net.get(&update.url).timeout(std::time::Duration::from_secs(15 * 60))
+        .send()?.error_for_status()?;
     let mut file = NamedTempFile::new_in(root)?;
     verify_copy(response, file.as_file_mut(), &update)?;
     file.as_file().sync_all()?;
     Ok(Prepared {
-        version: update.version,
+        version: update.version.clone(),
         package: file,
+        proof: update,
     })
 }
 
@@ -217,6 +270,7 @@ fn registered_install() -> Option<PathBuf> {
 }
 
 pub fn updates_supported() -> bool {
+    if configured_update_key().is_none() { return false; }
     #[cfg(windows)]
     {
         registered_install().is_some_and(|dir| {
@@ -228,20 +282,29 @@ pub fn updates_supported() -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        app_image().is_ok()
+        native_executable().is_ok()
     }
 }
 
-pub fn apply(prepared: Prepared, root: &Path) -> Result<()> {
+pub fn apply(mut prepared: Prepared, root: &Path) -> Result<()> {
+    prepared.package.as_file_mut().rewind()?;
     #[cfg(windows)]
     {
         ensure!(updates_supported(), "instalação Inno inválida");
-        let exe = root.join("CostaLivre2-Launcher-Pending-Setup.exe");
-        prepared.package.persist(&exe)?;
-        Command::new(exe)
+        let _ = root;
+        let mut checked = tempfile::Builder::new().prefix("CostaLivre2-Launcher-Setup-")
+            .suffix(".exe").tempfile_in(std::env::temp_dir())?;
+        verify_copy(prepared.package.as_file_mut(), checked.as_file_mut(), &prepared.proof)?;
+        checked.as_file_mut().sync_all()?;
+        let (file, exe) = checked.keep()?;
+        drop(file);
+        if let Err(err) = Command::new(&exe)
             .args(["/SILENT", "/NORESTART", "/NOCLOSEAPPLICATIONS"])
             .arg(format!("/CL2PARENT={}", std::process::id()))
-            .spawn()?;
+            .spawn() {
+            let _ = fs::remove_file(&exe);
+            return Err(err.into());
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -249,31 +312,38 @@ pub fn apply(prepared: Prepared, root: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
 
-        let live = app_image()?;
-        let parent = live.parent().context("pasta do AppImage inválida")?;
+        let live = native_executable()?;
+        let parent = live.parent().context("pasta do launcher inválida")?;
+        let _guard = UpdateLock::open(parent)?;
+        let live_meta = fs::metadata(&live)?;
+        let live_size = live_meta.len();
+        ensure!(fs2::available_space(parent)? >= live_size.saturating_add(prepared.proof.size),
+            "espaço insuficiente para a nova versão e a cópia de recuperação do launcher");
         // Reserve a private handoff directory before modifying the installed file.
         let handoff = tempfile::Builder::new().prefix("cl2-ready-")
             .permissions(fs::Permissions::from_mode(0o700)).tempdir()?;
         let ready = handoff.path().join("ui");
         let mut file = NamedTempFile::new_in(parent)?;
-        io::copy(
-            &mut File::open(prepared.package.path())?,
-            file.as_file_mut(),
-        )?;
-        validate_image(file.path())?;
+        verify_copy(prepared.package.as_file_mut(), file.as_file_mut(), &prepared.proof)?;
+        validate_native_elf(file.path())?;
         let backup = parent.join(format!(
             ".{}.previous",
             live.file_name()
                 .and_then(|n| n.to_str())
-                .context("nome do AppImage inválido")?
+                .context("nome do launcher inválido")?
         ));
         let mut old = NamedTempFile::new_in(parent)?;
         io::copy(&mut File::open(&live)?, old.as_file_mut())?;
-        seal_executable(old.as_file())?;
+        old.as_file().set_permissions(live_meta.permissions())?;
+        old.as_file().sync_all()?;
         old.persist(&backup)?;
-        seal_executable(file.as_file())?;
+        let parent_fd = File::open(parent)?;
+        parent_fd.sync_all()?;
+        file.as_file().set_permissions(live_meta.permissions())?;
+        file.as_file().sync_all()?;
         file.persist(&live)?;
         let result = (|| -> Result<()> {
+            parent_fd.sync_all()?;
             let mut child = Command::new(&live)
                 .arg("--launcher-update-handoff")
                 .env("CL2_LAUNCHER_READY", &ready)
@@ -290,10 +360,11 @@ pub fn apply(prepared: Prepared, root: &Path) -> Result<()> {
         })();
         if let Err(e) = result {
             fs::rename(&backup, &live).with_context(|| format!(
-                "falha ao restaurar o AppImage anterior; a cópia de recuperação está em {}",
+                "falha ao restaurar o executável anterior; a cópia de recuperação está em {}",
                 backup.display()
             ))?;
-            return Err(e).context("a nova versão não iniciou; o AppImage anterior foi restaurado");
+            parent_fd.sync_all().context("O executável anterior voltou; não foi possível confirmar a gravação após reinício")?;
+            return Err(e).context("a nova versão não iniciou; o executável anterior foi restaurado");
         }
     }
     Ok(())
@@ -405,6 +476,61 @@ mod readiness_tests {
 }
 
 #[cfg(target_os = "linux")]
+fn validate_native_elf(path: &Path) -> Result<()> {
+    let mut header = [0u8; 64];
+    File::open(path)?.read_exact(&mut header)?;
+    let object_type = u16::from_le_bytes([header[16], header[17]]);
+    ensure!(
+        &header[..4] == b"\x7fELF" && header[4..7] == [2, 1, 1] &&
+            &header[8..11] != b"AI\x02" && matches!(object_type, 2 | 3) &&
+            u16::from_le_bytes([header[18], header[19]]) == 62,
+        "o pacote não é um executável Linux ELF x86-64 nativo"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn native_executable() -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    unsafe extern "C" { fn geteuid() -> u32; }
+    ensure!(std::env::var_os("APPIMAGE").is_none(), "extraia primeiro o pacote Linux nativo");
+    let path = std::env::current_exe()?;
+    let parent = path.parent().context("pasta do launcher inválida")?;
+    let owner = unsafe { geteuid() };
+    let dir = fs::symlink_metadata(parent)?;
+    let exe = fs::symlink_metadata(&path)?;
+    ensure!(owner != 0 && dir.is_dir() && dir.uid() == owner && dir.mode() & 0o022 == 0
+        && dir.mode() & 0o300 == 0o300 && exe.is_file() && exe.uid() == owner && exe.mode() & 0o6022 == 0,
+        "o executável precisa estar numa pasta pessoal não gravável por outros usuários");
+    validate_native_elf(&path)?;
+    Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+struct UpdateLock(File);
+
+#[cfg(target_os = "linux")]
+impl UpdateLock {
+    fn open(parent: &Path) -> Result<Self> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // Linux O_NOFOLLOW | O_NONBLOCK: reject links and avoid blocking on non-regular files.
+        let file = fs::OpenOptions::new().read(true).write(true).create(true)
+            .truncate(false).mode(0o600).custom_flags(0o400000 | 0o4000)
+            .open(parent.join(".costa-launcher-update.lock"))?;
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file() && metadata.nlink() == 1 && metadata.mode() & 0o077 == 0,
+            "arquivo de trava inseguro");
+        fs2::FileExt::try_lock_exclusive(&file).context("outra atualização do launcher está em andamento")?;
+        Ok(Self(file))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for UpdateLock {
+    fn drop(&mut self) { let _ = fs2::FileExt::unlock(&self.0); }
+}
+
+#[cfg(target_os = "linux")]
 fn validate_image(path: &Path) -> Result<()> {
     let mut header = [0u8; 11];
     File::open(path)?.read_exact(&mut header)?;
@@ -435,7 +561,7 @@ fn app_image() -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn desktop_paths() -> Result<(PathBuf, PathBuf)> {
+fn desktop_paths(legacy: bool) -> Result<(PathBuf, PathBuf)> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME ausente")?);
     ensure!(home.is_absolute(), "HOME deve ser absoluto");
     let data = std::env::var_os("XDG_DATA_HOME")
@@ -443,14 +569,25 @@ fn desktop_paths() -> Result<(PathBuf, PathBuf)> {
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home.join(".local/share"));
     Ok((
-        home.join(".local/opt/costa-livre-2-launcher/CostaLivre2-Launcher.AppImage"),
+        home.join(".local/opt/costa-livre-2-launcher").join(if legacy {
+            "CostaLivre2-Launcher.AppImage"
+        } else { "CostaLivre2-Launcher" }),
         data,
     ))
 }
 
+#[cfg(target_os = "linux")]
+fn desktop_source() -> Result<(PathBuf, bool)> {
+    if std::env::var_os("APPIMAGE").is_some() {
+        return Ok((app_image()?, true));
+    }
+    Ok((native_executable()?, false))
+}
+
 pub fn desktop_mode() -> &'static str {
     #[cfg(target_os = "linux")]
-    if let (Ok(current), Ok((target, _))) = (app_image(), desktop_paths()) {
+    if let Ok((current, legacy)) = desktop_source()
+        && let Ok((target, _)) = desktop_paths(legacy) {
         return if current == target {
             "Remover launcher do menu"
         } else {
@@ -474,8 +611,8 @@ fn put(path: &Path, data: &[u8]) -> Result<()> {
 pub fn toggle_desktop() -> Result<&'static str> {
     #[cfg(target_os = "linux")]
     {
-        let source = app_image()?;
-        let (target, data) = desktop_paths()?;
+        let (source, legacy) = desktop_source()?;
+        let (target, data) = desktop_paths(legacy)?;
         let menu = data.join("applications/costalivre2-launcher.desktop");
         let icon = data.join("icons/hicolor/256x256/apps/costalivre2-launcher.png");
         if source == target {
@@ -483,7 +620,9 @@ pub fn toggle_desktop() -> Result<&'static str> {
                 &menu,
                 &icon,
                 &target,
-                &target.with_file_name(".CostaLivre2-Launcher.AppImage.previous"),
+                &target.with_file_name(if legacy {
+                    ".CostaLivre2-Launcher.AppImage.previous"
+                } else { ".CostaLivre2-Launcher.previous" }),
             ] {
                 match fs::remove_file(path) {
                     Ok(()) => {}
@@ -492,6 +631,12 @@ pub fn toggle_desktop() -> Result<&'static str> {
                 }
             }
             return Ok("Launcher removido. O jogo e os saves foram preservados.");
+        }
+        let (other_installation, _) = desktop_paths(!legacy)?;
+        match fs::symlink_metadata(&other_installation) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => bail!("remova primeiro a edição anterior pelo próprio launcher para preservar os atalhos"),
+            Err(e) => return Err(e.into()),
         }
         let parent = target.parent().context("pasta do launcher inválida")?;
         fs::create_dir_all(parent)?;
@@ -578,7 +723,7 @@ pub fn create_desktop_shortcut() -> Result<()> {
             .filter(|p| p.is_absolute()).unwrap_or_else(|| home.join("Desktop"));
         ensure!(desktop.is_absolute() && desktop != home && desktop.is_dir(), "área de trabalho indisponível");
         let exe = if std::env::var_os("APPIMAGE").is_some() { app_image()? } else { std::env::current_exe()? };
-        let (_, data) = desktop_paths()?;
+        let (_, data) = desktop_paths(false)?;
         let icon = data.join("icons/hicolor/256x256/apps/costalivre2-launcher.png");
         put(&icon, include_bytes!("../assets/costa-livre-2.png"))?;
         let target = desktop.join("Costa Livre 2 Launcher.desktop");
@@ -677,6 +822,71 @@ mod tests {
         }
         let r = vec![serde_json::from_value(fixture("v0.2.0", PACKAGE, None)).unwrap()];
         assert!(choose_update(r, "0.2.0", PACKAGE).unwrap().is_none());
+    }
+
+    #[test]
+    fn signed_manifest_pins_platform_version_name_size_and_digest() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let update = Update {
+            version: "1.2.3".into(), tag: "v1.2.3".into(), url: "unused".into(),
+            size: 4096, sha256: "ab".repeat(32),
+        };
+        let manifest = json!({"schema":MANIFEST_CONTEXT, "release":"v1.2.3", "filename":PACKAGE,
+            "target":"test-x86_64", "bytes":4096, "sha256":update.sha256});
+        let raw = serde_json::to_vec(&manifest).unwrap();
+        let signature = hex::encode(key.sign(&raw).to_bytes());
+        let public = hex::encode(key.verifying_key().to_bytes());
+        assert!(verify_signed_manifest(&raw, &signature, &public, &update, PACKAGE, "test-x86_64").is_ok());
+        assert!(verify_signed_manifest(&raw, &signature, "", &update, PACKAGE, "test-x86_64").is_err());
+        assert!(verify_signed_manifest(&raw, &signature, &public, &update, PACKAGE, "other-x86_64").is_err());
+        assert!(verify_signed_manifest(&raw, &signature, &public, &update, "other.exe", "test-x86_64").is_err());
+        for (field, val) in [("schema", json!("game")), ("release", json!("v1.2.4")), ("bytes", json!(4097)), ("sha256", json!("00".repeat(32)))] {
+            let mut wrong = manifest.clone();
+            wrong[field] = val;
+            let changed = serde_json::to_vec(&wrong).unwrap();
+            assert!(verify_signed_manifest(&changed, &signature, &public, &update, PACKAGE, "test-x86_64").is_err());
+            let wrong_but_signed = hex::encode(key.sign(&changed).to_bytes());
+            assert!(verify_signed_manifest(&changed, &wrong_but_signed, &public, &update, PACKAGE, "test-x86_64").is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_header_rejects_appimage_wrong_arch_and_nonexecutable_type() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("launcher");
+        let mut header = [0u8; 64];
+        header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        header[16] = 3;
+        header[18] = 62;
+        fs::write(&path, header).unwrap();
+        assert!(validate_native_elf(&path).is_ok());
+        header[8..11].copy_from_slice(b"AI\x02");
+        fs::write(&path, header).unwrap();
+        assert!(validate_native_elf(&path).is_err());
+        header[8..11].fill(0);
+        header[18] = 183;
+        fs::write(&path, header).unwrap();
+        assert!(validate_native_elf(&path).is_err());
+        header[18] = 62;
+        header[16] = 1;
+        fs::write(&path, header).unwrap();
+        assert!(validate_native_elf(&path).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn update_lock_serializes_writers_and_rejects_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let lock = UpdateLock::open(temp.path()).unwrap();
+        assert!(UpdateLock::open(temp.path()).is_err());
+        drop(lock);
+        assert!(UpdateLock::open(temp.path()).is_ok());
+        let path = temp.path().join(".costa-launcher-update.lock");
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/null", path).unwrap();
+        assert!(UpdateLock::open(temp.path()).is_err());
     }
 
     #[test]

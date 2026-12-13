@@ -131,15 +131,28 @@ A tela inicial usa a arte local da cidade e uma marca vetorial. A barra superior
 ## Instalar e atualizar o próprio launcher
 
 - **Windows x64:** rode `CostaLivre2-Launcher-Setup-x64.exe` (Inno Setup). Escolha a pasta; o atalho no menu Iniciar é criado e o atalho na área de trabalho é opcional. Para remover, use **Aplicativos instalados** do Windows. O desinstalador não apaga a pasta de dados do jogo.
-- **Linux x64:** dê permissão de execução para `CostaLivre2-Launcher-Linux-x64.AppImage` e abra. Para integrá-lo ao menu, vá em **Opções → Versões → Instalar neste PC**. Depois abra pelo atalho; na versão instalada, a mesma seção permite remover o AppImage e o atalho sem tocar no jogo, saves ou prefixo Wine/Proton.
-- **Atualizar o launcher** é independente da atualização do jogo. Consulta o canal estável ao abrir sem baixar o instalador. O modo offline impede consultas. Use **Baixar atualização do launcher** para preparar o pacote. **Reiniciar e atualizar** só é liberado com o jogo fechado e sem operação ativa. No Linux, a cópia anterior do AppImage fica como arquivo oculto ao lado da nova; no Windows, o Setup reaproveita a instalação registrada. A versão portátil em ZIP/TAR continua disponível, sem auto-update próprio.
-- O Setup não tem Authenticode por padrão; o Windows pode mostrar um aviso. O update confia no repositório público oficial deste launcher, não em uma chave mantida pelo projeto.
+- **Linux x64:** extraia o TAR.GZ para uma pasta pessoal, execute `CostaLivre2-Launcher` e, se quiser, use **Opções → Versões → Instalar neste PC**. A atualização não usa AppImage. Para migrar uma instalação antiga, use **Remover launcher do menu** na edição antiga antes de instalar a nativa no menu. Isso não remove dados do jogo. Em seguida extraia o pacote nativo.
+- **Atualização do launcher:** consulte o canal estável ao abrir (exceto em modo offline). Ao pedir o download, o launcher verifica o manifesto Ed25519, confere SHA-256 e tamanho e só então prepara o pacote. Reiniciar para aplicar ainda exige jogo e operações fechados. No Linux, a troca do executável é atômica e o launcher anterior é restaurado se a nova versão não sinalizar abertura dentro do prazo, enquanto o processo de atualização estiver vivo. No Windows, o Setup reaproveita a instalação registrada; não há validação pós-abertura nem rollback automático equivalente nesta fatia.
+- O Setup pode provocar um aviso do SmartScreen se não tiver Authenticode. A assinatura de atualização do launcher não substitui Authenticode. Binários sem chave pública configurada não aplicam atualização pelo launcher; o download manual da release continua disponível.
 
-### Publicar uma atualização do launcher
+### Preparar uma atualização assinada do launcher
 
-1. Aumente o número em `Cargo.toml` e `Cargo.lock` e baixe o Setup e o AppImage dos workflows.
-2. Crie uma **Release estável** no repo público do launcher com tag numérica correspondente, por exemplo `v0.2.2`. Anexe `CostaLivre2-Launcher-Setup-x64.exe` e/ou `CostaLivre2-Launcher-Linux-x64.AppImage`. Ative **Release imutável** no repositório, se disponível, para proteger os arquivos publicados.
-3. Na próxima consulta, o launcher escolhe uma versão mais nova com o arquivo da plataforma atual. Só usa uploads do repositório oficial e confere o SHA-256 publicado automaticamente pelo GitHub. Sem hash, não instala. Não precisa gerar chaves, arquivos de manifesto ou assinaturas. Artefatos de Actions sozinhos não aparecem no canal.
+1. Configure no build apenas a **chave pública** Ed25519 exclusiva do launcher: variável `CL2_LAUNCHER_UPDATE_PUBLIC_KEY`, representação hexadecimal dos 32 bytes brutos (64 caracteres). A chave privada não deve entrar no repositório nem ser necessária para compilar.
+2. Aumente o número no Cargo, compile a release, e gere um manifesto ao lado de cada pacote: `<nome do pacote>.manifest.json`. Use exatamente os campos abaixo, com tamanho em bytes e SHA-256 real do pacote. Use `windows-x86_64` com `CostaLivre2-Launcher-Setup-x64.exe` ou `linux-x86_64` com o executável nativo `CostaLivre2-Launcher-Linux-x64` (não o TAR).
+3. Assine os bytes **exatos** do manifesto com Ed25519 usando a chave privada fora do build; escreva os 64 bytes da assinatura como 128 caracteres hex no arquivo `<nome do pacote>.manifest.sig`. Publique pacote, manifesto e assinatura juntos na release estável com a tag exata. Nenhuma release é criada pelos workflows de build.
+
+```json
+{
+  "schema": "costalivre2-launcher-update-v1",
+  "release": "v0.3.6",
+  "filename": "CostaLivre2-Launcher-Linux-x64",
+  "target": "linux-x86_64",
+  "bytes": 0,
+  "sha256": "PREENCHA_COM_O_SHA256_REAL_DE_64_CARACTERES"
+}
+```
+
+O exemplo acima é apenas o formato: substitua o tamanho e o hash pelos valores reais antes de assinar. Confira a instalação a partir de uma versão anterior já compilada com a mesma chave pública. O GitHub também precisa fornecer o digest SHA-256 do pacote; o launcher rejeita qualquer divergência ou assinatura ausente.
 
 ## Ferramentas do launcher
 
@@ -168,7 +181,7 @@ Nenhuma pasta existente é sobrescrita ou removida nessa operação.
 - O atalho opcional abre o launcher com o ícone oficial. Ele só é criado depois da instalação ser concluída. Em modo offline o launcher não consulta releases; no Linux, sair da etapa de inicialização não comprova que a janela do jogo abriu.
 
 ### Convites de sala no launcher
-Em uma build do jogo com suporte a links, aberta pelo launcher, use **Multiplayer → Copiar link** dentro de uma sala Unity Relay. O código simples continua disponível. O destino pode abrir o link no Windows instalado pelo Setup, em um Linux cujo ambiente reconheça o manipulador do AppImage instalado, ou colar o link em **Amigos**. O launcher mantém um convite local por vez e exige confirmação em **Entrar**; não abre jogos sozinho ao seguir um link. Se a tag instalada não for a do anfitrião, instale a tag exibida e volte a Amigos. O convite continua até ser limpo, substituído ou expirar e não inicia atualizações por conta própria. Nome, sala, capacidade, autenticação e senha continuam tratados pelo jogo. Se o jogo já estiver aberto, use seu menu Online ou feche o jogo antes de abrir pelo convite. A lista Amigos não mostra quem aceita entradas e não oferece ingresso automático a partir da presença; Unity Friends não fornece essa permissão na consulta de presença usada aqui.
+Em uma build do jogo com suporte a links, aberta pelo launcher, use **Multiplayer → Copiar link** dentro de uma sala Unity Relay. O código simples continua disponível. O destino pode abrir o link no Windows instalado pelo Setup, em um Linux cujo ambiente reconheça o manipulador instalado pelo launcher, ou colar o link em **Amigos**. O launcher mantém um convite local por vez e exige confirmação em **Entrar**; não abre jogos sozinho ao seguir um link. Se a tag instalada não for a do anfitrião, instale a tag exibida e volte a Amigos. O convite continua até ser limpo, substituído ou expirar e não inicia atualizações por conta própria. Nome, sala, capacidade, autenticação e senha continuam tratados pelo jogo. Se o jogo já estiver aberto, use seu menu Online ou feche o jogo antes de abrir pelo convite. A lista Amigos não mostra quem aceita entradas e não oferece ingresso automático a partir da presença; Unity Friends não fornece essa permissão na consulta de presença usada aqui.
 
 ### Perfis gráficos e capturas reais
 
