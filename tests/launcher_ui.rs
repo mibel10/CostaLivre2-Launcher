@@ -762,6 +762,8 @@ fn exercise_santa_luz(
     at_size(1366, 768, "34-amigos-convite");
     at_size(590, 520, "35-amigos-minimo");
     space("friends-stage");
+    assert_eq!(&*invites.borrow(), &["sala-local-de-teste"]);
+    ui.set_room_link_input("".into());
     space("friends-enter-room");
     space("friends-discard-room");
     assert_eq!(

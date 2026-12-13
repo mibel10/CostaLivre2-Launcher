@@ -688,10 +688,10 @@ export component Launcher inherits Window {
                         if root.pending-room-text != "": Note { text: root.pending-room-text; }
                         if root.has-pending-room: invite-row := HorizontalLayout {
                             spacing: 7px; height: 42px;
-                            if root.pending-room-ready: Action {
+                            if root.pending-room-ready && root.room-link-input == "": Action {
                                 label: "Entrar"; primary: true; pad-focused: root.pad-focus == "friends-enter-room"; reveal(y,h) => { inbox.reveal-row(invite-row.y,h); } activated => { root.enter-room-link(); }
                             }
-                            Action { label: "Limpar"; pad-focused: root.pad-focus == "friends-discard-room"; reveal(y,h) => { inbox.reveal-row(invite-row.y,h); } activated => { root.discard-room-link(); } }
+                            Action { label: "Remover"; pad-focused: root.pad-focus == "friends-discard-room"; reveal(y,h) => { inbox.reveal-row(invite-row.y,h); } activated => { root.discard-room-link(); } }
                         }
                         if root.invite-count != "": Note { text: root.invite-count; color: Colors.sand; }
                         Rule {}

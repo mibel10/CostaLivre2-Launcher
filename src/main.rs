@@ -1018,11 +1018,11 @@ impl Model {
         });
     }
 
-    fn receive_room_link(&mut self, value: &str) {
+    fn receive_room_link(&mut self, value: &str) -> bool {
         use costa_livre_launcher::invite_link as link;
         match link::Pending::parse(value, link::utc()).and_then(|p| { link::store(&self.anchor, &p)?; Ok(p) }) {
-            Ok(p) => { self.pending_room_link = Some(p); self.room_link_notice.clear(); }
-            Err(error) => self.room_link_notice = error.to_string(),
+            Ok(p) => { self.pending_room_link = Some(p); self.room_link_notice.clear(); true }
+            Err(error) => { self.toast(error.to_string(), true); false }
         }
     }
 
@@ -1044,14 +1044,15 @@ impl Model {
             .is_some_and(|exe| link::game_supports(&exe)) {
             return ("O convite continua salvo. A build instalada ainda não aceita links.".into(), false);
         }
-        (format!("Convite para {}. A sala será validada pelo jogo.", p.tag),
+        let suffix = p.code.get(p.code.len().saturating_sub(3)..).unwrap_or("—");
+        (format!("Sala …{suffix} · versão {}. O jogo vai validar a entrada.", p.tag),
             !self.close_pending && !self.launch_pending && self.busy == Busy::Idle && !self.friends_helper)
     }
 
     fn paint_friends(&self, ui: &Launcher) {
         let (link_status, can_open) = self.room_link_state();
         ui.set_pending_room_text(if self.room_link_notice.is_empty() { link_status } else { self.room_link_notice.clone() }.into());
-        ui.set_pending_room_ready(can_open);
+        ui.set_pending_room_ready(can_open && self.room_link_notice.is_empty());
         ui.set_has_pending_room(self.pending_room_link.is_some());
         if self.painted_friends_revision.get() != Some(self.friends_revision) {
             let rows = self.friends.as_ref().map(|snapshot| &snapshot.friends);
@@ -1152,7 +1153,7 @@ impl Model {
     }
 
     fn play_invite(&mut self, tx: &mpsc::Sender<Notification>) {
-        if !self.room_link_state().1 { return; }
+        if !self.room_link_notice.is_empty() || !self.room_link_state().1 { return; }
         let Some(pending) = self.pending_room_link.clone() else { return; };
         let Some(exe) = self.active.as_ref().and_then(|v| install::executable_path(&self.folder, v).ok()) else { return; };
         if !costa_livre_launcher::invite_link::game_supports(&exe) {
@@ -1186,6 +1187,7 @@ impl Model {
         }
         let Some(version) = self.active.clone() else { return; };
         let folder = self.folder.clone();
+        let invite_mailbox = self.anchor.clone();
         let args = game_quality::Profile::from_index(self.prefs.game_quality).args(self.prefs.low_profile);
         let lock = Arc::clone(&self.launcher_lock);
         let tx = tx.clone();
@@ -1221,7 +1223,10 @@ impl Model {
                     expiry = pending.expires.to_string();
                     command_args.extend([link::HANDOFF_FLAG, pending.code.as_str(), expiry.as_str()]);
                 }
-                let child = install::launch_with_args(&folder, &version, &command_args)?;
+                let launch = || install::launch_with_args(&folder, &version, &command_args);
+                let child = if let Some(pending) = room.as_ref() {
+                    link::consume_for_launch(&invite_mailbox, pending, launch)?
+                } else { launch()? };
                 Ok((child, observation))
             })();
             let _ = tx.send(Notification::Launched(result));
@@ -2848,9 +2853,9 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let m = Rc::clone(state);
         ui.on_stage_room_link(move |value| {
             let mut m = m.borrow_mut();
-            m.receive_room_link(value.as_str());
+            let accepted = m.receive_room_link(value.as_str());
             if let Some(ui) = w.upgrade() {
-                if m.room_link_notice.is_empty() { ui.set_room_link_input("".into()); }
+                if accepted { ui.set_room_link_input("".into()); }
                 m.paint(&ui);
             }
         });
@@ -2861,8 +2866,10 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let tx = tx.clone();
         ui.on_enter_room_link(move || {
             let mut m = m.borrow_mut();
-            m.play_invite(&tx);
-            if let Some(ui) = w.upgrade() { m.paint(&ui); }
+            if let Some(ui) = w.upgrade() {
+                if ui.get_room_link_input().is_empty() { m.play_invite(&tx); }
+                m.paint(&ui);
+            }
         });
     }
     {
@@ -2870,9 +2877,18 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let m = Rc::clone(state);
         ui.on_discard_room_link(move || {
             let mut m = m.borrow_mut();
-            match costa_livre_launcher::invite_link::clear(&m.anchor) {
-                Ok(()) => { m.pending_room_link = None; m.room_link_notice.clear(); }
-                Err(e) => m.room_link_notice = format!("Não consegui limpar o convite: {e}"),
+            if let Some(expected) = m.pending_room_link.clone() {
+                use costa_livre_launcher::invite_link as link;
+                match link::clear_if_current(&m.anchor, &expected) {
+                    Ok(removed) => {
+                        m.pending_room_link = link::load(&m.anchor);
+                        m.room_link_notice.clear();
+                        m.toast(if removed { "Convite removido deste launcher." } else {
+                            "O convite mudou ou expirou. Nada novo foi removido."
+                        }, false);
+                    }
+                    Err(e) => m.room_link_notice = format!("Não consegui remover o convite local: {e}"),
+                }
             }
             if let Some(ui) = w.upgrade() { m.paint(&ui); }
         });
@@ -3227,7 +3243,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             if !ui.get_room_link_input().is_empty() {
                 a.push(("Guardar convite", |w| w.invoke_stage_room_link(w.get_room_link_input())));
             }
-            if ui.get_has_pending_room() && ui.get_pending_room_ready() {
+            if ui.get_has_pending_room() && ui.get_pending_room_ready() && ui.get_room_link_input().is_empty() {
                 a.push(("Entrar pelo convite", Launcher::invoke_enter_room_link));
             }
             if ui.get_has_pending_room() { a.push(("Limpar convite", Launcher::invoke_discard_room_link)); }
@@ -3974,8 +3990,11 @@ fn main() -> Result<()> {
                 let pending = room_link::load(&model.anchor);
                 if pending != model.pending_room_link {
                     if pending.is_some() { ui.set_page(2); let _ = ui.show(); }
+                    model.room_link_notice = if pending.is_none() && model.pending_room_link.as_ref()
+                        .is_some_and(|link| link.expires <= room_link::utc()) {
+                        "O convite expirou. Peça um link novo.".into()
+                    } else { String::new() };
                     model.pending_room_link = pending;
-                    model.room_link_notice.clear();
                     changed = true;
                 }
             }

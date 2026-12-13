@@ -54,10 +54,37 @@ fn regular(path: &Path) -> bool {
         m.file_type().is_file()
     })
 }
+fn mailbox_lock(root: &Path) -> Result<fs::File> {
+    fs::create_dir_all(root)?;
+    let metadata = fs::symlink_metadata(root)?;
+    ensure!(metadata.is_dir() && !metadata.file_type().is_symlink(), "A pasta do launcher foi redirecionada.");
+    let mut open = fs::OpenOptions::new();
+    open.read(true).write(true).create(true).truncate(false);
+    #[cfg(target_os = "linux")]
+    { use std::os::unix::fs::OpenOptionsExt as _; open.mode(0o600).custom_flags(0o400000 | 0o4000); }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        ensure!(metadata.file_attributes() & 0x400 == 0, "A pasta do launcher foi redirecionada.");
+        open.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = open.open(root.join("room-invite.lock"))?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file() && !metadata.file_type().is_symlink(), "A caixa de convites foi redirecionada.");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        ensure!(metadata.file_attributes() & 0x400 == 0, "A caixa de convites foi redirecionada.");
+    }
+    fs2::FileExt::try_lock_exclusive(&file)?;
+    Ok(file)
+}
 pub fn store(root: &Path, invite: &Pending) -> Result<()> {
     invite.validate(utc())?;
-    fs::create_dir_all(root)?;
-    ensure!(!fs::symlink_metadata(root)?.file_type().is_symlink(), "A pasta do launcher foi redirecionada.");
+    let _lock = mailbox_lock(root)?;
+    write_pending(root, invite)
+}
+fn write_pending(root: &Path, invite: &Pending) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
     tmp.write_all(&serde_json::to_vec(invite)?)?;
     tmp.as_file().sync_all()?;
@@ -74,10 +101,27 @@ pub fn load(root: &Path) -> Option<Pending> {
     invite.validate(utc()).ok()?;
     Some(invite)
 }
-pub fn clear(root: &Path) -> Result<()> {
-    match fs::remove_file(root.join(PENDING)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
+/// Consumes or declines one local handoff without discarding a newer invite.
+pub fn clear_if_current(root: &Path, expected: &Pending) -> Result<bool> {
+    let _lock = mailbox_lock(root)?;
+    if load(root).as_ref() != Some(expected) { return Ok(false); }
+    fs::remove_file(root.join(PENDING))?;
+    Ok(true)
+}
+/// Atomically claim the displayed local handoff. Only process creation, not joining
+/// the online session, can be confirmed by this launcher boundary.
+pub fn consume_for_launch<T>(root: &Path, expected: &Pending, launch: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _lock = mailbox_lock(root)?;
+    ensure!(load(root).as_ref() == Some(expected), "O convite mudou ou expirou. Confirme o convite atualmente visível.");
+    fs::remove_file(root.join(PENDING))?;
+    match launch() {
+        Ok(child) => Ok(child),
+        Err(err) => {
+            if expected.validate(utc()).is_ok() && write_pending(root, expected).is_err() {
+                return Err(err.context("A abertura falhou e o convite local não pôde ser restaurado. Cole o link novamente."));
+            }
+            Err(err)
+        }
     }
 }
 pub fn game_supports(exe: &Path) -> bool {
@@ -110,7 +154,23 @@ mod tests {
         let reopened = load(root.path()).unwrap();
         assert_eq!(reopened, invite);
         assert_ne!(reopened.tag, "v1.1-beta");
-        clear(root.path()).unwrap();
+        let replacement = Pending { code: "CL2M-NEW123".into(), ..invite.clone() };
+        store(root.path(), &replacement).unwrap();
+        assert!(!clear_if_current(root.path(), &invite).unwrap());
+        assert_eq!(load(root.path()), Some(replacement.clone()));
+        assert!(clear_if_current(root.path(), &replacement).unwrap());
+        assert!(!clear_if_current(root.path(), &replacement).unwrap());
         assert!(load(root.path()).is_none());
+    }
+
+    #[test]
+    fn claiming_invite_is_one_shot_and_failed_spawn_restores_it() {
+        let root = tempfile::tempdir().unwrap();
+        let pending = Pending { code: "CL2M-CORTE".into(), tag: "v1.0".into(), expires: utc() + 60 };
+        store(root.path(), &pending).unwrap();
+        assert!(consume_for_launch::<()>(root.path(), &pending, || anyhow::bail!("falha do processo")).is_err());
+        assert_eq!(load(root.path()), Some(pending.clone()));
+        assert_eq!(consume_for_launch(root.path(), &pending, || Ok(3)).unwrap(), 3);
+        assert!(consume_for_launch::<()>(root.path(), &pending, || panic!("reabriu um link consumido")).is_err());
     }
 }
