@@ -27,6 +27,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod initial_folder;
 mod low_profile;
 mod game_quality;
 mod launcher_sound;
@@ -188,6 +189,10 @@ struct Model {
     toast: Option<(String, bool, Instant)>,
     install_offer: Option<(u64, String, PathBuf)>,
     install_offer_space: Option<install::InstallSpace>,
+    initial_path: Option<(PathBuf, u64)>,
+    picker_epoch: u64,
+    picker_busy: bool,
+    picker_notice: String,
     install_checked_intact: bool,
     progress: f32,
     child: Option<Child>,
@@ -259,6 +264,8 @@ enum Notification {
     PcReportExported(Result<PathBuf>),
     DiskProbe(PathBuf, u64, DisplayDisk, Option<Result<bool>>),
     InstallSpace((u64, String, PathBuf), install::InstallSpace),
+    FolderPreview(u64, Result<Option<(PathBuf, u64)>>),
+    FolderChosen(Result<(PathBuf, Arc<install::LauncherLock>)>, bool),
     RepairIntact(Installed),
     ActivationDeferred(install::PreparedInstall),
     Checked { beta: bool, result: Result<ReleaseAvailability> },
@@ -892,8 +899,20 @@ impl Model {
         } else { "" }.into());
         ui.set_transfer_stage(stage);
         if ui.get_install_open() {
-            let space = self.install_offer_space;
-            ui.set_install_can_confirm(space.is_some_and(install::InstallSpace::can_confirm));
+            let choose = self.active.is_none() && self.anchor == self.folder;
+            ui.set_first_install(choose);
+            ui.set_picker_busy(self.picker_busy);
+            ui.set_other_folder(self.initial_path.is_some());
+            let mut space = self.install_offer_space;
+            let path = if let Some((path, available)) = &self.initial_path {
+                if let Some(s) = &mut space {
+                    s.cached = 0;
+                    s.available = Some(*available);
+                }
+                path
+            } else { &self.folder };
+            ui.set_install_folder(path.to_string_lossy().into_owned().into());
+            ui.set_install_can_confirm(!self.picker_busy && space.is_some_and(install::InstallSpace::can_confirm));
             let bytes = |n: u64| format!("{:.2} GiB", n as f64 / 1073741824.0);
             ui.set_install_space_text(space.map_or_else(|| "Calculando espaço no disco e tamanho do pacote…".into(), |space| {
                 let expanded = space.expanded.map_or("não informado".into(), |size| format!("~{}", bytes(size)));
@@ -902,12 +921,17 @@ impl Model {
                 let free = space.available.map_or("indisponível".into(), bytes);
                 format!("Jogo instalado: {expanded} · Temporário (inclui download): {need}\nLivre na unidade: {free}")
             }).into());
-            ui.set_install_space_warning(space.map_or(String::new(), |space| {
-                if !space.can_confirm() { "Sem espaço nem para baixar. Libere espaço ou mude a pasta em Ferramentas.".into() }
+            ui.set_install_space_warning(if self.picker_busy {
+                "Conferindo a pasta…".into()
+            } else if !self.picker_notice.is_empty() {
+                self.picker_notice.as_str().into()
+            } else { space.map_or(String::new(), |space| {
+                if !space.can_confirm() && choose { "Sem espaço. Escolha uma pasta em outra unidade.".into() }
+                else if !space.can_confirm() { "Libere espaço ou mova a instalação em Ferramentas.".into() }
                 else if space.expanded.is_some() && space.available.is_some_and(|free| free <= space.required()) {
                     "A estimativa pode não caber. Libere espaço ou use outra unidade.".into()
                 } else { "".into() }
-            }).into());
+            }).into() });
         }
         if let Some((label, warning, _)) = &self.toast {
             ui.set_toast_text(label.as_str().into());
@@ -1584,6 +1608,40 @@ impl Model {
                 } else {
                     self.pc_check_ready = true;
                     self.pc_check_summary = result;
+                }
+            }
+            Notification::FolderPreview(epoch, result) => {
+                if self.picker_epoch != epoch || self.install_offer.is_none() { return; }
+                self.picker_busy = false;
+                match result {
+                    Ok(Some(preview)) => {
+                        self.initial_path = Some(preview);
+                        self.picker_notice.clear();
+                    }
+                    Ok(None) => self.picker_notice.clear(),
+                    Err(e) => self.picker_notice = format!("Pasta não alterada: {e}"),
+                }
+            }
+            Notification::FolderChosen(result, shortcut) => {
+                self.busy = Busy::Idle;
+                match result {
+                    Ok((folder, lock)) => {
+                        self.folder = folder;
+                        self.launcher_lock = lock;
+                        self.disk_snapshot = None;
+                        self.refresh_disk_now();
+                        self.launcher_update = None;
+                        self.advance_social_session();
+                        self.message = "Pasta escolhida. Inicie a instalação quando estiver pronto.".into();
+                        if !self.close_pending && !self.prefs.offline {
+                            self.start_install(tx.clone());
+                            self.shortcut_after_install = shortcut && self.busy == Busy::Downloading;
+                        }
+                    }
+                    Err(e) => {
+                        self.message = format!("Não foi possível usar a pasta: {e:#}");
+                        self.toast("Pasta não alterada. Confira os detalhes em Versões.", true);
+                    }
                 }
             }
             Notification::InstallSpace(offer, space) => {
@@ -2805,6 +2863,11 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                 if w.get_install_open() || w.get_manage_open() { return; }
                 let Some(candidate) = m.remote.clone() else { return; };
                 let offer = (candidate.asset_id, candidate.sha256.clone(), m.folder.clone());
+                m.picker_epoch = m.picker_epoch.wrapping_add(1);
+                m.picker_busy = false;
+                m.picker_notice.clear();
+                m.initial_path = None;
+                w.set_parent_input("".into());
                 m.install_offer = Some(offer.clone());
                 m.install_offer_space = None;
                 let verb = if m.active_complete() { "Atualizar" } else { "Instalar" };
@@ -2833,17 +2896,82 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let w = ui.as_weak();
         let m = Rc::clone(state);
         let tx = tx.clone();
+        ui.on_pick_folder(move |typed| {
+            let Some(ui) = w.upgrade() else { return; };
+            let mut m = m.borrow_mut();
+            if !ui.get_install_open() || m.picker_busy || m.install_offer.is_none()
+                || m.active.is_some() || m.anchor != m.folder { return; }
+            let Some(candidate) = &m.remote else { return; };
+            let bytes = candidate.size;
+            let anchor = m.anchor.clone();
+            m.picker_epoch = m.picker_epoch.wrapping_add(1);
+            let epoch = m.picker_epoch;
+            m.picker_busy = true;
+            m.picker_notice.clear();
+            let path = typed.as_str().trim().to_owned();
+            ui.set_parent_input("".into());
+            let notify = tx.clone();
+            let result = std::thread::Builder::new().name("cl2-folder-picker".into()).spawn(move || {
+                let result = (|| -> Result<_> {
+                    let parent = if path.is_empty() { initial_folder::pick()? } else { Some(PathBuf::from(path)) };
+                    parent.map(|p| storage_tools::library::initial_destination(&anchor, &p, bytes)).transpose()
+                })();
+                let _ = notify.send(Notification::FolderPreview(epoch, result));
+            });
+            if let Err(e) = result {
+                m.picker_busy = false;
+                m.picker_notice = format!("Não consegui abrir o seletor: {e}");
+            }
+            m.paint(&ui);
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
+        ui.on_reset_folder(move || {
+            let Some(ui) = w.upgrade() else { return; };
+            let mut m = m.borrow_mut();
+            if !ui.get_install_open() || m.picker_busy { return; }
+            ui.set_parent_input("".into());
+            m.initial_path = None;
+            m.picker_notice.clear();
+            m.paint(&ui);
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
+        let tx = tx.clone();
         ui.on_install_confirmed(move || {
             let Some(w) = w.upgrade() else { return; };
             let mut m = m.borrow_mut();
-            if !w.get_install_open() || !m.install_offer_space.is_some_and(install::InstallSpace::can_confirm) { return; }
+            if !w.get_install_open() || !w.get_install_can_confirm() || !w.get_parent_input().is_empty()
+                || m.picker_busy || m.install_offer_space.is_none() || m.close_pending { return; }
             m.install_offer_space = None;
             let offer = m.install_offer.take();
             let shortcut = w.get_install_shortcut();
             w.set_install_open(false);
             let same = offer.is_some_and(|(id, hash, root)| root == m.folder
                 && m.remote.as_ref().is_some_and(|c| c.asset_id == id && c.sha256 == hash));
-            if same && m.newer() && m.busy == Busy::Idle && !m.prefs.offline {
+            if same && m.newer() && !m.prefs.offline && m.can_maintain()
+                && !m.launcher_update_busy && m.active.is_none() && m.anchor == m.folder
+                && let Some(path) = m.initial_path.take().map(|pair| pair.0) {
+                let bytes = m.remote.as_ref().expect("same checked above").size;
+                let anchor = m.anchor.clone();
+                let old = m.launcher_lock.clone();
+                let prefs = m.prefs.clone();
+                let notify = tx.clone();
+                m.busy = Busy::Restoring;
+                m.message = "Preparando a pasta de instalação…".into();
+                if let Err(e) = std::thread::Builder::new().name("cl2-create-library".into()).spawn(move || {
+                    let choice = storage_tools::library::choose_initial(&anchor, &old, &path, bytes,
+                        |dir| write_preferences(dir, &prefs)).map(|lock| (path, Arc::new(lock)));
+                    let _ = notify.send(Notification::FolderChosen(choice, shortcut));
+                }) {
+                    m.busy = Busy::Idle;
+                    m.message = format!("Não foi possível preparar a pasta: {e}");
+                }
+            } else if same && m.newer() && m.busy == Busy::Idle && !m.prefs.offline && m.initial_path.is_none() {
                 m.start_install(tx.clone());
                 m.shortcut_after_install = shortcut && m.busy == Busy::Downloading;
             } else {
@@ -3284,6 +3412,8 @@ fn action_focus_key(label: &str) -> &'static str {
         "Cancelar instalação nova" => "install-back",
         "Confirmar instalação" => "install-confirm",
         "Alternar atalho" => "install-shortcut",
+        "Escolher pasta" => "install-pick",
+        "Usar pasta padrão" => "install-reset",
         "Miniplayer" => "mode-mini",
         "Modo sofá" => "mode-couch",
         "Abrir releases" => "news-open",
@@ -3374,7 +3504,11 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
     if ui.get_install_open() {
         a.push(("Cancelar instalação nova", |w| w.set_install_open(false)));
         a.push(("Alternar atalho", |w| w.set_install_shortcut(!w.get_install_shortcut())));
-        if ui.get_install_can_confirm() {
+        if ui.get_first_install() && !ui.get_picker_busy() {
+            a.push(("Escolher pasta", |w| w.invoke_pick_folder(w.get_parent_input())));
+            if ui.get_other_folder() { a.push(("Usar pasta padrão", Launcher::invoke_reset_folder)); }
+        }
+        if ui.get_install_can_confirm() && ui.get_parent_input().is_empty() {
             a.push(("Confirmar instalação", Launcher::invoke_install_confirmed));
         }
         return a;
@@ -3883,6 +4017,10 @@ fn update_controller_hint(
             ui.get_launcher_mode() == 2,
             ui.get_install_open(),
             ui.get_install_can_confirm(),
+            ui.get_first_install(),
+            ui.get_picker_busy(),
+            ui.get_other_folder(),
+            ui.get_parent_input().is_empty(),
             ui.get_pc_check_open(),
             ui.get_pc_check_busy(),
             ui.get_pc_report_ready(),
@@ -4155,6 +4293,10 @@ fn main() -> Result<()> {
         toast: None,
         install_offer: None,
         install_offer_space: None,
+        initial_path: None,
+        picker_epoch: 0,
+        picker_busy: false,
+        picker_notice: String::new(),
         install_checked_intact: false,
         progress: 0.0,
         child: None,
@@ -4299,6 +4441,9 @@ fn main() -> Result<()> {
             }
             let mut model = state_timer.borrow_mut();
             if !ui.get_install_open() && let Some((asset, _, _)) = model.install_offer.take() {
+                model.initial_path = None;
+                model.picker_busy = false;
+                model.picker_epoch = model.picker_epoch.wrapping_add(1);
                 model.auto_declined = Some(asset);
             }
             let now = Instant::now();

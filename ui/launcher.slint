@@ -213,6 +213,12 @@ export component Launcher inherits Window {
     in property <string> install-space-warning;
     in property <bool> install-can-confirm;
     in property <string> install-folder;
+    in property <bool> first-install;
+    in property <bool> other-folder;
+    in property <bool> picker-busy;
+    in-out property <string> parent-input;
+    callback pick-folder(string);
+    callback reset-folder();
     in property <string> install-verb: "Instalar";
     callback install-confirmed();
     changed install-open => { Colors.modal-open = root.install-open || root.manage-open; }
@@ -1457,6 +1463,8 @@ export component Launcher inherits Window {
             FocusScope {
                 init => { self.focus(); }
                 capture-key-pressed(event) => {
+                    if root.first-install && path-editor.has-focus &&
+                        event.text != Key.Tab && event.text != Key.Escape { return reject; }
                     if event.text == Key.PageDown || event.text == Key.PageUp {
                         details.viewport-y = clamp(details.viewport-y + (event.text == Key.PageDown ? -65px : 65px),
                             min(0px, details.height - details.viewport-height), 0px);
@@ -1491,6 +1499,32 @@ export component Launcher inherits Window {
                     modal: true; scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
                     VerticalLayout {
                         alignment: start; spacing: install.tight ? 4px : 8px; padding-right: 7px;
+                        chooser := HorizontalLayout {
+                            height: root.first-install ? 37px : 0px;
+                            spacing: 5px;
+                            path-editor := LineEdit {
+                                visible: root.first-install; enabled: root.first-install && !root.picker-busy;
+                                text <=> root.parent-input;
+                                placeholder-text: "Pasta para criar CostaLivre2";
+                                accessible-label: "Caminho da pasta onde criar CostaLivre2";
+                                changed has-focus => { if self.has-focus { details.reveal-row(chooser.y,chooser.height); } }
+                                accepted => { if self.text != "" { root.pick-folder(self.text); } }
+                            }
+                            if root.first-install: Action {
+                                width: install.tight ? 110px : 139px; height: 37px; modal: true;
+                                label: root.parent-input != "" ? "Aplicar" : "Escolher pasta";
+                                available: !root.picker-busy; pad-focused: root.pad-focus == "install-pick";
+                                reveal(y,h) => { details.reveal-row(chooser.y,chooser.height); }
+                                activated => { root.pick-folder(root.parent-input); }
+                            }
+                            if root.first-install && root.other-folder: Action {
+                                width: 70px; height: 37px; modal: true; label: "Padrão";
+                                accessible-label: "Restaurar a pasta padrão";
+                                available: !root.picker-busy; pad-focused: root.pad-focus == "install-reset";
+                                reveal(y,h) => { details.reveal-row(chooser.y,chooser.height); }
+                                activated => { root.reset-folder(); }
+                            }
+                        }
                         if root.install-space-warning != "": Note {
                             color: Colors.warning; text: root.install-space-warning; font-weight: 650;
                             font-size: install.tight ? 12px : 14px;
@@ -1520,7 +1554,7 @@ export component Launcher inherits Window {
                     Action { modal: true; label: "Cancelar"; height: 100%; horizontal-stretch: 1;
                         pad-focused: root.pad-focus == "install-back"; activated => { root.install-open = false; } }
                     Action { modal: true; primary: true; label: root.install-verb; height: 100%; horizontal-stretch: 1;
-                        available: root.install-can-confirm; pad-focused: root.pad-focus == "install-confirm";
+                        available: root.install-can-confirm && root.parent-input == ""; pad-focused: root.pad-focus == "install-confirm";
                         activated => { root.install-confirmed(); } }
                 }
             }

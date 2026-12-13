@@ -305,6 +305,16 @@ fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
             .iter()
             .any(|&(name, _)| name == "Confirmar instalação")
     );
+    ui.set_first_install(true);
+    select(&ui, &mut nav, "install-pick");
+    ui.set_picker_busy(true);
+    sync(&ui, &mut nav);
+    assert_eq!(ui.get_pad_focus(), "install-back");
+    ui.set_picker_busy(false);
+    ui.set_other_folder(true);
+    select(&ui, &mut nav, "install-reset");
+    ui.set_other_folder(false);
+    ui.set_first_install(false);
     ui.set_install_can_confirm(true);
     select(&ui, &mut nav, "install-confirm");
     ui.set_install_can_confirm(false);

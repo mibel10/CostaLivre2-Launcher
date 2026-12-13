@@ -801,6 +801,9 @@ fn exercise_santa_luz(
     ui.set_offer_joinable(true);
     at_size(1366, 768, "34c-amigos-receber");
     at_size(590, 520, "35b-amigos-receber-minimo");
+    space("friends-offer-view");
+    at_size(590, 520, "35c-amigos-oferta");
+    assert!(submissions.borrow().is_empty(), "revealing an offer cannot accept an invitation");
     space("friends-offer-accept");
     space("friends-recipient-cancel");
     assert_eq!(&*submissions.borrow(), &[
@@ -905,6 +908,17 @@ fn exercise_santa_luz(
     );
     ui.set_install_can_confirm(false);
     at_size(420, 290, "43-mini-disco");
+    ui.set_first_install(true);
+    ui.set_install_space_warning("Sem espaço. Escolha uma pasta em outra unidade.".into());
+    at_size(420, 290, "43b-mini-pasta");
+    let picks = Rc::new(RefCell::new(Vec::new()));
+    let capture = picks.clone();
+    ui.on_pick_folder(move |parent| capture.borrow_mut().push(parent.to_string()));
+    ui.set_parent_input("/mnt/jogos".into());
+    space("install-pick");
+    assert_eq!(picks.borrow().as_slice(), &["/mnt/jogos"]);
+    ui.set_parent_input("".into());
+    ui.set_first_install(false);
     click(ui, 312.0, 250.0);
     assert_eq!(
         requested.get(),
@@ -951,6 +965,15 @@ fn exercise_santa_luz(
     at_size(1366, 768, "45-download");
     ui.set_page(3);
     at_size(1366, 768, "46-central");
+    ui.set_importing(true);
+    ui.set_status_text("Verificando pacote de transferência…".into());
+    ui.set_progress(0.0);
+    assert_eq!(ui.get_phase_title(), "Lendo pacote local");
+    at_size(590, 520, "46b-importacao");
+    ui.set_importing(false);
+    ui.set_inspecting(true);
+    assert_eq!(ui.get_phase_title(), "Verificando arquivos");
+    ui.set_inspecting(false);
     ui.set_download_running(false);
     ui.set_busy(false);
     ui.set_transfer_stage(0);
