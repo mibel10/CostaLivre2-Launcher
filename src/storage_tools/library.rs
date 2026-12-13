@@ -147,7 +147,7 @@ mod tests {
 fn first_install_only(anchor: &Path) -> Result<()> {
     direct(anchor, true)?;
     for name in [ID, POINTER, "save-provenance-v1.json", "save-backups", "wine", "proton", "wine-prefix", "proton-prefix"] {
-        ensure!(!anchor.join(name).try_exists()?, "use a recuperação ou transferência da biblioteca existente");
+        ensure!(matches!(fs::symlink_metadata(anchor.join(name)), Err(e) if e.kind() == io::ErrorKind::NotFound), "use a recuperação ou transferência da biblioteca existente");
     }
     for name in ["active", "versions"] {
         let dir = anchor.join(name);
@@ -251,4 +251,3 @@ mod first_install_tests {
         assert!(initial_destination(a.path(), &a.path().join("redirect"), 0).is_err());
     }
 }
-

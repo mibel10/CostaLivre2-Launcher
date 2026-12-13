@@ -1463,6 +1463,23 @@ export component Launcher inherits Window {
             FocusScope {
                 init => { self.focus(); }
                 capture-key-pressed(event) => {
+                    // Insert the manual path field between the shortcut and the
+                    // native picker in both directions without hijacking text input.
+                    if event.text == Key.Tab && root.first-install && !root.picker-busy {
+                        if path-editor.has-focus {
+                            self.focus();
+                            if (!event.modifiers.shift && root.pad-focus == "install-shortcut")
+                            || (event.modifiers.shift && root.pad-focus == "install-pick") {
+                                root.pad-command(event.modifiers.shift ? 1 : 2);
+                            }
+                            return accept;
+                        }
+                        if (!event.modifiers.shift && root.pad-focus == "install-shortcut")
+                        || (event.modifiers.shift && root.pad-focus == "install-pick") {
+                            path-editor.focus();
+                            return accept;
+                        }
+                    }
                     if root.first-install && path-editor.has-focus &&
                         event.text != Key.Tab && event.text != Key.Escape { return reject; }
                     if event.text == Key.PageDown || event.text == Key.PageUp {

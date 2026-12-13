@@ -902,7 +902,7 @@ impl Model {
             let choose = self.active.is_none() && self.anchor == self.folder;
             ui.set_first_install(choose);
             ui.set_picker_busy(self.picker_busy);
-            ui.set_other_folder(self.initial_path.is_some());
+            ui.set_other_folder(self.initial_path.is_some() || !self.picker_notice.is_empty());
             let mut space = self.install_offer_space;
             let path = if let Some((path, available)) = &self.initial_path {
                 if let Some(s) = &mut space {
@@ -912,7 +912,7 @@ impl Model {
                 path
             } else { &self.folder };
             ui.set_install_folder(path.to_string_lossy().into_owned().into());
-            ui.set_install_can_confirm(!self.picker_busy && space.is_some_and(install::InstallSpace::can_confirm));
+            ui.set_install_can_confirm(!self.picker_busy && self.picker_notice.is_empty() && space.is_some_and(install::InstallSpace::can_confirm));
             let bytes = |n: u64| format!("{:.2} GiB", n as f64 / 1073741824.0);
             ui.set_install_space_text(space.map_or_else(|| "Calculando espaço no disco e tamanho do pacote…".into(), |space| {
                 let expanded = space.expanded.map_or("não informado".into(), |size| format!("~{}", bytes(size)));

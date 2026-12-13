@@ -908,6 +908,7 @@ fn exercise_santa_luz(
     );
     ui.set_install_can_confirm(false);
     at_size(420, 290, "43-mini-disco");
+    ui.set_install_verb("Instalar".into());
     ui.set_first_install(true);
     ui.set_install_space_warning("Sem espaço. Escolha uma pasta em outra unidade.".into());
     at_size(420, 290, "43b-mini-pasta");
@@ -915,7 +916,7 @@ fn exercise_santa_luz(
     let capture = picks.clone();
     ui.on_pick_folder(move |parent| capture.borrow_mut().push(parent.to_string()));
     ui.set_parent_input("/mnt/jogos".into());
-    space("install-pick");
+    click(ui, 312.0, 82.0);
     assert_eq!(picks.borrow().as_slice(), &["/mnt/jogos"]);
     ui.set_parent_input("".into());
     ui.set_first_install(false);
