@@ -4,8 +4,8 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 
 ## O que já faz
 
-- Abas **Início**, **Novidades**, **Amigos**, **Downloads**, **Configurações** e **Reportar bug**.
-- Consulta o jogo e o launcher ao abrir, exceto no modo offline. Enquanto a janela está aberta, o catálogo do jogo é revisto periodicamente. O botão **Buscar update** faz uma consulta manual.
+- Abas **Jogo**, **Notícias**, **Amigos**, **Versões**, **Opções**, **Suporte** e **Ferramentas**.
+- Consulta o jogo e o launcher ao abrir, exceto no modo offline. Enquanto a janela está aberta, o catálogo do jogo é revisto periodicamente. O botão **Buscar atualização** faz uma consulta manual.
 - Instala, atualiza e abre o mesmo ZIP Windows do jogo nos dois sistemas. No Linux, o launcher continua nativo e abre o jogo via Proton (com `umu-run`) ou Wine. Atualização automática é opcional; a primeira instalação sempre exige clicar em **Instalar**. Uma versão mais antiga só entra por ação explícita de voltar.
 - Mostra progresso, cancela transferências, pode reinstalar a release disponível e volta para a instalação anterior. Retoma downloads interrompidos do mesmo pacote, inclusive após reabrir o launcher; não usa atualizações diferenciais.
 - Instala em `%LOCALAPPDATA%\CostaLivre2Launcher` no Windows e `$XDG_DATA_HOME/costa-livre-2-launcher` no Linux (normalmente `~/.local/share/costa-livre-2-launcher`). Cada instalação usa uma pasta diferente e só se torna ativa depois da verificação e extração. Não move nem altera os saves do Unity, nem apaga as versões anteriores automaticamente.
@@ -13,17 +13,17 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 
 ## Radar, modo leve e recuperação
 
-- Em **Novidades**, o Radar do Patch mostra o tamanho do pacote para seu sistema e as notas da release oficial. Para categorizar as mudanças, use cabeçalhos Markdown `## Cidades` e `## Missões` com listas. Quando elas não aparecem nas notas, o Radar informa que não há detalhes, sem presumir que nada mudou.
-- Em **Configurações**, o **Modo leve** solicita uma janela de 960 × 540 ao abrir o jogo, sem escrever nos saves. Ajustes internos de gráficos dependem de uma build do jogo compatível com a opção do launcher.
-- Após uma falha detectada ao abrir (ou um encerramento com código de erro), **Recuperar** abre Downloads se houver versão anterior. A restauração exige confirmação, copia o progresso transacional conhecido (incluindo o diário de contratos) e pausa o auto-update. Estado legado que só existe no registro/PlayerPrefs do sistema, credenciais e dados em nuvem não são copiados. A versão anterior pode não ler saves mais novos; não há restauração automática.
+- Em **Notícias**, o Radar do Patch mostra o tamanho do pacote para seu sistema e as notas da release oficial. Para categorizar as mudanças, use cabeçalhos Markdown `## Cidades` e `## Missões` com listas. Quando elas não aparecem nas notas, o Radar informa que não há detalhes, sem presumir que nada mudou.
+- Em **Opções → Jogo**, o **Modo leve** solicita uma janela de 960 × 540 ao abrir o jogo, sem escrever nos saves. Ajustes internos de gráficos dependem de uma build do jogo compatível com a opção do launcher.
+- Após uma falha detectada ao abrir (ou um encerramento com código de erro), **Recuperar** abre **Versões** se houver versão anterior. A restauração exige confirmação, copia o progresso transacional conhecido (incluindo o diário de contratos) e pausa o auto-update. Estado legado que só existe no registro/PlayerPrefs do sistema, credenciais e dados em nuvem não são copiados. A versão anterior pode não ler saves mais novos; não há restauração automática.
 - Opcionalmente, baixe a atualização em segundo plano enquanto joga a versão instalada. O pacote é validado e preparado em uma pasta separada; a troca só ocorre quando o jogo fecha. Fechar o launcher cancela a operação com segurança e preserva o parcial para uma nova tentativa. Escolha entre sem limite, 2, 5 ou 10 MiB/s antes de iniciar o download.
 
 ## Temas, controle, alertas e suporte
 
-- Em **Configurações**, escolha o fundo **Santa Luz**, **Calado** ou **Antutu City**. O launcher salva a escolha.
-- Controle: **LB/RB** trocam de aba; **direcional** escolhe uma ação; **A** executa; **B** volta ao início. As dicas aparecem na barra inferior. Teclado e mouse continuam disponíveis; o launcher ignora o controle enquanto está fora de foco.
-- Ative **Avisar na área de trabalho sobre novos convites** se quiser pop-ups. O launcher só recebe convites reais quando o jogo e o launcher estão abertos e conectados a Amigos. O contador interno continua funcionando se as notificações do sistema estiverem desabilitadas. A primeira sincronização é usada como referência, não como convite novo.
-- **Reportar bug** gera um rascunho editável com a versão do launcher, versão do jogo, sistema e última etapa com erro. O modelo não inclui logs, caminhos, nomes de usuário, áudio, chaves nem tokens. Você pode copiar, salvar localmente e, se tiver acesso ao repositório, abrir o formulário do GitHub e postar manualmente. O launcher não envia o texto.
+- Em **Opções → Visual**, escolha o fundo **Santa Luz**, **Calado** ou **Antutu City**. O launcher salva a escolha.
+- Controle: **LB/RB** trocam de aba; **↑/↓** escolhem uma ação; **←/→** rolam painéis; **A** confirma; **B** volta. Em **Opções**, confirme a aba destacada para percorrer suas seis seções. Em diálogos, use também Tab, Shift+Tab, Enter e Esc. As dicas aparecem na barra inferior. Teclado e mouse continuam disponíveis; o launcher ignora o controle enquanto está fora de foco.
+- Em **Opções → Convites**, ative **Avisar quando um amigo enviar um convite** se quiser pop-ups. O launcher só recebe convites reais quando o jogo e o launcher estão abertos e conectados a Amigos. O contador interno continua funcionando se as notificações do sistema estiverem desabilitadas. A primeira sincronização é usada como referência, não como convite novo.
+- **Suporte → Reportar bug** gera um rascunho editável com a versão do launcher, versão do jogo, sistema e última etapa com erro. O modelo não inclui logs, caminhos, nomes de usuário, áudio, chaves nem tokens. Você pode copiar, salvar localmente e, se tiver acesso ao repositório, abrir o formulário do GitHub e postar manualmente. O launcher não envia o texto.
 
 ## Sincronizar amigos
 
@@ -59,11 +59,11 @@ cargo build --release --locked
 
 O workflow **Build launcher Linux** gera um TAR.GZ portátil x64. Extraia-o e execute `./CostaLivre2-Launcher` em uma sessão gráfica. O artefato CI tem ambiente-base Ubuntu 24.04; versões anteriores de glibc e outras distribuições não tiveram compatibilidade verificada.
 
-O traço do horizonte revela o símbolo e desliza para a borda da tela inicial. A abertura não bloqueia Jogar nem espera o GitHub. Em **Configurações → Aparência**, **Reduzir animações do launcher** desativa a abertura e as transições.
+A marca e uma linha de luz destacam a abertura da tela inicial. A abertura não bloqueia Jogar nem espera o GitHub. Em **Opções → Visual**, **Reduzir animações do launcher** desativa a abertura e as transições.
 
 **Modo leve do launcher** é separado dos gráficos do jogo: mantém o cenário estático, reduz efeitos, espaça a verificação do disco e adia a consulta automática de versões enquanto o jogo está aberto. Consulta manual, convites e manutenção continuam disponíveis.
 
-Em **Som do launcher**, controle o volume só da interface, escute os três sinais antes de escolher e use **Modo noturno** para silenciar todos. Os sinais de início do jogo e instalação concluída são distintos; no Linux, precisam de pelo menos um player suportado pelo launcher.
+Em **Opções → Som**, controle o volume só da interface, escute os três sinais antes de escolher e use **Modo noturno** para silenciar todos. Os sinais de início do jogo e instalação concluída são distintos; no Linux, precisam de pelo menos um player suportado pelo launcher.
 
 ## Jogar no Linux
 
@@ -73,7 +73,7 @@ O perfil fica em `proton-prefix` ou `wine-prefix` dentro da pasta do launcher e 
 
 ### Meu PC roda?
 
-Na tela **Jogar**, abra **Meu PC roda?** antes de baixar o jogo. A verificação
+Na aba **Jogo**, abra **Meu PC roda?** antes de baixar o jogo. A verificação
 consulta espaço na biblioteca e, no Linux, lista a GPU/driver pelo DRM,
 adaptadores Vulkan quando `vulkaninfo` estiver instalado e o runtime que seria
 usado (Wine ou Proton/umu). Se a consulta Vulkan não estiver disponível, isso
@@ -94,7 +94,7 @@ No Linux, com o jogo fechado e outro runtime disponível (`wine`/`wine64` ou `um
 
 ### Instalar Wine
 
-Se você tentar **Jogar** sem um runtime compatível, o launcher mostra **Instalar Wine** e abre as instruções dentro da aba **Jogar**. O botão **Documentação** do painel abre este guia no navegador, se você quiser. Ele não instala pacotes sozinho nem altera a instalação do jogo.
+Se você tentar **Jogar** sem um runtime compatível, o launcher mostra **Instalar Wine** e abre as instruções dentro da aba **Jogo**. O botão **Documentação** do painel abre este guia no navegador, se você quiser. Ele não instala pacotes sozinho nem altera a instalação do jogo.
 
 - No **CachyOS** ou **Arch Linux**, em um sistema atualizado, rode `sudo pacman -S wine` no terminal. Veja o [guia do CachyOS](https://wiki.cachyos.org/pt/configuration/gaming/#wine-cachyos).
 - Em outras distribuições, procure por **Wine** no gerenciador de aplicativos ou instale o pacote pelo repositório oficial da sua distribuição.
@@ -106,7 +106,7 @@ Se você tentar **Jogar** sem um runtime compatível, o launcher mostra **Instal
 1. Abra [mibel10/CostaLivre2-Downloads → Releases](https://github.com/mibel10/CostaLivre2-Downloads/releases).
 2. Anexe **um** ZIP de Windows x64 à release, por exemplo `CostaLivre2-Windows-x64.zip`. Ele precisa conter `Costa Livre 2.exe` (ou `CostaLivre2.exe`), `UnityPlayer.dll` e a pasta `_Data` correspondente; uma pasta externa no ZIP é aceita. Inclua também as demais DLLs e arquivos que a Unity gerou. A primeira beta também é reconhecida com o nome legado `CostaLivre2Windows.zip`.
 3. Não precisa anexar um pacote Linux: o launcher atualizado escolhe o ZIP Windows nos dois sistemas. A build do launcher em si continua separada para cada sistema.
-4. Publique a release. **Rascunho não aparece para jogadores**. Se marcada como pré-release, habilite **Incluir versões beta já publicadas** no launcher. Se faltarem pacotes para sua plataforma, o Radar do Patch explica e oferece o link direto da release.
+4. Publique a release. **Rascunho não aparece para jogadores**. Se marcada como pré-release, habilite **Opções → Versões → Receber versões beta do jogo** no launcher. Se faltarem pacotes para sua plataforma, o Radar do Patch explica e oferece o link direto da release.
 5. Atualize a consulta no launcher. Sem pacote compatível, o app informa que não há release para o sistema atual e não substitui uma versão instalada.
 
 O launcher só instala arquivos do repositório oficial de downloads e exige o digest SHA-256 fornecido pela API do GitHub. Não guarda token do GitHub nem consulta o repositório privado do jogo. A publicação no repositório de downloads continua separada deste workflow.
@@ -126,12 +126,12 @@ Feito com [Slint](https://slint.dev/). Consulte as licenças das dependências a
 
 ### Visual do launcher
 
-A tela inicial usa uma ilustração local da cidade selecionada, marca em SVG e navegação lateral. As outras abas usam cabeçalhos estáticos sem carregar a ilustração de fundo. O visual não exige efeito de blur, vídeo, dependências novas ou outra consulta de rede. Os testes de interface conferem navegação, instalação, atalhos e recuperação com a janela normal e compacta.
+A tela inicial usa a arte local da cidade e uma marca vetorial. A barra superior mantém as sete abas visíveis e prioriza as que você fixar em **Opções → Abas**. Em modo leve, os cabeçalhos dispensam a arte de fundo. O visual não exige efeito de blur, vídeo, dependências novas ou outra consulta de rede. Os testes de interface conferem navegação, instalação, atalhos e recuperação com a janela normal e compacta.
 
 ## Instalar e atualizar o próprio launcher
 
 - **Windows x64:** rode `CostaLivre2-Launcher-Setup-x64.exe` (Inno Setup). Escolha a pasta; o atalho no menu Iniciar é criado e o atalho na área de trabalho é opcional. Para remover, use **Aplicativos instalados** do Windows. O desinstalador não apaga a pasta de dados do jogo.
-- **Linux x64:** dê permissão de execução para `CostaLivre2-Launcher-Linux-x64.AppImage` e abra. Para integrá-lo ao menu, vá em **Configurações → Launcher → Instalar neste PC**. Depois abra pelo atalho; na versão instalada, a mesma seção permite remover o AppImage e o atalho sem tocar no jogo, saves ou prefixo Wine/Proton.
+- **Linux x64:** dê permissão de execução para `CostaLivre2-Launcher-Linux-x64.AppImage` e abra. Para integrá-lo ao menu, vá em **Opções → Versões → Instalar neste PC**. Depois abra pelo atalho; na versão instalada, a mesma seção permite remover o AppImage e o atalho sem tocar no jogo, saves ou prefixo Wine/Proton.
 - **Atualizar o launcher** é independente da atualização do jogo. Consulta o canal estável ao abrir sem baixar o instalador. O modo offline impede consultas. Use **Baixar atualização do launcher** para preparar o pacote. **Reiniciar e atualizar** só é liberado com o jogo fechado e sem operação ativa. No Linux, a cópia anterior do AppImage fica como arquivo oculto ao lado da nova; no Windows, o Setup reaproveita a instalação registrada. A versão portátil em ZIP/TAR continua disponível, sem auto-update próprio.
 - O Setup não tem Authenticode por padrão; o Windows pode mostrar um aviso. O update confia no repositório público oficial deste launcher, não em uma chave mantida pelo projeto.
 
@@ -143,7 +143,7 @@ A tela inicial usa uma ilustração local da cidade selecionada, marca em SVG e 
 
 ## Ferramentas do launcher
 
-- **Aparência:** em Configurações, escolha a capa independentemente da cidade, fixe até três abas e ordene-as pela prioridade. Ajuste a cor de destaque, o contraste, a opacidade e a vinheta opcional. No Linux, a vinheta usa o player de áudio que estiver disponível (`pw-play`, `paplay`, `aplay` ou `ffplay`); se não houver nenhum, o launcher continua sem som. Na aba Jogar, **Miniplayer** abre uma janela compacta; **Modo sofá** usa tela cheia e controles maiores. As duas têm um botão para voltar à interface completa.
+- **Aparência:** em **Opções → Visual**, escolha a capa independentemente da cidade, a cor de destaque, o contraste e a opacidade. Em **Opções → Abas**, fixe até três abas e ordene-as por prioridade. A vinheta opcional fica em **Opções → Som**. No Linux, a vinheta usa o player de áudio que estiver disponível (`pw-play`, `paplay`, `aplay` ou `ffplay`); se não houver nenhum, o launcher continua sem som. Na aba **Jogo**, **Miniplayer** abre uma janela compacta; **Modo sofá** usa tela cheia e controles maiores. As duas têm um botão para voltar à interface completa.
 - **Prontidão e modo offline:** Ferramentas verifica os arquivos do jogador Unity e a disponibilidade do runtime sem executar o jogo. Em modo offline, o launcher para de iniciar consultas ao GitHub e sincronização de amigos, mas mantém a opção de abrir a instalação existente. Esse modo não impede o jogo de acessar a rede por conta própria. O diagnóstico depois de uma falha usa o código de saída e, quando disponível, apenas o trecho recente do log local.
 - **Wine / Proton:** para a edição Windows no Linux, escolha o runtime em Ferramentas. A escolha usa um prefixo separado por runtime. Mudar o runtime não migra saves; selecione o runtime anterior para voltar ao perfil existente. Builds Linux nativas não usam esses runtimes.
 - **Pacote de transferência:** em um PC online, consulte a release e informe um caminho absoluto para um novo arquivo, por exemplo `/home/usuario/CostaLivre2.cl2bundle`. **Exportar pacote** baixa e verifica o arquivo oficial e não inclui configurações, saves ou mods locais. Para importar sem internet, anote o código SHA-256 mostrado pelo launcher de origem e informe-o no PC de destino. Obtenha esse código diretamente do remetente confiável, por um canal separado do arquivo; um código que veio junto do pacote não é prova da origem. Sem código, a importação exige prova de assinatura válida da release ou consulta online aos metadados do GitHub. Ela não baixa o jogo de novo.
@@ -172,7 +172,7 @@ Em uma build do jogo com suporte a links, aberta pelo launcher, use **Multiplaye
 
 ### Perfis gráficos e capturas reais
 
-Em **Configurações → Perfil gráfico do jogo**, escolha **Do jogo**, **Leve**, **Equilibrado** ou **Qualidade**. A sugestão usa RAM e núcleos lógicos detectados, não mede GPU, latência ou FPS. Os perfis não mudam os saves nem sobrescrevem as configurações gráficas existentes; exigem a build do jogo que reconhece `--cl2-quality`. O modo 960 × 540 antigo continua disponível separadamente.
+Em **Opções → Jogo → Perfil gráfico do jogo**, escolha **Do jogo**, **Leve**, **Equilibrado** ou **Qualidade**. A sugestão usa RAM e núcleos lógicos detectados, não mede GPU, latência ou FPS. Os perfis não mudam os saves nem sobrescrevem as configurações gráficas existentes; exigem a build do jogo que reconhece `--cl2-quality`. O modo 960 × 540 antigo continua disponível separadamente.
 
 Para comparar a mesma cena, use uma build compatível, em sessão solo e resolução de até 1280 × 720. Enquadre no Modo Foto (F6) e pressione F8. O jogo exporta três PNGs do enquadramento congelado em `Fotos/Comparacao-…`; o launcher mostra o conjunto da captura mais recente do perfil ativo ao clicar **Comparar perfis**. As capturas ficam no computador. Para incluir um conjunto como padrão de uma build, copie os três PNGs gerados para `Assets/StreamingAssets/LauncherPreviews/` antes de compilar. Sem um conjunto completo, a interface compara os ajustes escritos e não simula capturas.
 

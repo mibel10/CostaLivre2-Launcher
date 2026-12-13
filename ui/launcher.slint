@@ -1,198 +1,20 @@
-import { AboutSlint, Button, CheckBox, Palette, ScrollView, TextEdit, LineEdit } from "std-widgets.slint";
-import { CityArt } from "city_theme.slint";
+import { AboutSlint, Palette, TextEdit, LineEdit } from "std-widgets.slint";
 import { Maintenance } from "maintenance.slint";
-
-global Colors {
-    in-out property <bool> reduced-motion: false;
-    in-out property <bool> modal-open: false;
-    in-out property <bool> light-mode: false;
-    out property <bool> animate-ui: !reduced-motion && !light-mode;
-    in-out property <bool> high-contrast: false;
-    in-out property <float> panel-opacity: 1;
-    out property <color> background: high-contrast ? #070c13 : #0a1320;
-    out property <color> surface: high-contrast ? #111c2a : #101e2c;
-    out property <color> inset: high-contrast ? #1b3049 : #172a39;
-    out property <color> border: high-contrast ? #8499b1 : #263a48;
-    out property <color> text: #f0f5ff;
-    out property <color> muted: high-contrast ? #e2ecf9 : #a6b6cf;
-    out property <color> mint: #8fe6bd;
-    in-out property <color> accent: #94dec5;
-}
-
-component Tag inherits Text {
-    color: Colors.accent;
-    font-size: 11px;
-    font-weight: 750;
-    overflow: elide;
-}
-
-component Name inherits Text {
-    color: Colors.text;
-    font-size: 19px;
-    font-weight: 700;
-    overflow: elide;
-}
-component Note inherits Text {
-    color: Colors.muted;
-    font-size: 13px;
-    wrap: word-wrap;
-}
-component Panel inherits Rectangle {
-    border-radius: 14px;
-    border-width: 1px;
-    border-color: Colors.border;
-    background: Colors.surface.with-alpha(Colors.panel-opacity);
-}
-
-component Action inherits Rectangle {
-    in property <string> label;
-    in property <bool> pad-focused;
-    callback reveal(length, length);
-    changed pad-focused => {
-        if root.pad-focused && root.interactive {
-            focus.focus();
-            root.reveal(root.y, root.height);
-        }
-    }
-    in property <bool> available: true;
-    in property <bool> primary: false;
-    in property <bool> modal: false;
-    in property <bool> destructive: false;
-    private property <bool> interactive: root.available && (!Colors.modal-open || root.modal);
-    in property <bool> prominent: false;
-    in property <bool> active: false;
-    callback activated;
-    height: 42px;
-    border-radius: 8px;
-    border-width: pad-focused || focus.has-focus ? 2px : 1px;
-    border-color: pad-focused || focus.has-focus || active ? Colors.accent : primary && available ? Colors.accent : Colors.border;
-    background: !available ? Colors.surface : destructive ? (touch.has-hover ? #552932 : #321c27) : primary ? (touch.pressed ? #73b9a5 : touch.has-hover ? #b0edda : #94dec5) : active || touch.has-hover ? Colors.inset : Colors.surface;
-    animate background { duration: !Colors.animate-ui ? 0ms : 155ms; easing: ease-out; }
-    if root.primary: Rectangle {
-        x: 13px; y: parent.height - 4px; height: 1px; border-radius: 1px;
-        width: root.available && touch.has-hover ? parent.width - 26px : 0px;
-        background: #275849; opacity: touch.pressed ? 0.65 : 0.35;
-        animate width { duration: !Colors.animate-ui ? 0ms : 220ms; easing: ease-out; }
-    }
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-enabled: root.interactive;
-    accessible-action-default => { if root.interactive { root.activated(); } }
-    forward-focus: focus;
-    focus := FocusScope {
-        width: 0px;
-        enabled: root.interactive;
-        key-pressed(event) => {
-            if event.text == " " || event.text == "\n" { root.activated(); return accept; }
-            return reject;
-        }
-    }
-    Text { width: parent.width - 12px; x: 6px; height: 100%; text: root.label; color: !root.available ? Colors.muted : root.primary ? #092620 : root.active ? Colors.accent : Colors.text; font-size: root.prominent ? 21px : 13px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
-    touch := TouchArea { enabled: root.interactive; clicked => { root.activated(); } }
-}
-
-component PadCheck inherits Rectangle {
-    in property <string> text;
-    in-out property <bool> checked;
-    in property <bool> available: true;
-    in property <bool> pad-focused;
-    callback toggled;
-    callback reveal(length, length);
-    changed pad-focused => {
-        if root.pad-focused && root.available {
-            input.focus();
-            root.reveal(root.y, root.height);
-        }
-    }
-    min-height: input.preferred-height + 4px;
-    border-radius: 6px;
-    border-width: root.pad-focused ? 1px : 0px;
-    border-color: Colors.accent;
-    input := CheckBox {
-        x: 5px;
-        width: root.width - 10px;
-        height: root.height;
-        text: root.text;
-        checked <=> root.checked;
-        enabled: root.available;
-        toggled => { root.toggled(); }
-    }
-}
-
-component Nav inherits Rectangle {
-    in property <string> label;
-    in property <image> icon;
-    in property <bool> selected;
-    in property <int> index;
-    in property <int> count;
-    in property <bool> pinned;
-    callback activated;
-    height: 39px;
-    border-radius: 6px;
-    border-width: f.has-focus ? 1px : 0px;
-    border-color: Colors.accent;
-    background: t.has-hover || f.has-focus ? Colors.inset : transparent;
-    animate background { duration: !Colors.animate-ui ? 0ms : 140ms; easing: ease-out; }
-    accessible-role: tab;
-    accessible-item-selectable: true;
-    accessible-item-selected: root.selected;
-    accessible-item-index: root.index;
-    accessible-item-count: root.count;
-    accessible-label: root.label;
-    accessible-action-default => { root.activated(); }
-    forward-focus: f;
-    f := FocusScope {
-        width: 0px;
-        key-pressed(event) => {
-            if event.text == " " || event.text == "\n" { root.activated(); return accept; }
-            return reject;
-        }
-    }
-    Text { x: 3px; width: parent.width - 6px; height: 100%; text: root.label;
-        color: root.selected ? Colors.text : Colors.muted; vertical-alignment: center; horizontal-alignment: center;
-        overflow: elide; font-size: parent.width < 91px ? 11px : 13px; font-weight: root.selected ? 750 : 550; }
-    if root.pinned: Rectangle { x: 4px; y: 5px; width: 3px; height: 3px; border-radius: 2px; background: Colors.accent; }
-    t := TouchArea { clicked => { root.activated(); } }
-}
-
-component Etapas inherits Rectangle {
-    in property <float> amount;
-    in property <int> stage;
-    height: 7px;
-    accessible-role: progress-indicator;
-    accessible-label: "Baixando, verificando e instalando";
-    accessible-value: clamp(root.amount, 0, 1);
-    accessible-value-minimum: 0.0;
-    accessible-value-maximum: 1.0;
-    for i in 3: Rectangle {
-        x: (root.width + 4px) * i / 3;
-        y: 0px; width: (root.width - 8px) / 3; height: 7px; clip: true;
-        border-radius: 3px;
-        background: root.stage == i + 1 ? Colors.accent.with-alpha(0.29) : Colors.border;
-        Rectangle {
-            x: 0px; y: 0px; height: parent.height; border-radius: 3px;
-            width: parent.width * (root.stage == 0 ? clamp(root.amount, 0, 1) :
-                i == 0 ? clamp(root.amount / 0.72, 0, 1) :
-                i == 1 ? (root.stage >= 3 ? 1 : 0) :
-                clamp((root.amount - 0.73) / 0.27, 0, 1));
-            background: Colors.accent;
-            animate width { duration: !Colors.animate-ui ? 0ms : 175ms; easing: ease-out; }
-        }
-    }
-}
+import { Colors, Tag, Name, Note, Panel, Chapter, Rule, Badge, Marque, Wordmark, Action, PadCheck, Nav, Etapas, Backdrop, Heading, Postcard, PageScroll } from "coast.slint";
 
 export struct FriendRow { label: string, detail: string, online: bool }
 export component Launcher inherits Window {
     title: "Costa Livre 2 | Launcher";
     icon: @image-url("../assets/costa-livre-2.png");
     preferred-width: 1120px;
-    preferred-height: 740px;
+    preferred-height: 670px;
     min-width: root.launcher-mode == 1 ? 420px : 590px;
     min-height: root.launcher-mode == 1 ? 290px : 520px;
     background: Colors.background;
     default-font-size: 14px;
-    init => { Palette.color-scheme = ColorScheme.dark; }
+    init => { Palette.color-scheme = ColorScheme.dark; root.update-colors(); }
 
+    in property <bool> linux-host;
     in property <string> platform-label: "Desktop";
     in-out property <int> page: 0;
     in-out property <int> city: 0;
@@ -225,6 +47,7 @@ export component Launcher inherits Window {
         root.manage-open = false;
         root.install-open = false;
         root.runtime-guide-open = false;
+        root.pc-check-open = false;
         root.begin-reveal();
         root.mode-changed();
     }
@@ -234,7 +57,7 @@ export component Launcher inherits Window {
     }
     function update-colors() {
         Colors.accent = root.theme-accent == 1 ? #83ccff : root.theme-accent == 2 ? #94eed4
-            : root.theme-accent == 3 ? #d9c7ff : root.city == 1 ? #85e2d8 : root.city == 2 ? #c8bcff : #94dec5;
+            : root.theme-accent == 3 ? #d9c7ff : root.city == 1 ? #85e2d8 : root.city == 2 ? #c8bcff : #89eacb;
         Colors.high-contrast = root.theme-contrast;
         Colors.panel-opacity = root.theme-contrast || root.theme-opacity == 0 ? 1 : clamp(root.theme-opacity, 80, 100) / 100;
     }
@@ -260,7 +83,7 @@ export component Launcher inherits Window {
             : root.nav-position(2) == index ? 2 : root.nav-position(3) == index ? 3 : root.nav-position(4) == index ? 4
             : root.nav-position(5) == index ? 5 : 6;
     }
-    function toggle-pin(page: int) {
+    public function toggle-pin(page: int) {
         if page == root.nav-pin-1 {
             root.nav-pin-1 = root.nav-pin-2; root.nav-pin-2 = root.nav-pin-3; root.nav-pin-3 = -1;
         } else if page == root.nav-pin-2 {
@@ -271,7 +94,7 @@ export component Launcher inherits Window {
         else if root.nav-pin-3 < 0 { root.nav-pin-3 = page; }
         root.preferences-changed();
     }
-    function promote-pin(page: int) {
+    public function promote-pin(page: int) {
         if page == root.nav-pin-2 { root.nav-pin-2 = root.nav-pin-1; root.nav-pin-1 = page; }
         else if page == root.nav-pin-3 { root.nav-pin-3 = root.nav-pin-2; root.nav-pin-2 = page; }
         root.preferences-changed();
@@ -297,13 +120,14 @@ export component Launcher inherits Window {
     callback open-issues();
     changed city => {
         root.update-colors();
+        root.begin-reveal();
         root.city-changed();
     }
     changed page => {
         root.begin-reveal();
         root.manage-open = false;
         root.install-open = false;
-        if root.page != 0 { root.runtime-guide-open = false; }
+        if root.page != 0 { root.runtime-guide-open = false; root.pc-check-open = false; }
         root.confirm-desktop-removal = false;
         if root.page == 5 && root.report-draft == "" { root.generate-report(); }
     }
@@ -340,6 +164,7 @@ export component Launcher inherits Window {
     in property <string> pc-check-video;
     callback run-pc-check(bool);
     public function open-pc-check() {
+        root.runtime-guide-open = false;
         root.pc-check-open = true;
         root.run-pc-check(false);
     }
@@ -427,7 +252,7 @@ export component Launcher inherits Window {
     }
     private property <bool> revealing: false;
     function begin-reveal() {
-        if !Colors.animate-ui { return; }
+        if !Colors.animate-ui { root.revealing = false; return; }
         root.revealing = true;
     }
     reveal-timer := Timer {
@@ -487,239 +312,729 @@ export component Launcher inherits Window {
     callback runtime-docs();
     public function show-runtime-guide() {
         if root.page == 0 && root.runtime-help != "" && !root.busy {
+            root.pc-check-open = false;
             root.runtime-guide-open = true;
         }
     }
 
     private property <[string]> tabs: ["Jogar", "Notícias", "Amigos", "Atualizações", "Configurações", "Reportar bug", "Ferramentas"];
-    private property <[string]> bar-labels: ["Jogo", "Notícias", "Amigos", "Atualizações", "Opções", "Denúncias", "Ferramentas"];
+    private property <[string]> bar-labels: ["Jogo", "Notícias", "Amigos", "Versões", "Opções", "Suporte", "Ferramentas"];
+    private property <[image]> nav-icons: [
+        @image-url("../assets/coast-play.svg"), @image-url("../assets/coast-news.svg"),
+        @image-url("../assets/coast-friends.svg"), @image-url("../assets/coast-update.svg"),
+        @image-url("../assets/coast-settings.svg"), @image-url("../assets/coast-report.svg"),
+        @image-url("../assets/coast-tools.svg")
+    ];
     private property <[string]> subtitles: [
-        "", "Veja o que mudou na versão disponível.", "Presença e convites sincronizados com o jogo.",
-        "Acompanhe transferências e gerencie a instalação.", "Personalize o launcher e o canal de atualizações.",
-        "Revise o diagnóstico antes de compartilhar.", "Diagnóstico, backups e manutenção da instalação."
+        "", "O que mudou na costa", "Presença do jogo e convites para salas",
+        "Downloads, versões e reparos", "Deixe o launcher do seu jeito",
+        "Revise o diagnóstico antes de compartilhar", "Conexão, backups e manutenção"
     ];
     private property <[string]> cities: ["Santa Luz", "Calado", "Antutu City"];
     private property <[string]> districts: ["Orla de Santa Luz", "Mercado do Cais", "Distrito tecnológico"];
-    private property <bool> compact: root.width < 920px;
-    private property <length> content-x: root.compact ? 20px : 40px;
-    private property <length> content-top: 67px;
-    private property <length> bottom-space: 47px;
-    private property <length> tab-width: min(118px, (root.width - 2 * root.content-x) / root.tabs.length);
-    private property <length> update-width: min(270px, max(185px, (root.width - 2 * root.content-x) * 0.28));
+    private property <bool> compact: root.width < 890px;
+    private property <bool> short: root.height < 650px;
+    private property <length> content-x: root.compact ? 15px : clamp(root.width * 0.03, 24px, 68px);
+    private property <length> content-top: root.short ? 60px : 76px;
+    private property <length> bottom-space: root.short ? 51px : 62px;
+    private property <length> tab-width: min(118px, (root.width - 2 * root.content-x - (root.width >= 1020px ? 133px : 0px)) / root.tabs.length);
+    private property <length> update-width: clamp((root.width - 2 * root.content-x) * 0.285, 213px, 365px);
+    private property <length> gap: root.compact || root.short ? 11px : 18px;
+    private property <length> header-h: root.short ? 70px : 97px;
+    private property <length> pad: root.compact ? 14px : 22px;
+    private property <bool> transferring: root.download-running || root.committing-transfer;
+    private property <bool> alternate-play: root.can-play-installed && root.action-text != "Jogar";
+    private property <bool> warning: root.launch-diagnostic != "" || root.runtime-help != "" || root.recovery-message != "";
+    private property <string> status-action: root.committing-transfer ? "Consolidando" : root.download-running ?
+        (root.can-cancel-transfer ? "Cancelar" : "Cancelando") : root.runtime-help != "" ? root.runtime-help :
+        root.recovery-message != "" && root.can-rollback ? "Recuperar" :
+        root.has-release-link ? "Notas da versão ↗" : root.offline ? "Configurar conexão" : "Buscar atualização";
+    private property <string> channel: root.offline ? "Offline" : root.release-channel;
+    private property <string> city-label: root.districts[root.art-city];
+    private property <string> pct: round(clamp(root.progress, 0, 1) * 100) + "%";
+    in-out property <int> settings-group: 0;
+    changed settings-group => { root.confirm-desktop-removal = false; }
+    private property <[string]> sections: ["Versões", "Jogo", "Visual", "Som", "Convites", "Abas"];
+    // The controller uses the selected group only. Changing group or destination clears stale focus.
+    public function next-settings-group() {
+        root.settings-group = root.settings-group + 1 >= root.sections.length ? 0 : root.settings-group + 1;
+    }
 
+    // Seven permanent destinations. Pinned tabs still come first.
     if root.launcher-mode == 0: Rectangle {
-        x: root.content-x; y: 11px; width: parent.width - 2 * self.x; height: 42px;
-        accessible-role: tab-list;
-        accessible-label: "Abas do launcher";
+        x: root.content-x; y: (root.content-top - 43px) / 2;
+        width: parent.width - 2 * self.x; height: 43px;
+        accessible-role: tab-list; accessible-label: "Abas do launcher";
         for _entry[idx] in root.tabs: Nav {
             private property <int> target: root.ordered-page(idx);
-            x: idx * root.tab-width; y: 0px; width: root.tab-width;
-            label: root.bar-labels[target]; index: idx; count: root.tabs.length;
+            x: idx * root.tab-width; y: 0px; width: root.tab-width - 2px;
+            label: root.bar-labels[target]; icon: root.nav-icons[target]; index: idx; count: root.tabs.length;
             selected: root.page == target; pinned: idx < root.pin-count; activated => { root.page = target; }
         }
-        Rectangle { x: 0px; y: parent.height - 1px; width: 100%; height: 1px; background: Colors.border; }
         Rectangle {
-            x: (root.nav-position(clamp(root.page, 0, root.tabs.length - 1)) + 0.14) * root.tab-width;
-            y: parent.height - 2px; width: 0.72 * root.tab-width; height: 2px; border-radius: 1px; background: Colors.accent;
-            animate x { duration: !Colors.animate-ui ? 0ms : 260ms; easing: ease-in-out; }
+            x: (root.nav-position(clamp(root.page, 0, root.tabs.length - 1)) + 0.35) * root.tab-width;
+            y: 40px; width: 0.3 * root.tab-width; height: 2px; border-radius: 1px; background: Colors.accent;
+            animate x { duration: Colors.animate-ui ? 210ms : 0ms; easing: ease-in-out; }
+        }
+        if root.width >= 1020px: Rectangle {
+            x: parent.width - 119px; y: 0px; width: 119px; height: 42px;
+            Marque { x: 0px; y: 3px; width: 38px; height: 36px; }
+            Tag { x: 46px; y: 5px; width: 73px; text: "COSTA"; letter-spacing: 2.2px; color: Colors.text; }
+            Tag { x: 46px; y: 21px; width: 73px; text: "LIVRE 2"; letter-spacing: 1.7px; }
         }
     }
 
+
     if root.launcher-mode == 0 && root.page == 0: Rectangle {
-        x: root.content-x; y: root.content-top; width: parent.width - 2 * self.x; height: parent.height - root.content-top - root.bottom-space;
-        if root.pc-check-open: Panel {
-            width: 100%; height: 100%; clip: true;
-            Tag { x: 20px; y: 14px; text: "CENTRAL DO JOGO    /    COMPATIBILIDADE"; }
-            Name { x: 20px; y: 32px; width: parent.width - 40px; text: "Meu PC roda?"; }
-            Action { x: parent.width - 114px; y: 17px; width: 94px; height: 34px; label: "Voltar";
-                pad-focused: root.pad-focus == "pc-back"; activated => { root.pc-check-open = false; } }
-            ScrollView {
-                x: 20px; y: 79px; width: parent.width - 40px; height: max(32px, parent.height - 144px);
-                VerticalLayout {
-                    spacing: 12px; padding-right: 10px;
-                    Text { text: root.pc-check-summary; color: Colors.text; wrap: word-wrap; font-size: 15px; }
-                    Text { text: root.pc-check-video; color: Colors.mint; wrap: word-wrap; font-size: 15px; }
-                    Text { text: "O teste abre uma janela por alguns segundos e não baixa o jogo. Se você usa umu e ainda não tem Proton, o umu pode baixá-lo. Nenhum save é usado.";
-                        color: Colors.muted; wrap: word-wrap; font-size: 13px; }
-                }
-            }
-            HorizontalLayout {
-                x: 20px; y: parent.height - 52px; width: min(430px, parent.width - 40px); height: 36px; spacing: 8px;
-                Action { label: "Verificar este PC"; pad-focused: root.pad-focus == "pc-summary";
-                    available: !root.pc-check-busy; activated => { root.run-pc-check(false); } }
-                Action { label: "Testar vídeo"; pad-focused: root.pad-focus == "pc-video"; prominent: true;
-                    available: !root.pc-check-busy; activated => { root.run-pc-check(true); } }
-            }
-        }
+        x: root.content-x; y: root.content-top; width: parent.width - 2 * self.x;
+        height: parent.height - root.content-top - root.bottom-space;
+
         if !root.pc-check-open && !root.runtime-guide-open: Rectangle {
-            x: 0px; y: 0px; width: parent.width - root.update-width - 16px; height: 100%; clip: true;
-            if !Colors.high-contrast: Rectangle {
-                y: parent.height * 0.43; width: 100%; height: parent.height * 0.43; clip: true;
-                Image { x: 18px; y: 0px; width: parent.width - 18px; height: 100%;
-                    source: @image-url("../assets/costa-horizonte.svg"); image-fit: contain;
-                    opacity: root.revealing && Colors.animate-ui ? 0.22 : 0.91;
-                    animate opacity { duration: !Colors.animate-ui || root.revealing ? 0ms : 690ms; easing: ease-out; }
-                }
-                // Cover selection is a subtle accent behind the skyline, never a competing hero.
-                if root.cover-choice > 0 && !Colors.light-mode: Rectangle { width: 100%; height: 100%; clip: true;
-                    CityArt { city: root.art-city; x: -root.art-city * 6px; width: parent.width + 12px; height: 100%;
-                        opacity: 0.12; animate x { duration: !Colors.animate-ui ? 0ms : 420ms; easing: ease-out; } }
-                    Rectangle { width: 100%; height: 100%;
-                        background: @linear-gradient(180deg, #0a1320 0%, #0a132000 43%, #0a1320 100%); }
-                }
-            }
+            x: 0px; y: 0px; width: parent.width - root.update-width - root.gap; height: 100%;
+            private property <length> edge: root.compact ? 17px : clamp(self.width * 0.05, 24px, 54px);
+            private property <length> strip: root.short || self.width < 594px ? 39px : 58px;
+            private property <bool> stack: root.alternate-play && self.width < 410px;
+            border-radius: 16px; clip: true;
+            Backdrop { city: root.art-city; width: 100%; height: 100%; revealing: root.revealing; }
+            // A dark strip carries the caption; no game/server status is inferred from the artwork.
             Rectangle {
-                x: 10px; y: parent.height * 0.20; width: parent.width - 20px; height: 165px;
-                Name { x: 0px; y: (!root.revealing || !Colors.animate-ui) ? -10px : 4px; width: 100%; height: 87px;
-                    vertical-alignment: center; text: "Costa Livre 2";
-                    font-size: clamp(parent.width / 10, 31px, 56px); font-weight: 700;
-                    opacity: (!root.revealing || !Colors.animate-ui) ? 1 : 0.24;
-                    animate y { duration: !Colors.animate-ui || root.revealing ? 0ms : 425ms; easing: ease-out; }
-                    animate opacity { duration: !Colors.animate-ui || root.revealing ? 0ms : 340ms; easing: ease-out; }
-                }
-                Action { x: 0px; y: 80px; width: min(175px, parent.width * 0.62); height: 50px;
-                    pad-focused: root.pad-focus == "play"; label: root.action-text;
-                    available: root.action-enabled; prominent: true; primary: true; activated => { root.primary(); } }
-                if root.can-play-installed && root.action-text != "Jogar": Action {
-                    x: min(183px, parent.width * 0.62 + 8px); y: 85px; width: parent.width - self.x; height: 40px;
-                    pad-focused: root.pad-focus == "play-installed"; label: "Jogar instalada"; activated => { root.play-installed(); } }
-                if root.has-game && !root.busy && root.runtime-help == "" && root.action-text == "Jogar": Rectangle {
-                    x: 1px; y: 144px; width: 6px; height: 6px; border-radius: 3px; background: Colors.accent;
-                }
-                if root.has-game && !root.busy && root.runtime-help == "" && root.action-text == "Jogar": Tag {
-                    x: 15px; y: 138px; width: parent.width - 15px; text: root.offline ? "Pronto · offline" : "Pronto para jogar";
-                    color: Colors.muted;
-                }
+                x: parent.edge; y: parent.edge; height: 28px;
+                width: min(parent.width - 2 * parent.edge, 207px);
+                border-radius: 7px; background: #05161fdd;
+                Rectangle { x: 12px; y: 10px; width: 8px; height: 8px; border-radius: 4px; background: Colors.sunset; }
+                Text { x: 29px; y: 0px; width: parent.width - self.x - 4px; height: 100%;
+                    text: root.city-label; color: Colors.text; font-size: 12px; font-weight: 650;
+                    vertical-alignment: center; overflow: elide; }
             }
-            HorizontalLayout {
-                x: 10px; y: parent.height - 48px; width: min(parent.width - 20px, 254px); height: 30px; spacing: 5px;
-                for place[idx] in root.cities: Action { horizontal-stretch: 1; height: 30px;
-                    pad-focused: root.pad-focus == "play-city" && root.city == idx;
-                    label: idx == 0 ? "Santa Luz" : idx == 1 ? "Calado" : "Antutu";
-                    active: root.city == idx; activated => { root.city = idx; } }
+            title-art := Wordmark {
+                x: parent.edge - 3px; y: cta.y - self.height - (root.short ? 18px : 28px)
+                    + (root.revealing && Colors.animate-ui ? 9px : 0px);
+                width: min(parent.width - 2 * parent.edge, parent.height * 0.75, clamp(parent.width * 0.53, 255px, 520px));
+                height: self.width * 0.4375;
+                opacity: root.revealing && Colors.animate-ui ? 0.3 : 1;
+                animate opacity, y { duration: !Colors.animate-ui || root.revealing ? 0ms : 360ms; easing: ease-out; }
+            }
+            cta := Action {
+                x: parent.edge; y: places.y - self.height - (parent.stack ? 56px : root.short ? 22px : 35px);
+                width: parent.stack ? parent.width - 2 * parent.edge :
+                    min(parent.width - 2 * parent.edge, root.alternate-play ? (parent.width - 2 * parent.edge) * 0.52
+                    : (root.action-enabled ? 224px : 305px));
+                height: root.short ? 49px : 59px;
+                pad-focused: root.pad-focus == "play"; label: root.action-text;
+                available: root.action-enabled; prominent: true; primary: true;
+                size: root.action-enabled ? (root.compact ? 19px : 22px) : (self.width < 244px ? 13px : 16px);
+                icon: !root.action-enabled ? @image-url("../assets/coast-update.svg") :
+                    root.action-text == "Jogar" ? @image-url("../assets/coast-play.svg") : @image-url("../assets/coast-update.svg");
+                activated => { root.primary(); }
+            }
+            if root.alternate-play: Action {
+                x: parent.stack ? parent.edge : cta.x + cta.width + 10px;
+                y: parent.stack ? cta.y + cta.height + 7px : cta.y;
+                width: min(210px, parent.width - self.x - parent.edge);
+                height: parent.stack ? 36px : cta.height;
+                label: "Jogar instalada"; pad-focused: root.pad-focus == "play-installed";
+                activated => { root.play-installed(); }
+            }
+            places := HorizontalLayout {
+                x: parent.edge; y: parent.height - self.height - (root.short ? 18px : 27px);
+                width: parent.width - 2 * self.x; height: parent.strip; spacing: root.compact ? 5px : 9px;
+                for place[idx] in root.cities: Postcard {
+                    horizontal-stretch: 1; height: 100%; index: idx; city: place; district: root.districts[idx];
+                    selected: root.city == idx; pad-focused: root.pad-focus == "play-city" && root.city == idx;
+                    picked => { root.city = idx; }
+                }
             }
         }
-        if !root.pc-check-open && root.runtime-guide-open: Panel {
-            x: 0px; y: 0px; width: 100%; height: parent.height - 111px; clip: true;
-            Rectangle {
-                y: 0px; height: 104px; width: 100%;
-                background: @linear-gradient(115deg, #14233c 0%, #203958 100%);
-                Rectangle { x: 0px; y: 17px; width: 3px; height: 68px; border-radius: 1px; background: Colors.accent; }
+
+        // Do not mount the side panel on top of a compatibility test or guide.
+        if !root.pc-check-open && !root.runtime-guide-open: Panel {
+            x: parent.width - root.update-width; y: 0px;
+            width: root.update-width; height: parent.height;
+            private property <bool> dense: self.height < 512px;
+            private property <length> edge: self.width < 264px ? 12px : 20px;
+            private property <length> line: self.dense ? 36px : clamp(self.height * 0.077, 41px, 51px);
+            private property <length> step: self.line + (self.dense ? 5px : 8px);
+            private property <length> sub: self.width - 2 * self.edge;
+            Tag {
+                x: parent.edge; y: parent.dense ? 15px : 22px;
+                width: parent.sub - (root.channel == "" ? 0px : 68px);
+                text: root.transferring ? "TRANSFERÊNCIA" : "BIBLIOTECA";
+                letter-spacing: self.width < 135px ? 0px : 1px;
             }
-            Rectangle { y: 103px; width: 100%; height: 1px; background: Colors.border; }
-            Image { x: parent.width - 76px; y: 22px; width: 53px; height: 53px; source: @image-url("../assets/coast-badge.svg"); }
-            Tag { x: 22px; y: 16px; width: parent.width - 108px; text: "CENTRAL DO JOGO    /    COMPATIBILIDADE LINUX"; }
-            Name { x: 21px; y: 34px; width: parent.width - 108px; font-size: root.compact ? 28px : 34px;
-                text: root.runtime-proton ? "Restaurar Proton" : "Instalar Wine"; }
-            Note { x: 22px; y: 77px; width: parent.width - 108px;
-                text: root.runtime-proton ? "O perfil Proton já existe neste computador." : "A versão instalada do jogo é a de Windows."; }
-            ScrollView {
-                x: 22px; y: 118px; width: parent.width - 44px; height: parent.height - 183px;
-                VerticalLayout {
-                    spacing: 9px; padding-right: 8px;
-                    Tag { text: "01   /   NO SEU LINUX"; }
-                    Note { font-size: 15px; text: root.runtime-proton
-                        ? "Instale o umu-launcher pelo gerenciador de pacotes da sua distribuição. O comando umu-run precisa estar disponível no sistema."
-                        : "No CachyOS ou Arch, instale o Wine em um sistema atualizado. Nas outras distros, procure por Wine na loja de aplicativos ou no repositório oficial da sua distribuição."; }
-                    if !root.runtime-proton: Panel {
-                        height: 42px; border-radius: 8px; background: #0d1829;
-                        Text { x: 13px; y: 0px; height: 100%; width: parent.width - 26px;
-                            vertical-alignment: center; text: "sudo pacman -S wine"; font-size: 15px; color: Colors.accent; }
-                    }
-                    Tag { text: "02   /   VOLTE AO JOGO"; }
-                    Note { font-size: 15px; text: root.runtime-proton
-                        ? "Reabra o launcher e clique em Jogar. Seu perfil Proton e os saves continuam no mesmo lugar."
-                        : "Depois de instalar, reabra o launcher e clique em Jogar. Não precisa baixar o jogo novamente nem instalar a Steam."; }
-                }
+            if root.channel != "": Badge {
+                x: parent.width - parent.edge - 63px; y: parent.dense ? 10px : 17px; width: 63px;
+                label: root.channel; ink: root.channel == "Estável" ? Colors.mint : Colors.sand;
             }
-            Rectangle { y: parent.height - 57px; height: 1px; width: 100%; background: Colors.border; }
-            HorizontalLayout {
-                x: 22px; y: parent.height - 49px; width: parent.width - 44px; height: 38px; spacing: 8px;
-                Action { height: 38px; label: "Voltar ao jogo"; pad-focused: root.pad-focus == "runtime-back";
-                    activated => { root.runtime-guide-open = false; } }
-                Action { height: 38px; label: "Documentação ↗"; pad-focused: root.pad-focus == "runtime-docs";
-                    activated => { root.runtime-docs(); } }
+            version := Name {
+                x: parent.edge; y: parent.dense ? 42px : 61px; width: parent.sub;
+                text: root.transferring ? root.pct : root.offline || root.manage-installed || root.has-game ? root.version-text : root.available-text;
+                font-size: parent.width < 260px ? 18px : 22px;
             }
-        }
-        Rectangle {
-            x: root.runtime-guide-open ? 0px : parent.width - root.update-width;
-            y: root.runtime-guide-open ? parent.height - 103px : 24px;
-            width: root.runtime-guide-open ? parent.width : root.update-width;
-            height: root.runtime-guide-open ? 103px : parent.height - 43px;
-            Rectangle { x: 0px; y: 0px; width: root.runtime-guide-open ? parent.width : 1px;
-                height: root.runtime-guide-open ? 1px : parent.height; background: Colors.border; }
-            Name { x: 18px; y: 10px; width: parent.width - 26px; height: 29px;
-                vertical-alignment: center; text: "Atualizações"; font-size: 17px; }
-            if !root.runtime-guide-open && root.release-channel != "": Tag {
-                x: parent.width - 70px; y: 17px; width: 62px; horizontal-alignment: right;
-                text: root.release-channel; color: root.release-channel == "Beta" ? #f1ae81 : Colors.mint;
-            }
-            Text { x: 18px; y: 47px; width: parent.width - 27px; height: 38px;
+            Text {
+                x: parent.edge; y: version.y + (parent.dense ? 28px : 37px);
+                width: parent.sub; height: min(95px, status-line.y - self.y - 7px);
                 wrap: word-wrap; overflow: elide; accessible-role: text; accessible-label: root.status-text;
-                text: root.status-text; color: Colors.text; font-size: 13px; }
-            if !root.runtime-guide-open: Etapas {
-                x: 18px; y: 94px; width: parent.width - 30px; stage: root.transfer-stage; amount: root.download-running || root.committing-transfer ? root.progress : 0;
-                opacity: root.download-running || root.committing-transfer ? 1 : 0.40;
-                animate opacity { duration: !Colors.animate-ui ? 0ms : 200ms; }
+                text: root.status-text; color: root.warning && !root.transferring ? Colors.warning : Colors.muted;
+                font-size: parent.dense ? 13px : 14px;
             }
-            if !root.runtime-guide-open: Tag {
-                x: 18px; y: 111px; width: parent.width - 28px;
-                text: root.transfer-stage > 0 ? root.phase-title :
-                    root.runtime-help != "" && !root.download-running ? root.runtime-hint : root.version-text;
-                color: Colors.muted;
+            status-line := Rectangle {
+                x: parent.edge; y: context-action.y - (parent.dense ? 32px : 48px);
+                width: parent.sub; height: parent.dense ? 29px : 44px;
+                if root.transferring: Etapas { x: 0px; y: 0px; width: parent.width; stage: root.transfer-stage; amount: root.progress; }
+                Tag { x: 0px; y: root.transferring ? 11px : 4px; width: parent.width;
+                    text: root.transfer-stage > 0 ? root.phase-title :
+                        root.runtime-help != "" ? root.runtime-hint :
+                        root.offline ? "Downloads pausados" : root.manage-installed || root.has-game ? "Disponível: " + root.available-text : root.radar-size;
+                    color: root.transferring ? Colors.accent : Colors.muted; letter-spacing: 0px; }
             }
-            if !root.runtime-guide-open: Action {
-                x: 18px; y: 145px; width: parent.width - 30px;
-                pad-focused: root.pad-focus == "status";
-                label: root.committing-transfer ? "Consolidando" : root.download-running ? (root.can-cancel-transfer ? "Cancelar" : "Cancelando") : root.runtime-help != "" ? root.runtime-help : root.recovery-message != "" && root.can-rollback ? "Recuperar" : root.has-release-link ? "Notas da versão ↗" : "Buscar atualização";
-                available: !root.busy || root.can-cancel-transfer; activated => {
+            context-action := Action {
+                x: parent.edge; y: quicks.y - (parent.dense ? 50px : 75px);
+                width: parent.sub; height: parent.line;
+                label: root.status-action; pad-focused: root.pad-focus == "status";
+                active: root.warning; available: root.can-cancel-transfer || !root.busy;
+                activated => {
                     if root.can-cancel-transfer { root.cancel-transfer(); }
                     else if root.runtime-help != "" { root.show-runtime-guide(); }
                     else if root.recovery-message != "" && root.can-rollback { root.page = 3; }
                     else if root.has-release-link { root.releases(); }
+                    else if root.offline { root.page = 6; }
                     else { root.refresh(); }
                 }
             }
-            if !root.runtime-guide-open: Action {
-                x: 18px; y: 194px; width: parent.width - 30px; height: 38px;
-                label: root.launch-diagnostic == "" ? "Central de atualizações" : "Diagnóstico de abertura";
-                pad-focused: root.pad-focus == "launch-diagnosis";
-                activated => { root.page = root.launch-diagnostic == "" ? 3 : 6; }
+            quicks := Rectangle {
+                x: parent.edge; width: parent.sub;
+                height: (root.launcher-update-available ? 4 : 3) * parent.step + (parent.dense ? 23px : 39px);
+                y: parent.height - self.height - parent.edge + 5px;
+                private property <length> step: parent.step;
+                private property <length> first: parent.dense ? 23px : 39px;
+                private property <length> item-h: parent.line;
+                private property <length> size: self.width < 207px ? 12px : 14px;
+                private property <length> margin: self.width < 207px ? 9px : 12px;
+                Rule { width: 100%; y: parent.first / 2; }
+                Action {
+                    x: 0px; y: parent.first; width: 100%; height: parent.item-h;
+                    icon: @image-url("../assets/coast-update.svg"); leading: true; arrow: true; size: parent.size; inset: parent.margin;
+                    label: root.launch-diagnostic == "" ? "Atualizações" : "Diagnóstico";
+                    pad-focused: root.pad-focus == "launch-diagnosis" || root.pad-focus == "mode-updates";
+                    activated => { root.page = root.launch-diagnostic == "" ? 3 : 6; }
+                }
+                Action {
+                    x: 0px; y: parent.first + parent.step; width: 100%; height: parent.item-h;
+                    icon: @image-url("../assets/coast-folder.svg"); leading: true; arrow: true; size: parent.size; inset: parent.margin;
+                    label: root.manage-installed ? (root.compact ? "Gerenciar" : "Gerenciar instalação") : (root.compact ? "Biblioteca" : "Pasta da biblioteca");
+                    pad-focused: root.pad-focus == "manage"; activated => { root.open-manage(); }
+                }
+                Action {
+                    x: 0px; y: parent.first + 2 * parent.step; width: 100%; height: parent.item-h;
+                    icon: @image-url("../assets/coast-screen.svg"); leading: true; arrow: true; size: parent.size; inset: parent.margin;
+                    label: "Meu PC roda?"; pad-focused: root.pad-focus == "pc-open"; activated => { root.open-pc-check(); }
+                }
+                if root.launcher-update-available: Action {
+                    x: 0px; y: parent.first + 3 * parent.step; width: 100%; height: parent.item-h;
+                    label: "Atualizar launcher"; active: true; pad-focused: root.pad-focus == "launcher-notice";
+                    activated => { root.set-page-with-mode(4); root.settings-group = 0; }
+                }
             }
-            if !root.runtime-guide-open: Action {
-                x: 18px; y: 240px; width: parent.width - 30px; height: 37px;
-                label: root.manage-installed ? "Gerenciar instalação" : "Pasta da biblioteca";
-                pad-focused: root.pad-focus == "manage"; activated => { root.open-manage(); }
+        }
+
+        if root.pc-check-open || root.runtime-guide-open: Rectangle {
+            x: 0px; y: 0px; width: 100%; height: 100%;
+            Heading {
+                x: 0px; y: 0px; width: 100%; height: root.header-h; city: root.art-city;
+                label: root.pc-check-open ? "Meu PC roda?" : root.runtime-proton ? "Restaurar Proton" : "Instalar Wine";
+                subtitle: root.pc-check-open ? "Compatibilidade   /   " + root.platform-label + " x64" :
+                    "Compatibilidade   /   Linux"; reserve: 125px;
             }
-            if !root.runtime-guide-open: Action {
-                x: 18px; y: 282px; width: parent.width - 30px; height: 34px;
-                label: "Meu PC roda?"; pad-focused: root.pad-focus == "pc-open"; activated => { root.open-pc-check(); }
+            Action {
+                x: parent.width - 119px; y: (root.header-h - 37px) / 2; width: 102px; height: 37px;
+                label: "Voltar"; pad-focused: root.pad-focus == "pc-back" || root.pad-focus == "runtime-back";
+                activated => { root.pc-check-open = false; root.runtime-guide-open = false; }
             }
-            if !root.runtime-guide-open && root.launcher-update-available: Action {
-                x: 18px; y: 323px; width: parent.width - 30px; height: 32px;
-                label: "Launcher: nova versão"; pad-focused: root.pad-focus == "launcher-notice";
-                activated => { root.set-page-with-mode(4); }
+            Panel {
+                x: 0px; y: root.header-h + root.gap; width: 100%; height: parent.height - self.y;
+                PageScroll {
+                    x: root.pad; y: root.pad - 5px; width: parent.width - 2 * self.x; height: parent.height - self.y - 82px;
+                    scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        alignment: start; spacing: 10px; padding-right: 12px;
+                        if root.pc-check-open: VerticalLayout {
+                            alignment: start; spacing: 10px;
+                            Chapter { text: "01   /   EQUIPAMENTO E ESPAÇO"; }
+                            Note { text: root.pc-check-summary; color: Colors.text; font-size: 15px; }
+                            Rule {}
+                            Chapter { text: "02   /   TESTE DE VÍDEO"; }
+                            if root.pc-check-video != "": Note { text: root.pc-check-video; color: Colors.text; font-size: 15px; }
+                            Note { text: "Abre uma janela de teste sem baixar o jogo ou acessar seus saves. Um quadro exibido não garante desempenho no jogo."; }
+                            if root.linux-host: Note {
+                                color: Colors.sand; text: "Se o Proton ainda não estiver instalado, o umu poderá baixá-lo.";
+                            }
+                        }
+                        if !root.pc-check-open: VerticalLayout {
+                            alignment: start; spacing: 10px;
+                            Chapter { text: "01   /   PREPARE O LINUX"; }
+                            Note { text: root.runtime-proton ?
+                                "Já existe um perfil Proton neste computador. Instale umu-launcher pelo gerenciador de pacotes da sua distribuição. O comando umu-run precisa estar disponível." :
+                                "O jogo usa a versão de Windows. No CachyOS ou Arch, com o sistema atualizado, use o comando abaixo. Em outras distribuições, procure o Wine no repositório oficial.";
+                                color: Colors.text; font-size: 15px; }
+                            if !root.runtime-proton: LineEdit {
+                                text: "sudo pacman -S wine"; read-only: true; font-size: 15px; height: 42px;
+                                accessible-label: "Comando para instalar o Wine no Arch ou CachyOS";
+                            }
+                            Rule {}
+                            Chapter { text: "02   /   VOLTE AO JOGO"; }
+                            Note { text: root.runtime-proton ?
+                                "Reabra o launcher e escolha Jogar. O perfil Proton e seus saves continuam no mesmo lugar." :
+                                "Reabra o launcher e escolha Jogar. Não é preciso instalar a Steam nem baixar o jogo outra vez.";
+                                color: Colors.text; font-size: 15px; }
+                            if root.status-text != "": Note { text: root.status-text; }
+                        }
+                    }
+                }
+                Rule { x: root.pad; width: parent.width - 2 * self.x; y: parent.height - 73px; }
+                if root.pc-check-open: HorizontalLayout {
+                    x: root.pad; y: parent.height - 58px; width: min(440px, parent.width - 2 * self.x); height: 42px; spacing: 8px;
+                    Action { label: root.pc-check-busy ? "Verificando…" : "Verificar este PC"; pad-focused: root.pad-focus == "pc-summary";
+                        available: !root.pc-check-busy; activated => { root.run-pc-check(false); } }
+                    Action { label: "Testar vídeo"; icon: @image-url("../assets/coast-screen.svg");
+                        pad-focused: root.pad-focus == "pc-video"; primary: true;
+                        available: !root.pc-check-busy; activated => { root.run-pc-check(true); } }
+                }
+                if !root.pc-check-open: Action {
+                    x: root.pad; y: parent.height - 58px; width: 240px;
+                    label: "Documentação oficial ↗"; primary: true;
+                    pad-focused: root.pad-focus == "runtime-docs"; activated => { root.runtime-docs(); }
+                }
             }
         }
     }
 
+
     if root.launcher-mode == 0 && root.page != 0: Rectangle {
-        x: root.content-x; y: root.content-top; width: parent.width - 2 * self.x; height: parent.height - root.content-top - root.bottom-space;
-        Rectangle {
-            x: 0px; y: root.revealing && Colors.animate-ui ? 9px : 0px; width: 100%; height: 92px;
-            opacity: root.revealing && Colors.animate-ui ? 0.27 : 1;
-            animate y { duration: !Colors.animate-ui || root.revealing ? 0ms : 340ms; easing: ease-out; }
-            animate opacity { duration: !Colors.animate-ui || root.revealing ? 0ms : 270ms; easing: ease-out; }
-            Name { x: 9px; y: 14px; width: parent.width - 18px; font-size: 32px; text: root.tabs[root.page]; }
-            Note { x: 10px; y: 58px; width: parent.width - 20px; text: root.subtitles[root.page]; }
-            Rectangle { x: 9px; y: parent.height - 1px; width: parent.width - 18px; height: 1px; background: Colors.border; }
+        x: root.content-x; y: root.content-top; width: parent.width - 2 * self.x;
+        height: parent.height - root.content-top - root.bottom-space;
+        Heading {
+            x: 0px; y: 0px; width: 100%; height: root.header-h; city: root.art-city;
+            revealing: root.revealing; label: root.tabs[root.page]; subtitle: root.subtitles[root.page];
         }
-        Panel {
-            y: 101px; width: 100%; height: parent.height - 101px; clip: true;
-            opacity: root.revealing && Colors.animate-ui ? 0.52 : 1;
-            animate opacity { duration: !Colors.animate-ui || root.revealing ? 0ms : 340ms; easing: ease-out; }
+        Rectangle {
+            x: 0px; y: root.header-h + root.gap; width: 100%; height: parent.height - self.y;
+            private property <length> side: clamp(self.width * 0.36, 270px, 435px);
+            private property <length> main-w: self.width - self.side - root.gap;
+            opacity: root.revealing && Colors.animate-ui ? 0.6 : 1;
+            animate opacity { duration: !Colors.animate-ui || root.revealing ? 0ms : 240ms; easing: ease-out; }
+
+            if root.page == 1: Panel {
+                x: 0px; y: 0px; width: parent.side; height: 100%;
+                PageScroll {
+                    x: root.pad; y: root.pad - 5px; width: parent.width - 2 * self.x; height: parent.height - self.y - 85px;
+                    scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        padding-right: 11px; spacing: 10px; alignment: start;
+                        Chapter { text: "ÚLTIMA VERSÃO"; }
+                        Name { text: root.available-text; font-size: root.compact ? 17px : 22px; wrap: word-wrap; }
+                        Note { text: root.platform-label + " x64    /    " + root.radar-size; }
+                        if root.release-diagnostic != "": Note { color: Colors.warning; text: root.release-diagnostic; }
+                        Rule {}
+                        Tag { text: "CIDADES"; }
+                        Note { text: root.radar-cities; color: Colors.text; }
+                        Tag { text: "MISSÕES"; }
+                        Note { text: root.radar-missions; color: Colors.text; }
+                    }
+                }
+                Action {
+                    x: root.pad; y: parent.height - root.pad - 42px; width: parent.width - 2 * self.x;
+                    label: "Abrir no GitHub ↗"; pad-focused: root.pad-focus == "news-open";
+                    primary: true; activated => { root.releases(); }
+                }
+            }
+            if root.page == 1: Panel {
+                x: parent.side + root.gap; y: 0px; width: parent.main-w; height: 100%;
+                Chapter { x: root.pad; y: root.pad - 5px; width: parent.width - 2 * self.x; text: "NOTAS OFICIAIS"; }
+                PageScroll {
+                    x: root.pad; y: root.pad + 33px; width: parent.width - 2 * self.x; height: parent.height - self.y - root.pad;
+                    scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        padding-right: 10px; spacing: 12px; alignment: start;
+                        Note { text: root.release-notes; color: Colors.text; font-size: root.compact ? 14px : 16px; }
+                    }
+                }
+            }
+
+            if root.page == 2: Panel {
+                x: 0px; y: 0px; width: parent.side; height: 100%;
+                inbox := PageScroll {
+                    x: root.pad; y: root.pad - 5px; width: parent.width - 2 * self.x; height: parent.height - self.y - root.pad;
+                    scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        spacing: 10px; alignment: start; padding-right: 10px;
+                        Chapter { text: "CONVITE PARA SALA"; }
+                        LineEdit {
+                            height: 39px; placeholder-text: "Cole o link de convite"; accessible-label: "Link do convite";
+                            text <=> root.room-link-input; enabled: !Colors.modal-open;
+                            changed has-focus => { if self.has-focus { inbox.reveal-row(self.y, self.height); } }
+                            accepted => { if self.text != "" { root.stage-room-link(self.text); } }
+                        }
+                        Action {
+                            label: "Guardar convite"; available: root.room-link-input != "";
+                            pad-focused: root.pad-focus == "friends-stage"; reveal(y,h) => { inbox.reveal-row(y,h); }
+                            activated => { root.stage-room-link(root.room-link-input); }
+                        }
+                        if root.pending-room-text != "": Note { text: root.pending-room-text; }
+                        if root.has-pending-room: invite-row := HorizontalLayout {
+                            spacing: 7px; height: 42px;
+                            if root.pending-room-ready: Action {
+                                label: "Entrar"; primary: true; pad-focused: root.pad-focus == "friends-enter-room"; reveal(y,h) => { inbox.reveal-row(invite-row.y,h); } activated => { root.enter-room-link(); }
+                            }
+                            Action { label: "Limpar"; pad-focused: root.pad-focus == "friends-discard-room"; reveal(y,h) => { inbox.reveal-row(invite-row.y,h); } activated => { root.discard-room-link(); } }
+                        }
+                        if root.invite-count != "": Note { text: root.invite-count; color: Colors.sand; }
+                        Rule {}
+                        Chapter { text: "CONTA DO JOGO"; }
+                        Note { text: "No jogo, abra Online → Amigos. A conta e o login ficam no jogo."; }
+                    }
+                }
+            }
+            if root.page == 2: Panel {
+                x: parent.side + root.gap; y: 0px; width: parent.main-w; height: 100%;
+                Tag { x: root.pad; y: root.pad + 10px; width: parent.width - 2 * self.x - 126px;
+                    text: root.friends-rows.length > 0 ? "AMIGOS   /   " + root.friends-rows.length : "AMIGOS"; }
+                Action {
+                    x: parent.width - root.pad - 119px; y: root.pad - 1px; width: 119px; height: 36px;
+                    pad-focused: root.pad-focus == "friends-refresh"; label: root.social-loading ? "Atualizando…" : "Sincronizar";
+                    primary: true; available: root.social-sync-enabled; activated => { root.social-refresh(); }
+                }
+                PageScroll {
+                    x: root.pad; y: root.pad + 52px; width: parent.width - 2 * self.x; height: parent.height - self.y - root.pad;
+                    scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        spacing: 9px; alignment: start; padding-right: 10px;
+                        if root.social-message != "": Note { text: root.social-message; }
+                        if root.friends-rows.length == 0 && !root.social-loading: Rectangle {
+                            height: root.short ? 115px : 164px;
+                            Image { x: (parent.width - self.width) / 2; y: 14px; width: 44px; height: 44px;
+                                source: @image-url("../assets/coast-friends.svg"); colorize: Colors.accent; image-fit: contain; }
+                            Note { x: 5px; y: 72px; width: parent.width - 10px; horizontal-alignment: center;
+                                text: root.offline ? "Modo offline" : "Nenhuma presença para mostrar"; color: Colors.text; }
+                        }
+                        for friend in root.friends-rows: Rectangle {
+                            height: 63px; border-radius: 9px; background: Colors.inset;
+                            Rectangle {
+                                x: 13px; y: 15px; width: 9px; height: 9px; border-radius: 5px;
+                                background: friend.online ? Colors.mint : Colors.muted;
+                            }
+                            Text { x: 33px; y: 9px; width: parent.width - 45px; text: friend.label;
+                                color: Colors.text; font-size: 15px; font-weight: 700; overflow: elide; }
+                            Text { x: 33px; y: 34px; width: parent.width - 45px; text: friend.detail; font-size: 13px;
+                                color: friend.online ? Colors.mint : Colors.muted; overflow: elide; }
+                        }
+                    }
+                }
+            }
+
+            if root.page == 3: Panel {
+                x: 0px; y: 0px; width: parent.main-w; height: 100%;
+                updates := PageScroll {
+                    x: root.pad; y: root.pad - 4px; width: parent.width - 2 * self.x; height: parent.height - self.y - root.pad;
+                    scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        padding-right: 12px; spacing: 11px; alignment: start;
+                        Chapter { text: root.transferring ? "TRANSFERÊNCIA   /   " + root.pct : "VERSÃO INSTALADA"; }
+                        Name { text: root.transferring ? root.phase-title : root.version-text; font-size: root.compact ? 18px : 24px; }
+                        if root.transferring: Etapas { amount: root.progress; stage: root.transfer-stage; }
+                        Note { text: root.status-text; color: Colors.text; }
+                        if root.release-diagnostic != "": Note { text: root.release-diagnostic; color: Colors.warning; }
+                        Rule {}
+                        Tag { text: "DISPONÍVEL"; }
+                        Note { text: root.available-text + (root.release-channel == "" ? "" : "   /   " + root.release-channel); color: Colors.text; }
+                        Note { text: root.radar-size; }
+                        Tag { text: "PASTA DO JOGO"; }
+                        Note { text: root.location-text; wrap: char-wrap; }
+                    }
+                }
+            }
+            if root.page == 3: Panel {
+                x: parent.main-w + root.gap; y: 0px; width: parent.side; height: 100%;
+                operations := PageScroll {
+                    x: root.pad; y: root.pad - 4px; width: parent.width - 2 * self.x; height: parent.height - self.y - root.pad;
+                    scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        spacing: 9px; padding-right: 10px; alignment: start;
+                        Chapter { text: "AÇÕES"; }
+                        Action { label: "Buscar atualização"; primary: true; available: !root.busy && !root.offline;
+                            pad-focused: root.pad-focus == "update-refresh"; reveal(y, h) => { operations.reveal-row(y, h); }
+                            activated => { root.refresh(); } }
+                        Action { label: "Reparar instalação"; available: root.can-repair;
+                            pad-focused: root.pad-focus == "update-repair"; reveal(y, h) => { operations.reveal-row(y, h); }
+                            activated => { root.repair(); } }
+                        Action { label: root.confirm-recovery ? "Confirmar restauração" : "Voltar à versão anterior";
+                            pad-focused: root.pad-focus == "update-rollback"; reveal(y, h) => { operations.reveal-row(y, h); }
+                            available: root.can-rollback; active: root.confirm-recovery; activated => { root.rollback(); } }
+                        if root.transferring: Action {
+                            pad-focused: root.pad-focus == "update-cancel"; reveal(y, h) => { operations.reveal-row(y, h); }
+                            label: root.committing-transfer ? "Consolidando" : !root.can-cancel-transfer ? "Cancelando" : "Cancelar download";
+                            available: root.can-cancel-transfer; destructive: true; activated => { root.cancel-transfer(); }
+                        }
+                        if root.recovery-message != "": Tag { text: "RECUPERAÇÃO"; color: Colors.sand; }
+                        if root.recovery-message != "": Note {
+                            text: root.recovery-message + (root.can-rollback ? " Os saves transacionais conhecidos são copiados antes da troca. Preferências legadas do sistema e dados em nuvem ficam de fora."
+                                : " Não há versão anterior disponível para restaurar."); }
+                        if root.offline: Note { text: "Para buscar versões, desligue o modo offline em Ferramentas."; color: Colors.sand; }
+                    }
+                }
+            }
+
+
+            if root.page == 4: Panel {
+                width: 100%; height: 100%;
+                HorizontalLayout {
+                    x: root.pad; y: 12px; width: parent.width - self.x * 2; height: 40px; spacing: root.compact ? 4px : 8px;
+                    for name[idx] in root.sections: Action {
+                        horizontal-stretch: 1; height: 40px;
+                        label: name; active: root.settings-group == idx; size: root.compact ? 12px : 14px;
+                        choice: true; flat: !self.active;
+                        pad-focused: root.pad-focus == "settings-section" && self.active;
+                        activated => { root.settings-group = idx; }
+                    }
+                }
+                Rule { x: root.pad; y: 61px; width: parent.width - 2 * self.x; }
+                if root.preferences-status != "": Note { x: root.pad; y: 66px; height: 35px; width: parent.width - 2 * self.x;
+                    text: root.preferences-status; overflow: elide; color: Colors.sand; }
+                if root.settings-group == 0: versions := PageScroll {
+                    x: root.pad; y: root.preferences-status == "" ? 69px : 106px;
+                    width: parent.width - 2 * self.x; height: parent.height - self.y - root.pad;
+                    scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        padding-right: 10px; spacing: 8px; alignment: start;
+                        Chapter { text: "ATUALIZAÇÕES DO JOGO"; }
+                        PadCheck { pad-focused: root.pad-focus == "settings-auto"; reveal(y, h) => { versions.reveal-row(y, h); } text: "Instalar atualizações do jogo automaticamente"; checked <=> root.auto-update; available: !root.busy; toggled => { root.preferences-changed(); } }
+                        PadCheck { pad-focused: root.pad-focus == "settings-beta"; reveal(y, h) => { versions.reveal-row(y, h); } text: "Receber versões beta do jogo"; checked <=> root.beta; available: !root.busy; toggled => { root.preferences-changed(); } }
+                        Chapter { text: "LAUNCHER" + (root.launcher-version == "" ? "" : "   /   " + root.launcher-version); }
+                        Note { text: "Busca automática ao abrir. Você decide quando baixar o instalador."; }
+                        if root.launcher-update-status != "": Note { text: root.launcher-update-status; }
+                        if root.launcher-auto-available: Action {
+                            label: root.launcher-update-ready ? "Reiniciar e atualizar" : root.launcher-update-available ?
+                                "Baixar atualização do launcher" : "Buscar atualização do launcher";
+                            available: root.launcher-update-ready ? root.launcher-can-apply : root.launcher-can-check;
+                            pad-focused: root.pad-focus == "settings-launcher-update"; reveal(y, h) => { versions.reveal-row(y, h); }
+                            activated => {
+                                if root.launcher-update-ready { root.apply-launcher-update(); }
+                                else { root.check-launcher-update(); }
+                            }
+                        }
+                        if root.launcher-update-available && !root.launcher-auto-available: Action {
+                            label: "Abrir releases do launcher"; pad-focused: root.pad-focus == "settings-launcher-releases"; reveal(y, h) => { versions.reveal-row(y, h); } activated => { root.manage-action("launcher-releases"); }
+                        }
+                        if root.desktop-launcher-action != "": Action {
+                            label: root.confirm-desktop-removal ? "Confirmar remoção do launcher" : root.desktop-launcher-action;
+                            pad-focused: root.pad-focus == "settings-launcher-desktop"; reveal(y, h) => { versions.reveal-row(y, h); }
+                            destructive: root.confirm-desktop-removal; activated => { root.toggle-desktop-launcher(); }
+                        }
+                        if root.desktop-launcher-status != "": Note { text: root.desktop-launcher-status; }
+                        Chapter { text: "DOWNLOADS"; }
+                        PadCheck { pad-focused: root.pad-focus == "settings-background"; reveal(y, h) => { versions.reveal-row(y, h); } text: "Baixar atualizações enquanto jogo a versão instalada"; checked <=> root.background-downloads; available: !root.download-running && !root.restoring; toggled => { root.preferences-changed(); } }
+                        Note { text: "A nova versão só é aplicada depois que o jogo fecha."; }
+                        rate-row := HorizontalLayout { spacing: 8px; height: 42px;
+                            for rate[idx] in [0, 2048, 5120, 10240]: Action {
+                                horizontal-stretch: 1; label: idx == 0 ? "Sem limite" : idx == 1 ? "2 MiB/s" : idx == 2 ? "5 MiB/s" : "10 MiB/s";
+                                pad-focused: root.pad-focus == "settings-rate" && root.download-rate == rate;
+                                reveal(y, h) => { versions.reveal-row(rate-row.y, h); }
+                                choice: true; active: root.download-rate == rate; available: !root.download-running && !root.restoring;
+                                activated => { root.download-rate = rate; root.preferences-changed(); }
+                            }
+                        }
+                    }
+                }
+                if root.settings-group == 1: game := PageScroll {
+                    x: root.pad; y: root.preferences-status == "" ? 69px : 106px;
+                    width: parent.width - 2 * self.x; height: parent.height - self.y - root.pad;
+                    scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        padding-right: 10px; spacing: 8px; alignment: start;
+                        PadCheck { pad-focused: root.pad-focus == "settings-light"; reveal(y, h) => { game.reveal-row(y, h); } text: "Modo leve · abrir numa janela de 960 × 540"; checked <=> root.low-profile; toggled => { root.preferences-changed(); } }
+                        Note { text: "Vale na próxima vez que o jogo abrir. Não altera seu save."; }
+                        Chapter { text: "PERFIL GRÁFICO DO JOGO"; }
+                        Note { text: root.quality-recommendation; }
+                        Note { text: "Vale para a próxima sessão em builds compatíveis. Não sobrescreve as preferências do jogo."; }
+                        if root.low-profile: Note { text: "O modo 960 × 540 está ativo. Escolher um perfil abaixo substitui esse ajuste."; }
+                        quality-row := HorizontalLayout { spacing: 7px; height: 42px;
+                            for name[idx] in ["Do jogo", "Leve", "Equilibrado", "Qualidade"]: Action {
+                                horizontal-stretch: 1; label: name; choice: true; active: !root.low-profile && root.game-quality == idx;
+                                pad-focused: root.pad-focus == "quality-profile" && root.game-quality == idx;
+                                reveal(y, h) => { game.reveal-row(quality-row.y, h); }
+                                activated => { root.game-quality = idx; root.low-profile = false; root.preferences-changed(); }
+                            }
+                        }
+                        Action {
+                            label: root.quality-compare ? "Fechar comparação" : "Comparar perfis";
+                            pad-focused: root.pad-focus == "quality-compare"; reveal(y, h) => { game.reveal-row(y, h); }
+                            activated => { root.quality-compare = !root.quality-compare; if root.quality-compare { root.load-quality-previews(); } }
+                        }
+                        if root.quality-compare: VerticalLayout {
+                            spacing: 6px;
+                            Note { text: root.quality-previews-available ? "Mesma cena, três perfis." : "Sem capturas ainda. Numa build compatível, entre no Modo Foto (F6) e pressione F8 para capturar a mesma cena."; }
+                            if root.quality-previews-available: HorizontalLayout {
+                                spacing: 7px; height: 98px;
+                                Image { source: root.quality-preview-low; image-fit: contain; horizontal-stretch: 1; }
+                                Image { source: root.quality-preview-balanced; image-fit: contain; horizontal-stretch: 1; }
+                                Image { source: root.quality-preview-high; image-fit: contain; horizontal-stretch: 1; }
+                            }
+                            Note { text: "LEVE · render 70% · alcance base 135 m · sombras simples"; }
+                            Note { text: "EQUILIBRADO · render 85% · alcance base 200 m · sombras em 2 cascatas"; }
+                            Note { text: "QUALIDADE · render 100% · alcance base 420 m · sombras em 4 cascatas"; }
+                        }
+                        Chapter { text: "PASTA E INTEGRIDADE"; }
+                        Note { text: root.location-text; color: Colors.text; }
+                        Note { text: root.trust-text; }
+                    }
+                }
+                if root.settings-group == 2: visual := PageScroll {
+                    x: root.pad; y: root.preferences-status == "" ? 69px : 106px;
+                    width: parent.width - 2 * self.x; height: parent.height - self.y - root.pad;
+                    scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        padding-right: 10px; spacing: 8px; alignment: start;
+                        Chapter { text: "DESEMPENHO"; }
+                        PadCheck { pad-focused: root.pad-focus == "settings-motion"; reveal(y, h) => { visual.reveal-row(y, h); } text: "Reduzir animações do launcher"; checked <=> root.reduce-motion; toggled => { root.preferences-changed(); } }
+                        PadCheck { pad-focused: root.pad-focus == "settings-launcher-light"; reveal(y, h) => { visual.reveal-row(y, h); }
+                            text: "Modo leve do launcher · capa estática"; checked <=> root.launcher-light; toggled => { root.preferences-changed(); } }
+                        Note { text: "Reduz efeitos e verificações em segundo plano enquanto você joga."; }
+                        Chapter { text: "ARTE DA CIDADE"; }
+                        city-row := HorizontalLayout { spacing: 8px; height: 42px;
+                            for place[idx] in root.cities: Action { horizontal-stretch: 1; label: place; choice: true; active: root.city == idx;
+                                pad-focused: root.pad-focus == "settings-city" && root.city == idx;
+                                reveal(y, h) => { visual.reveal-row(city-row.y, h); } activated => { root.city = idx; } }
+                        }
+                        Chapter { text: "CAPAS OFICIAIS"; }
+                        Note { text: "Mude a capa sem alterar a cidade selecionada."; }
+                        cover-row := HorizontalLayout { spacing: 6px; height: 42px;
+                            for title[idx] in ["Automática", "Santa Luz", "Calado", "Antutu"]: Action {
+                                horizontal-stretch: 1; label: title; active: root.cover-choice == idx; choice: true;
+                                pad-focused: root.pad-focus == "settings-cover" && root.cover-choice == idx;
+                                reveal(y, h) => { visual.reveal-row(cover-row.y, h); }
+                                activated => { root.cover-choice = idx; root.preferences-changed(); }
+                            }
+                        }
+                        Chapter { text: "ESTÚDIO DE TEMA"; }
+                        Note { text: "Cor de destaque dos títulos, seleção e progresso."; }
+                        accent-row := HorizontalLayout { spacing: 6px; height: 42px;
+                            for title[idx] in ["Da cidade", "Azul", "Menta", "Lilás"]: Action {
+                                horizontal-stretch: 1; label: title; active: root.theme-accent == idx; choice: true;
+                                pad-focused: root.pad-focus == "settings-accent" && root.theme-accent == idx;
+                                reveal(y, h) => { visual.reveal-row(accent-row.y, h); }
+                                activated => { root.theme-accent = idx; root.preferences-changed(); }
+                            }
+                        }
+                        PadCheck { text: "Contraste reforçado · painéis sólidos"; checked <=> root.theme-contrast;
+                            pad-focused: root.pad-focus == "settings-contrast"; reveal(y, h) => { visual.reveal-row(y, h); }
+                            toggled => { root.preferences-changed(); } }
+                        Note { text: "Opacidade dos painéis. Texto e controles permanecem opacos."; }
+                        opacity-row := HorizontalLayout { spacing: 6px; height: 42px;
+                            for percent in [80, 85, 90, 95, 100]: Action {
+                                horizontal-stretch: 1; label: percent + "%"; available: !root.theme-contrast;
+                                pad-focused: root.pad-focus == "settings-opacity" && self.active; choice: true;
+                                reveal(y, h) => { visual.reveal-row(opacity-row.y, h); }
+                                active: (root.theme-opacity == 0 ? 100 : root.theme-opacity) == percent;
+                                activated => { root.theme-opacity = percent; root.preferences-changed(); }
+                            }
+                        }
+                    }
+                }
+                if root.settings-group == 3: audio := PageScroll {
+                    x: root.pad; y: root.preferences-status == "" ? 69px : 106px;
+                    width: parent.width - 2 * self.x; height: parent.height - self.y - root.pad;
+                    scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        padding-right: 10px; spacing: 8px; alignment: start;
+                        Chapter { text: "SOM DO LAUNCHER"; }
+                        PadCheck { text: "Tocar vinheta curta ao abrir"; checked <=> root.startup-sound; pad-focused: root.pad-focus == "settings-startup"; reveal(y, h) => { audio.reveal-row(y, h); } toggled => { root.preferences-changed(); } }
+                        PadCheck { text: "Sons ao iniciar o jogo e concluir instalação"; checked <=> root.action-sounds;
+                            pad-focused: root.pad-focus == "settings-sounds"; reveal(y, h) => { audio.reveal-row(y, h); }
+                            toggled => { root.preferences-changed(); } }
+                        PadCheck { text: "Modo noturno · launcher silencioso"; checked <=> root.night-silence;
+                            pad-focused: root.pad-focus == "settings-quiet"; reveal(y, h) => { audio.reveal-row(y, h); }
+                            toggled => { root.preferences-changed(); } }
+                        Action { label: "Volume do launcher: " + root.sound-volume + "%";
+                            pad-focused: root.pad-focus == "settings-volume"; reveal(y, h) => { audio.reveal-row(y, h); }
+                            activated => { root.step-sound-volume(); } }
+                        Action { label: "Ouvir vinheta de abertura"; available: !root.night-silence && root.sound-volume > 0;
+                            pad-focused: root.pad-focus == "settings-preview-start"; reveal(y, h) => { audio.reveal-row(y, h); }
+                            activated => { root.preview-startup-sound(); } }
+                        Action { label: "Ouvir iniciar jogo"; available: !root.night-silence && root.sound-volume > 0;
+                            pad-focused: root.pad-focus == "settings-preview-game"; reveal(y, h) => { audio.reveal-row(y, h); }
+                            activated => { root.preview-action-sound(false); } }
+                        Action { label: "Ouvir instalação pronta"; available: !root.night-silence && root.sound-volume > 0;
+                            pad-focused: root.pad-focus == "settings-preview-install"; reveal(y, h) => { audio.reveal-row(y, h); }
+                            activated => { root.preview-action-sound(true); } }
+                    }
+                }
+                if root.settings-group == 4: invites := PageScroll {
+                    x: root.pad; y: root.preferences-status == "" ? 69px : 106px;
+                    width: parent.width - 2 * self.x; height: parent.height - self.y - root.pad;
+                    scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        padding-right: 10px; spacing: 8px; alignment: start;
+                        Chapter { text: "CONVITES DA UNITY FRIENDS"; }
+                        PadCheck {
+                            text: "Avisar quando um amigo enviar um convite"; checked <=> root.invite-notifications;
+                            pad-focused: root.pad-focus == "settings-invites"; reveal(y, h) => { invites.reveal-row(y, h); }
+                            toggled => { root.preferences-changed(); }
+                        }
+                        Note { text: root.offline ? "O modo offline pausa a sincronização. A prévia local continua disponível." :
+                            "A conta é conectada no jogo. O launcher pode verificar convites também fora da aba Amigos."; }
+                        if root.invite-count != "": Note { text: root.invite-count; color: Colors.text; }
+                        Chapter { text: "TESTE LOCAL"; }
+                        Action {
+                            label: root.invite-test-pending ? "Enviando aviso…" : "Testar aviso de convite"; available: !root.invite-test-pending;
+                            pad-focused: root.pad-focus == "settings-invite-test"; reveal(y, h) => { invites.reveal-row(y, h); }
+                            activated => { root.test-invite(); }
+                        }
+                        Note { text: "Esse teste mostra uma notificação neste computador. Não convida ninguém."; }
+                        if root.invite-test-status != "": Note { text: root.invite-test-status; color: Colors.sand; }
+                    }
+                }
+                if root.settings-group == 5: pins := PageScroll {
+                    x: root.pad; y: root.preferences-status == "" ? 69px : 106px;
+                    width: parent.width - 2 * self.x; height: parent.height - self.y - root.pad;
+                    scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        padding-right: 10px; spacing: 8px; alignment: start;
+                        Chapter { text: "ABAS FIXADAS  ·  " + root.pin-count + "/3"; }
+                        Note { text: "As abas fixadas aparecem primeiro. Use Mover para mudar a ordem."; }
+                        for title[idx] in root.bar-labels: pin-row := HorizontalLayout {
+                            spacing: 6px; height: 42px;
+                            Action { horizontal-stretch: 2; label: (root.pinned-page(idx) ? "Desafixar " : "Fixar ") + title;
+                                available: root.pinned-page(idx) || root.pin-count < 3;
+                                active: root.pinned-page(idx); choice: true; pad-focused: root.pad-focus == "pin-" + idx;
+                                reveal(y,h) => { pins.reveal-row(pin-row.y,h); } activated => { root.toggle-pin(idx); } }
+                            if root.pinned-page(idx): Action { horizontal-stretch: 1; width: 94px;
+                                label: "← Mover"; pad-focused: root.pad-focus == "promote-" + idx; reveal(y,h) => { pins.reveal-row(pin-row.y,h); } available: idx != root.nav-pin-1; activated => { root.promote-pin(idx); } }
+                        }
+                        AboutSlint { width: 275px; height: 78px; }
+                    }
+                }
+            }
+            if root.page == 5: Panel {
+                width: 100%; height: 100%;
+                Chapter { x: root.pad; y: 9px; width: parent.width - 2 * self.x;
+                    text: "RASCUNHO LOCAL   /   NADA É ENVIADO AUTOMATICAMENTE"; }
+                TextEdit {
+                    x: root.pad; y: 45px; width: parent.width - 2 * self.x; height: parent.height - 148px;
+                    text <=> root.report-draft; wrap: word-wrap;
+                    accessible-label: "Diagnóstico para revisar e editar";
+                }
+                HorizontalLayout {
+                    x: root.pad; y: parent.height - 91px; width: parent.width - self.x * 2; spacing: 8px; height: 42px;
+                    Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "report-save"; label: "Salvar rascunho"; primary: true; activated => { root.save-report(); } }
+                    Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "report-open"; label: "Abrir no GitHub ↗"; activated => { root.open-issues(); } }
+                    Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "report-reset"; label: "Recriar rascunho"; activated => { root.generate-report(); } }
+                }
+                Note { x: root.pad; y: parent.height - 43px; width: parent.width - 2 * self.x; height: 37px;
+                    text: root.report-status != "" ? root.report-status : "Revise o texto e remova dados pessoais antes de publicar no GitHub.";
+                    color: root.report-status == "" ? Colors.muted : Colors.sand; overflow: elide; font-size: 13px; }
+            }
             if root.page == 6: Maintenance {
                 width: 100%; height: 100%;
+                scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
                 status: root.maintenance-status; history: root.maintenance-history; fingerprint: root.maintenance-fingerprint;
                 location: root.maintenance-location; runtime: root.maintenance-runtime;
                 busy: root.maintenance-busy; cancel-available: root.maintenance-cancel; linux: root.maintenance-linux; offline: root.offline;
@@ -729,454 +1044,235 @@ export component Launcher inherits Window {
                 execute(action, path, proof) => { root.maintenance-action(action, path, proof); }
                 toggle-offline => { root.toggle-offline(); }
             }
-            if root.page == 1: Rectangle {
-                width: 100%; height: 100%;
-                Tag { x: 21px; y: 16px; text: "RADAR DO PATCH"; }
-                Action { x: parent.width - 170px; y: 14px; width: 149px; pad-focused: root.pad-focus == "news-open"; label: "Abrir no GitHub"; activated => { root.releases(); } }
-                Name { x: 21px; y: 35px; width: parent.width - 205px; text: root.available-text; }
-                ScrollView { private property <int> scroll-event: root.pad-scroll-sequence;
-                    changed scroll-event => {
-                        self.viewport-y = clamp(self.viewport-y - root.pad-scroll-direction * 100px,
-                            min(0px, self.height - self.viewport-height), 0px);
-                    }
-                    x: 21px; y: 76px; width: parent.width - 42px; height: parent.height - 94px;
-                    VerticalLayout {
-                        padding-right: 10px; spacing: 8px; alignment: start;
-                        if root.release-diagnostic != "": Note {
-                            color: Colors.accent; text: root.release-diagnostic;
-                        }
-                        Tag { text: "PACOTE " + root.platform-label + " · " + root.radar-size; }
-                        HorizontalLayout { spacing: 12px;
-                            Panel {
-                                horizontal-stretch: 1;
-                                VerticalLayout { padding: 12px; spacing: 6px;
-                                    Tag { text: "CIDADES"; }
-                                    Note { text: root.radar-cities; }
-                                }
-                            }
-                            Panel {
-                                horizontal-stretch: 1;
-                                VerticalLayout { padding: 12px; spacing: 6px;
-                                    Tag { text: "MISSÕES"; }
-                                    Note { text: root.radar-missions; }
-                                }
-                            }
-                        }
-                        Tag { text: "NOTAS OFICIAIS"; }
-                        Note { text: root.release-notes; color: Colors.text; font-size: 15px; }
-                    }
-                }
-            }
-            if root.page == 2: Rectangle {
-                width: 100%; height: 100%;
-                Tag { x: 21px; y: 16px; text: "UNITY FRIENDS"; }
-                Name { x: 21px; y: 35px; text: "Rede de amigos"; }
-                Action { x: parent.width - 166px; y: 14px; width: 145px; pad-focused: root.pad-focus == "friends-refresh"; label: root.social-loading ? "Sincronizando…" : "Sincronizar"; available: root.social-sync-enabled; activated => { root.social-refresh(); } }
-                Note { x: 21px; y: 67px; width: parent.width - 42px; height: 45px; text: root.social-message; }
-                Tag { x: 21px; y: 110px; width: parent.width - 42px; text: root.invite-count; }
-                HorizontalLayout {
-                    x: 21px; y: 135px; width: parent.width - 42px; height: 30px; spacing: 6px;
-                    LineEdit {
-                        horizontal-stretch: 1; placeholder-text: "Cole o link de convite";
-                        text <=> root.room-link-input;
-                        accepted => { root.stage-room-link(self.text); }
-                    }
-                    Button { text: "Guardar"; enabled: root.room-link-input != ""; clicked => { root.stage-room-link(root.room-link-input); } }
-                }
-                Note { x: 21px; y: 169px; width: parent.width - 42px; height: 35px; text: root.pending-room-text; }
-                if root.has-pending-room: HorizontalLayout {
-                    x: 21px; y: 206px; width: parent.width - 42px; height: 35px; spacing: 8px;
-                    if root.pending-room-ready: Action { label: "Entrar"; pad-focused: root.pad-focus == "friends-enter-room"; activated => { root.enter-room-link(); } }
-                    Action { label: "Limpar"; pad-focused: root.pad-focus == "friends-discard-room"; activated => { root.discard-room-link(); } }
-                }
-                if root.friends-rows.length > 0: ScrollView { private property <int> scroll-event: root.pad-scroll-sequence;
-                    changed scroll-event => {
-                        self.viewport-y = clamp(self.viewport-y - root.pad-scroll-direction * 100px,
-                            min(0px, self.height - self.viewport-height), 0px);
-                    }
-                    x: 21px; y: root.has-pending-room ? 249px : 213px; width: parent.width - 42px; height: max(1px, parent.height - self.y - 17px);
-                    VerticalLayout { spacing: 6px;
-                        for friend in root.friends-rows: Rectangle {
-                            height: 48px; border-radius: 8px; background: Colors.inset;
-                            Rectangle { x: 14px; y: 19px; width: 10px; height: 10px; border-radius: 5px; background: friend.online ? Colors.mint : #82938f; }
-                            Text { x: 35px; height: 100%; width: parent.width * 0.58 - 35px; text: friend.label; color: Colors.text; vertical-alignment: center; font-weight: 700; overflow: elide; }
-                            Text { x: parent.width * 0.59; height: 100%; width: parent.width * 0.41 - 12px; text: friend.detail; color: friend.online ? Colors.mint : Colors.muted; vertical-alignment: center; overflow: elide; }
-                        }
-                    }
-                }
-            }
-            if root.page == 3: updates := ScrollView {
-                x: 21px; y: 13px; width: parent.width - 42px; height: parent.height - 26px;
-                private property <int> scroll-event: root.pad-scroll-sequence;
-                changed scroll-event => {
-                    self.viewport-y = clamp(self.viewport-y - root.pad-scroll-direction * 100px,
-                        min(0px, self.height - self.viewport-height), 0px);
-                }
-                function reveal-row(row: length, size: length) {
-                    if row < -self.viewport-y { self.viewport-y = -row; }
-                    else if row + size > -self.viewport-y + self.height {
-                        self.viewport-y = max(min(0px, self.height - self.viewport-height), self.height - row - size);
-                    }
-                }
-                VerticalLayout {
-                    padding-right: 8px; spacing: 10px; alignment: start;
-                    Tag { text: "GERENCIAR INSTALAÇÃO"; }
-                    Name { text: root.version-text; }
-                    Note { text: root.status-text; color: Colors.text; }
-                    Etapas { amount: root.progress; stage: root.transfer-stage; }
-                    if root.transfer-stage > 0: Tag { text: root.phase-title; }
-                    first-row := HorizontalLayout { height: 42px; spacing: 8px;
-                        Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "update-refresh";
-                            reveal(y, h) => { updates.reveal-row(first-row.y, h); }
-                            label: "Buscar atualização"; available: !root.busy; activated => { root.refresh(); } }
-                        Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "update-repair";
-                            reveal(y, h) => { updates.reveal-row(first-row.y, h); }
-                            label: "Reparar instalação"; available: root.can-repair; activated => { root.repair(); } }
-                    }
-                    second-row := HorizontalLayout { height: 42px; spacing: 8px;
-                        Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "update-rollback";
-                            reveal(y, h) => { updates.reveal-row(second-row.y, h); }
-                            label: root.confirm-recovery ? "Confirmar restauração" : "Voltar à versão anterior";
-                            available: root.can-rollback; active: root.confirm-recovery; activated => { root.rollback(); } }
-                        Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "update-cancel";
-                            reveal(y, h) => { updates.reveal-row(second-row.y, h); }
-                            label: root.committing-transfer ? "Consolidando" : root.download-running && !root.can-cancel-transfer ? "Cancelando" : "Cancelar";
-                            available: root.can-cancel-transfer; activated => { root.cancel-transfer(); } }
-                    }
-                    Tag { text: root.recovery-message != "" ? "RECUPERAÇÃO" : "PASTA DO JOGO"; }
-                    Note { text: root.recovery-message == "" ? root.location-text
-                        : root.recovery-message + (root.can-rollback ? " Você pode voltar à versão anterior. Os saves transacionais conhecidos são copiados antes de trocar; preferências legadas do sistema e dados em nuvem ficam de fora." : " Não há versão anterior disponível para restaurar."); }
-                }
-            }
-            if root.page == 4: settings := ScrollView {
-                function reveal-row(row: length, size: length) {
-                    if row < -self.viewport-y { self.viewport-y = -row; }
-                    else if row + size > -self.viewport-y + self.height {
-                        self.viewport-y = max(min(0px, self.height - self.viewport-height), self.height - row - size);
-                    }
-                }
-                x: 21px; y: 13px; width: parent.width - 42px; height: parent.height - 26px;
-                VerticalLayout { spacing: 8px; padding-right: 8px;
-                    Tag { text: "ATUALIZAÇÕES E CONVITES"; }
-                    if root.preferences-status != "": Note { text: root.preferences-status; color: Colors.accent; }
-                    PadCheck { pad-focused: root.pad-focus == "settings-auto"; reveal(y, h) => { settings.reveal-row(y, h); } text: "Instalar atualizações automaticamente"; checked <=> root.auto-update; available: !root.busy; toggled => { root.preferences-changed(); } }
-                    PadCheck { pad-focused: root.pad-focus == "settings-beta"; reveal(y, h) => { settings.reveal-row(y, h); } text: "Incluir versões beta já publicadas"; checked <=> root.beta; available: !root.busy; toggled => { root.preferences-changed(); } }
-                    Note { text: "O launcher busca sua própria atualização ao abrir. O instalador só é baixado quando você pedir."; }
-                    Note { text: root.launcher-update-status; }
-                    if root.launcher-auto-available: Action {
-                        label: root.launcher-update-ready ? "Reiniciar e atualizar" : root.launcher-update-available ?
-                            "Baixar atualização do launcher" : "Buscar atualização do launcher";
-                        available: root.launcher-update-ready ? root.launcher-can-apply : root.launcher-can-check;
-                        pad-focused: root.pad-focus == "settings-launcher-update"; reveal(y, h) => { settings.reveal-row(y, h); }
-                        activated => {
-                            if root.launcher-update-ready { root.apply-launcher-update(); }
-                            else { root.check-launcher-update(); }
-                        }
-                    }
-                    if root.launcher-update-available && !root.launcher-auto-available: Action {
-                        label: "Abrir releases do launcher"; pad-focused: root.pad-focus == "settings-launcher-releases"; activated => { root.manage-action("launcher-releases"); }
-                    }
-                    if root.desktop-launcher-action != "": Action {
-                        label: root.confirm-desktop-removal ? "Confirmar remoção do launcher" : root.desktop-launcher-action;
-                        pad-focused: root.pad-focus == "settings-launcher-desktop"; reveal(y, h) => { settings.reveal-row(y, h); }
-                        activated => { root.toggle-desktop-launcher(); }
-                    }
-                    if root.desktop-launcher-status != "": Note { text: root.desktop-launcher-status; }
-                    Tag { text: "APARÊNCIA"; }
-                    PadCheck { pad-focused: root.pad-focus == "settings-motion"; reveal(y, h) => { settings.reveal-row(y, h); } text: "Reduzir animações do launcher"; checked <=> root.reduce-motion; toggled => { root.preferences-changed(); } }
-                    Tag { text: "DESEMPENHO"; }
-                    PadCheck { pad-focused: root.pad-focus == "settings-launcher-light"; reveal(y, h) => { settings.reveal-row(y, h); }
-                        text: "Modo leve do launcher · capa estática"; checked <=> root.launcher-light; toggled => { root.preferences-changed(); } }
-                    Note { text: "Reduz efeitos e verificações em segundo plano enquanto você joga."; }
-                    PadCheck { pad-focused: root.pad-focus == "settings-light"; reveal(y, h) => { settings.reveal-row(y, h); } text: "Modo leve · abrir numa janela de 960 × 540"; checked <=> root.low-profile; toggled => { root.preferences-changed(); } }
-                    Note { text: "Vale na próxima vez que o jogo abrir. Não altera seu save."; }
-                    Tag { text: "DOWNLOADS"; }
-                    PadCheck { pad-focused: root.pad-focus == "settings-background"; reveal(y, h) => { settings.reveal-row(y, h); } text: "Baixar atualizações enquanto jogo a versão instalada"; checked <=> root.background-downloads; available: !root.download-running && !root.restoring; toggled => { root.preferences-changed(); } }
-                    Note { text: "A nova versão só é aplicada depois que o jogo fecha."; }
-                    rate-row := HorizontalLayout { spacing: 8px; height: 42px;
-                        for rate[idx] in [0, 2048, 5120, 10240]: Action {
-                            horizontal-stretch: 1; label: idx == 0 ? "Sem limite" : idx == 1 ? "2 MiB/s" : idx == 2 ? "5 MiB/s" : "10 MiB/s";
-                            pad-focused: root.pad-focus == "settings-rate" && root.download-rate == rate;
-                            reveal(y, h) => { settings.reveal-row(rate-row.y, h); }
-                            active: root.download-rate == rate; available: !root.download-running && !root.restoring;
-                            activated => { root.download-rate = rate; root.preferences-changed(); }
-                        }
-                    }
-                    Tag { text: "PERFIL GRÁFICO DO JOGO"; }
-                    Note { text: root.quality-recommendation; }
-                    Note { text: "Vale para a próxima sessão em builds compatíveis. Não sobrescreve as preferências do jogo."; }
-                    if root.low-profile: Note { text: "O modo 960 × 540 está ativo. Escolher um perfil abaixo substitui esse ajuste."; }
-                    quality-row := HorizontalLayout { spacing: 7px; height: 42px;
-                        for name[idx] in ["Do jogo", "Leve", "Equilibrado", "Qualidade"]: Action {
-                            horizontal-stretch: 1; label: name; active: !root.low-profile && root.game-quality == idx;
-                            pad-focused: root.pad-focus == "quality-profile" && root.game-quality == idx;
-                            reveal(y, h) => { settings.reveal-row(quality-row.y, h); }
-                            activated => { root.game-quality = idx; root.low-profile = false; root.preferences-changed(); }
-                        }
-                    }
-                    Action {
-                        label: root.quality-compare ? "Fechar comparação" : "Comparar perfis";
-                        pad-focused: root.pad-focus == "quality-compare"; reveal(y, h) => { settings.reveal-row(y, h); }
-                        activated => { root.quality-compare = !root.quality-compare; if root.quality-compare { root.load-quality-previews(); } }
-                    }
-                    if root.quality-compare: VerticalLayout {
-                        spacing: 6px;
-                        Note { text: root.quality-previews-available ? "Mesma cena, três perfis." : "Sem capturas ainda. Numa build compatível, entre no Modo Foto (F6) e pressione F8 para capturar a mesma cena."; }
-                        if root.quality-previews-available: HorizontalLayout {
-                            spacing: 7px; height: 98px;
-                            Image { source: root.quality-preview-low; image-fit: contain; horizontal-stretch: 1; }
-                            Image { source: root.quality-preview-balanced; image-fit: contain; horizontal-stretch: 1; }
-                            Image { source: root.quality-preview-high; image-fit: contain; horizontal-stretch: 1; }
-                        }
-                        Note { text: "LEVE · render 70% · alcance base 135 m · sombras simples"; }
-                        Note { text: "EQUILIBRADO · render 85% · alcance base 200 m · sombras em 2 cascatas"; }
-                        Note { text: "QUALIDADE · render 100% · alcance base 420 m · sombras em 4 cascatas"; }
-                    }
-                    Tag { text: "PASTA E INTEGRIDADE"; }
-                    Note { text: root.location-text; color: Colors.text; }
-                    Note { text: root.trust-text; }
-                    Tag { text: "ARTE DA CIDADE"; }
-                    city-row := HorizontalLayout { spacing: 8px; height: 42px;
-                        for place[idx] in root.cities: Action { horizontal-stretch: 1; label: place; active: root.city == idx;
-                            pad-focused: root.pad-focus == "settings-city" && root.city == idx;
-                            reveal(y, h) => { settings.reveal-row(city-row.y, h); } activated => { root.city = idx; } }
-                    }
-                    Tag { text: "CAPAS OFICIAIS"; }
-                    Note { text: "Mude a capa sem alterar a cidade selecionada."; }
-                    HorizontalLayout { spacing: 6px; height: 42px;
-                        for title[idx] in ["Automática", "Santa Luz", "Calado", "Antutu"]: Action {
-                            horizontal-stretch: 1; label: title; active: root.cover-choice == idx;
-                            activated => { root.cover-choice = idx; root.preferences-changed(); }
-                        }
-                    }
-                    Tag { text: "ESTÚDIO DE TEMA"; }
-                    Note { text: "Cor de destaque dos títulos, seleção e progresso."; }
-                    HorizontalLayout { spacing: 6px; height: 42px;
-                        for title[idx] in ["Da cidade", "Azul", "Menta", "Lilás"]: Action {
-                            horizontal-stretch: 1; label: title; active: root.theme-accent == idx;
-                            activated => { root.theme-accent = idx; root.preferences-changed(); }
-                        }
-                    }
-                    PadCheck { text: "Contraste reforçado · painéis sólidos"; checked <=> root.theme-contrast;
-                        toggled => { root.preferences-changed(); } }
-                    Note { text: "Opacidade dos painéis. Texto e controles permanecem opacos."; }
-                    HorizontalLayout { spacing: 6px; height: 42px;
-                        for percent in [80, 85, 90, 95, 100]: Action {
-                            horizontal-stretch: 1; label: percent + "%"; available: !root.theme-contrast;
-                            active: (root.theme-opacity == 0 ? 100 : root.theme-opacity) == percent;
-                            activated => { root.theme-opacity = percent; root.preferences-changed(); }
-                        }
-                    }
-                    Tag { text: "SOM DO LAUNCHER"; }
-                    PadCheck { text: "Tocar vinheta curta ao abrir"; checked <=> root.startup-sound; toggled => { root.preferences-changed(); } }
-                    PadCheck { text: "Sons ao iniciar o jogo e concluir instalação"; checked <=> root.action-sounds;
-                        pad-focused: root.pad-focus == "settings-sounds"; reveal(y, h) => { settings.reveal-row(y, h); }
-                        toggled => { root.preferences-changed(); } }
-                    PadCheck { text: "Modo noturno · launcher silencioso"; checked <=> root.night-silence;
-                        pad-focused: root.pad-focus == "settings-quiet"; reveal(y, h) => { settings.reveal-row(y, h); }
-                        toggled => { root.preferences-changed(); } }
-                    Action { label: "Volume do launcher: " + root.sound-volume + "%";
-                        pad-focused: root.pad-focus == "settings-volume"; reveal(y, h) => { settings.reveal-row(y, h); }
-                        activated => { root.step-sound-volume(); } }
-                    Action { label: "Ouvir vinheta de abertura"; available: !root.night-silence && root.sound-volume > 0;
-                        activated => { root.preview-startup-sound(); } }
-                    Action { label: "Ouvir iniciar jogo"; available: !root.night-silence && root.sound-volume > 0;
-                        pad-focused: root.pad-focus == "settings-preview-game"; reveal(y, h) => { settings.reveal-row(y, h); }
-                        activated => { root.preview-action-sound(false); } }
-                    Action { label: "Ouvir instalação pronta"; available: !root.night-silence && root.sound-volume > 0;
-                        pad-focused: root.pad-focus == "settings-preview-install"; reveal(y, h) => { settings.reveal-row(y, h); }
-                        activated => { root.preview-action-sound(true); } }
-                    Tag { text: "ABAS FIXADAS  ·  " + root.pin-count + "/3"; }
-                    Note { text: "As abas fixadas ficam no topo. Use Subir para alterar a ordem."; }
-                    for title[idx] in root.tabs: HorizontalLayout {
-                        spacing: 6px; height: 42px;
-                        Action { horizontal-stretch: 2; label: (root.pinned-page(idx) ? "Desafixar " : "Fixar ") + title;
-                            available: root.pinned-page(idx) || root.pin-count < 3;
-                            active: root.pinned-page(idx); activated => { root.toggle-pin(idx); } }
-                        if root.pinned-page(idx): Action { horizontal-stretch: 1; width: 94px;
-                            label: "↑ Subir"; available: idx != root.nav-pin-1; activated => { root.promote-pin(idx); } }
-                    }
-                    AboutSlint { width: 275px; height: 78px; }
-                }
-            }
-            if root.page == 5: Rectangle {
-                width: 100%; height: 100%;
-                Tag { x: 21px; y: 15px; text: "NADA É ENVIADO AUTOMATICAMENTE"; }
-                TextEdit { x: 21px; y: 40px; width: parent.width - 42px; height: parent.height - 130px; text <=> root.report-draft; wrap: word-wrap; }
-                HorizontalLayout { x: 21px; y: parent.height - 76px; width: parent.width - 42px; height: 42px; spacing: 8px;
-                    Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "report-save"; label: "Salvar rascunho"; primary: true; activated => { root.save-report(); } }
-                    Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "report-open"; label: "Abrir no GitHub"; activated => { root.open-issues(); } }
-                    Action { horizontal-stretch: 1; pad-focused: root.pad-focus == "report-reset"; label: "Recriar rascunho"; activated => { root.generate-report(); } }
-                }
-                Text { x: 21px; y: parent.height - 25px; width: parent.width - 42px; text: root.report-status; color: Colors.muted; overflow: elide; font-size: 12px; }
-            }
         }
     }
 
+
     if root.launcher-mode == 0: Rectangle {
-        x: root.content-x; y: parent.height - 28px; width: parent.width - 2 * self.x; height: 20px;
-        Action { x: 0px; y: -4px; width: 110px; height: 27px;
-            label: "Miniplayer"; pad-focused: root.pad-focus == "mode-mini"; activated => { root.set-mode(1); } }
-        Action { x: 118px; y: -4px; width: 110px; height: 27px;
-            label: "Modo sofá"; pad-focused: root.pad-focus == "mode-couch"; activated => { root.set-mode(2); } }
-        Tag { x: 236px; width: parent.width - 236px; horizontal-alignment: right; color: Colors.muted;
-            text: root.platform-label + " x64  ·  " + root.launcher-version +
-                (root.controller-hint == "" ? "" : "  ·  " + root.controller-hint); }
+        x: root.content-x; y: parent.height - root.bottom-space;
+        width: parent.width - 2 * self.x; height: root.bottom-space;
+        Action {
+            x: 0px; y: (parent.height - self.height) / 2; width: 119px; height: 36px; flat: true;
+            icon: @image-url("../assets/coast-mini.svg"); label: "Miniplayer";
+            pad-focused: root.pad-focus == "mode-mini"; activated => { root.set-mode(1); }
+        }
+        Action {
+            x: 124px; y: (parent.height - self.height) / 2; width: 123px; height: 36px; flat: true;
+            icon: @image-url("../assets/coast-pad.svg"); label: "Modo sofá";
+            pad-focused: root.pad-focus == "mode-couch"; activated => { root.set-mode(2); }
+        }
+        Text {
+            x: 257px; width: parent.width - self.x; y: 2px; height: parent.height - 4px;
+            horizontal-alignment: right; vertical-alignment: center; font-size: 12px;
+            wrap: word-wrap; overflow: elide; color: Colors.muted;
+            text: (root.controller-hint != "" ? root.controller-hint + (root.compact ? "" : "     /     ") : "") +
+                (root.compact && root.controller-hint != "" ? "" : root.platform-label + " x64" + (root.launcher-version == "" ? "" : "    ·    " + root.launcher-version));
+        }
     }
+
+    // Mini keeps the same installation, alternate-play and cancellation gates.
     if root.launcher-mode == 1: Rectangle {
         width: 100%; height: 100%; clip: true;
-        private property <bool> couch: root.launcher-mode == 2;
-        CityArt { city: root.art-city; width: 100%; height: 100%; }
-        Rectangle { width: 100%; height: 100%;
-            background: Colors.light-mode ? #0a1320b3
-                : @linear-gradient(180deg, #0b1525bd 0%, #0d172975 24%, #0c1523e0 60%, #0a111e 100%); }
-        Rectangle { x: 0px; y: 0px; width: 100%; height: 100%; background: Colors.high-contrast ? #08101b91 : transparent; }
+        private property <length> margin: clamp(self.width * 0.045, 16px, 30px);
+        Backdrop { width: 100%; height: 100%; city: root.art-city; revealing: root.revealing; }
+        Rectangle { background: @linear-gradient(180deg, #07161e30 0%, #07161ebb 40%, #07161e 100%); }
+        Wordmark {
+            x: parent.margin - 2px; y: 13px; width: min(170px, parent.height * 0.39); height: self.width * 0.4375;
+        }
         Action {
-            x: parent.width - (parent.couch ? 245px : 140px); y: parent.couch ? 32px : 12px;
-            width: parent.couch ? 211px : 128px; height: parent.couch ? 53px : 38px;
-            label: parent.couch ? "Voltar ao launcher" : "Modo normal"; prominent: parent.couch;
+            x: parent.width - parent.margin - self.width; y: 15px; width: 144px; height: 37px;
+            label: "Modo normal"; icon: @image-url("../assets/coast-screen.svg");
             pad-focused: root.pad-focus == "mode-exit"; activated => { root.set-mode(0); }
         }
-        Image { x: parent.couch ? 44px : 16px; y: parent.couch ? 36px : 15px;
-            width: parent.couch ? 57px : 38px; height: self.width;
-            source: @image-url("../assets/coast-badge.svg"); }
-        Tag { x: parent.couch ? 119px : 65px; y: parent.couch ? 52px : 22px;
-            width: parent.width - (parent.couch ? 394px : 224px);
-            text: parent.couch ? "MODO SOFÁ  /  COSTA LIVRE 2" : "COSTA LIVRE 2"; color: #f0f5ff;
-            font-size: parent.couch ? 18px : 12px; }
-        Name { x: parent.couch ? 46px : 16px; y: parent.couch ? parent.height * 0.22 : 64px;
-            width: parent.width - 2 * self.x;
-            text: parent.couch ? "Costa Livre 2" : root.status-text;
-            font-size: parent.couch ? clamp(parent.width / 16, 48px, 100px) : 22px; }
-        Note { x: parent.couch ? 50px : 16px; y: parent.couch ? parent.height * 0.43 : 101px; width: parent.width - 2 * self.x;
-            text: parent.couch ? root.status-text : root.version-text + "  ·  " + root.available-text;
-            font-size: parent.couch ? 26px : 14px; color: Colors.text;
-            height: parent.couch ? 72px : 44px; overflow: elide; }
-        if root.download-running || root.progress > 0: Etapas { stage: root.transfer-stage;
-            x: parent.couch ? 50px : 16px; y: parent.couch ? parent.height - 186px : parent.height - 132px;
-            width: parent.width - 2 * self.x; height: parent.couch ? 10px : 6px; amount: root.progress; }
-        HorizontalLayout { x: parent.couch ? 50px : 16px; y: parent.height - (parent.couch ? 151px : 112px);
-            width: parent.width - 2 * self.x; height: parent.couch ? 72px : 55px; spacing: 8px;
-            Action { horizontal-stretch: 2; height: 100%; prominent: true; primary: true;
+        Note {
+            x: parent.margin; y: parent.height * 0.255; width: parent.width - 2 * self.x; height: parent.height * 0.176;
+            text: root.status-text; color: Colors.text; font-weight: 700; overflow: elide;
+            font-size: clamp(parent.height * 0.061, 17px, 23px);
+        }
+        Text {
+            x: parent.margin; y: parent.height * 0.44; width: parent.width - 2 * self.x;
+            text: root.transferring ? root.phase-title + "     " + root.pct : root.version-text + "    /    " + root.available-text;
+            font-weight: 600; font-size: 13px; color: Colors.text; overflow: elide;
+        }
+        if root.transferring || root.progress > 0: Etapas {
+            x: parent.margin; y: parent.height * 0.535; width: parent.width - 2 * self.x;
+            height: 6px; stage: root.transfer-stage; amount: root.progress;
+        }
+        HorizontalLayout {
+            x: parent.margin; y: parent.height - self.height - 57px; width: parent.width - self.x * 2;
+            height: clamp(parent.height * 0.18, 47px, 65px); spacing: 7px;
+            Action {
+                horizontal-stretch: root.alternate-play ? 12 : 16; height: 100%; prominent: true; primary: true;
                 pad-focused: root.pad-focus == "play"; label: root.action-text;
-                available: root.action-enabled; activated => { root.primary(); } }
-            if root.can-play-installed && root.action-text != "Jogar": Action {
-                horizontal-stretch: 1; height: 100%; prominent: root.launcher-mode == 2;
+                size: self.width < 166px || !root.action-enabled ? 13px : 18px;
+                available: root.action-enabled; activated => { root.primary(); }
+            }
+            if root.alternate-play: Action {
+                horizontal-stretch: 11; height: 100%; size: 12px;
                 pad-focused: root.pad-focus == "play-installed"; label: "Jogar instalada";
-                activated => { root.play-installed(); } }
-            Action { horizontal-stretch: 1; height: 100%; prominent: root.launcher-mode == 2;
-                pad-focused: root.pad-focus == (root.launch-diagnostic != "" && !root.can-cancel-transfer ? "launch-diagnosis" : "mode-updates");
-                label: root.can-cancel-transfer ? "Cancelar download" : root.launch-diagnostic != "" ? "Diagnóstico" : "Atualizações";
+                activated => { root.play-installed(); }
+            }
+            Action {
+                horizontal-stretch: 12; height: 100%; destructive: root.can-cancel-transfer;
+                pad-focused: root.pad-focus == (root.can-cancel-transfer ? "couch-cancel" : root.launch-diagnostic != "" ? "launch-diagnosis" : "mode-updates");
+                label: root.can-cancel-transfer ? "Cancelar" : root.launch-diagnostic != "" ? "Diagnóstico" : "Atualizações";
                 activated => {
                     if root.can-cancel-transfer { root.cancel-transfer(); }
                     else { root.set-page-with-mode(root.launch-diagnostic != "" ? 6 : 3); }
-                } }
-        }
-        Tag { x: parent.couch ? 50px : 16px; y: parent.height - (parent.couch ? 49px : 34px);
-            width: parent.width - 2 * self.x; color: Colors.muted; font-size: parent.couch ? 16px : 11px;
-            text: parent.couch && root.controller-hint != "" ? root.controller-hint
-                : root.version-text + "   ·   " + root.platform-label; }
-    }
-    if root.launcher-mode == 2: Rectangle {
-        width: 100%; height: 100%; clip: true;
-        private property <length> gutter: clamp(parent.width * 0.055, 26px, 106px);
-        private property <length> shelf: clamp(parent.width * 0.27, 191px, 397px);
-        private property <length> bar: clamp(parent.height * 0.085, 47px, 78px);
-        private property <length> action-height: clamp(parent.height * 0.088, 46px, 82px);
-        Tag { x: parent.gutter; y: 26px; width: parent.width - 2 * self.x - 170px;
-            text: "COSTA LIVRE 2     /     MODO SOFÁ"; font-size: clamp(parent.width * 0.018, 14px, 23px); }
-        Action { x: parent.width - parent.gutter - 165px; y: 14px; width: 165px; height: 44px;
-            label: "Voltar ao launcher"; pad-focused: root.pad-focus == "mode-exit"; activated => { root.set-mode(0); } }
-        Rectangle { x: parent.gutter; y: 65px; width: parent.width - 2 * self.x; height: 1px; background: Colors.border; }
-        Rectangle {
-            x: parent.gutter; y: 76px; width: parent.width - 2 * self.x - parent.shelf - 16px;
-            height: parent.height - self.y - parent.bar - 15px; clip: true;
-            if !Colors.high-contrast: Image {
-                x: 2px; y: parent.height * 0.45; width: parent.width - 3px; height: parent.height * 0.51;
-                source: @image-url("../assets/costa-horizonte.svg"); image-fit: contain;
-                opacity: root.revealing && Colors.animate-ui ? 0.24 : 0.93;
-                animate opacity { duration: !Colors.animate-ui || root.revealing ? 0ms : 640ms; easing: ease-out; }
+                }
             }
-            Name {
-                x: 0px; y: parent.height * 0.16 + (root.revealing && Colors.animate-ui ? 14px : 0px);
-                width: 100%; height: min(132px, parent.height * 0.32);
-                opacity: root.revealing && Colors.animate-ui ? 0.32 : 1;
-                animate y { duration: !Colors.animate-ui || root.revealing ? 0ms : 390ms; easing: ease-out; }
-                animate opacity { duration: !Colors.animate-ui || root.revealing ? 0ms : 350ms; easing: ease-out; }
-                text: "Costa Livre 2"; font-weight: 740;
-                font-size: clamp(parent.width * 0.104, 30px, 86px); vertical-alignment: center;
-            }
-            Tag { x: 1px; y: parent.height * 0.47; width: parent.width - 2px;
-                text: root.version-text; font-size: clamp(parent.width * 0.025, 13px, 21px);
-                color: Colors.muted; }
-            Action { x: 0px; y: parent.height * 0.57; width: min(270px, parent.width); height: clamp(parent.height * 0.16, 44px, 76px);
-                label: root.action-text; primary: true; prominent: true; available: root.action-enabled;
-                pad-focused: root.pad-focus == "play"; activated => { root.primary(); } }
-            if root.can-play-installed && root.action-text != "Jogar": Action {
-                x: 0px; y: parent.height * 0.78; width: min(270px, parent.width); height: 43px;
-                label: "Jogar instalada"; pad-focused: root.pad-focus == "play-installed"; activated => { root.play-installed(); } }
         }
-        Rectangle {
-            x: parent.width - parent.gutter - parent.shelf; y: 88px; width: parent.shelf; height: parent.height - self.y - parent.bar - 17px;
-            Rectangle { x: 0px; y: 0px; width: 1px; height: 100%; background: Colors.border; }
-            Name { x: 17px; y: 2px; width: parent.width - 18px; text: "Atualizações"; font-size: clamp(parent.width * 0.088, 18px, 28px); }
-            Text { x: 17px; y: 44px; width: parent.width - 18px; height: 52px; text: root.status-text;
-                color: Colors.text; font-size: clamp(parent.width * 0.058, 14px, 20px); wrap: word-wrap; overflow: elide; }
-            Etapas { x: 17px; y: 101px; width: parent.width - 18px; height: 7px; stage: root.transfer-stage;
-                amount: root.download-running || root.committing-transfer ? root.progress : 0; }
-            Text { x: 17px; y: 121px; width: parent.width - 18px; height: 40px; text: root.transfer-stage > 0 ? root.phase-title : root.launcher-update-status;
-                color: Colors.muted; font-size: clamp(parent.width * 0.049, 12px, 17px); wrap: word-wrap; overflow: elide; }
-            Action { x: 17px; y: 168px; width: parent.width - 18px; height: 46px;
-                label: root.can-cancel-transfer ? "Cancelar download" : root.launch-diagnostic != "" ? "Diagnóstico" : "Central de atualizações";
-                pad-focused: root.pad-focus == (root.can-cancel-transfer ? "couch-cancel" : root.launch-diagnostic != "" ? "launch-diagnosis" : "mode-updates");
-                activated => { if root.can-cancel-transfer { root.cancel-transfer(); } else { root.set-page-with-mode(root.launch-diagnostic != "" ? 6 : 3); } } }
-            Action { x: 17px; y: 221px; width: parent.width - 18px; height: 46px;
-                label: root.manage-installed ? "Gerenciar instalação" : "Pasta da biblioteca";
-                pad-focused: root.pad-focus == "manage"; activated => { root.open-manage(); } }
-            Action { x: 17px; y: 274px; width: parent.width - 18px; height: 44px;
-                label: root.launcher-update-available ? "Atualizar launcher" : "Opções";
-                pad-focused: root.pad-focus == "couch-options"; activated => { root.set-page-with-mode(4); } }
-        }
-        Rectangle {
-            x: parent.gutter; y: parent.height - parent.bar;
-            width: parent.width - 2 * self.x; height: parent.bar;
-            Rectangle { width: 100%; height: 1px; background: Colors.border; }
-            HorizontalLayout {
-                x: 0px; y: 7px; width: min(parent.width, 480px); height: 35px; spacing: 7px;
-                Action { height: 35px; label: "↑   Anterior"; activated => { root.pad-command(1); } }
-                Action { height: 35px; label: "↓   Próximo"; activated => { root.pad-command(2); } }
-                Action { height: 35px; label: root.pad-confirm-glyph + "   Confirmar"; active: true; activated => { root.pad-command(3); } }
-                Action { height: 35px; label: root.pad-back-glyph + "   Voltar"; activated => { root.pad-command(4); } }
-            }
+        Tag {
+            x: parent.margin; y: parent.height - 35px; width: parent.width - 2 * self.x; color: Colors.muted; letter-spacing: 0.35px;
+            text: root.platform-label + " x64     /     " + (root.offline ? "Offline" : root.city-label);
         }
     }
 
-    // The detail behind a toast remains interactable. Long diagnostic text belongs in the status area.
-    if !root.install-open && !root.manage-open: Panel {
-        x: parent.width - self.width - 19px; y: parent.height - self.height - 48px + (self.opacity < 0.5 ? 7px : 0px);
-        width: min(390px, parent.width - 38px); height: 55px;
+    // Use the available TV safe area instead of forcing a desktop aspect ratio.
+    if root.launcher-mode == 2: tv := Rectangle {
+        width: 100%; height: 100%; clip: true;
+        private property <length> margin: clamp(self.width * 0.049, 22px, 96px);
+        private property <length> shelf: clamp(self.width * 0.31, 220px, 480px);
+        private property <length> bar: clamp(self.height * 0.111, 58px, 108px);
+        private property <length> first: clamp(self.height * 0.117, 68px, 130px);
+        private property <length> side: clamp(self.width * 0.017, 14px, 28px);
+        private property <length> step: clamp(self.height * 0.084, 43px, 74px);
+        private property <length> font: min(clamp(self.width * 0.016, 13px, 21px), clamp(self.height * 0.026, 13px, 21px));
+        Backdrop { width: 100%; height: 100%; city: root.art-city; revealing: root.revealing; }
+        Rectangle {
+            width: 100%; height: 100%;
+            background: @linear-gradient(180deg, #02151ac7 0%, #08162000 25%, #04192802 70%, #031620e5 100%);
+        }
+        Image {
+            x: tv.margin; y: (tv.first - self.height) / 2; width: tv.font * 1.75; height: self.width;
+            source: @image-url("../assets/coast-pad.svg"); colorize: Colors.text;
+        }
+        Tag {
+            x: tv.margin + tv.font * 2.35; y: 0px; width: parent.width - tv.margin - self.x - exit.width - 10px;
+            height: tv.first; vertical-alignment: center; color: Colors.text;
+            text: "MODO SOFÁ" + (root.compact ? "" : "      /      " + root.city-label); font-size: tv.font;
+        }
+        exit := Action {
+            x: parent.width - tv.margin - self.width; y: (tv.first - self.height) / 2;
+            width: clamp(tv.width * 0.198, 165px, 305px); height: tv.step * 0.8; size: tv.font;
+            label: "Voltar ao launcher"; pad-focused: root.pad-focus == "mode-exit"; activated => { root.set-mode(0); }
+        }
+        Rectangle {
+            x: tv.margin; y: tv.first; width: tv.width - 2 * tv.margin - tv.shelf - 24px;
+            height: tv.height - self.y - tv.bar - tv.side;
+            Wordmark {
+                x: 0px; y: game-version.y - self.height - tv.side + (root.revealing && Colors.animate-ui ? 9px : 0px);
+                width: min(parent.width, parent.height * 0.82, tv.width * 0.405); height: self.width * 0.4375;
+                animate y { duration: !Colors.animate-ui || root.revealing ? 0ms : 350ms; easing: ease-out; }
+            }
+            game-version := Tag {
+                x: 2px; y: play.y - tv.font * 2.7; width: parent.width - 2px;
+                text: root.version-text; font-size: tv.font; color: Colors.text;
+            }
+            play := Action {
+                x: 0px; y: parent.height - self.height - (root.alternate-play ? tv.step + 12px : tv.side);
+                width: min(parent.width, tv.width * 0.28 + 30px); height: tv.step * 1.22;
+                label: root.action-text; primary: true; prominent: true; available: root.action-enabled;
+                size: root.action-enabled ? tv.font * 1.35 : tv.font; icon-size: tv.font * 1.5;
+                icon: root.action-text == "Jogar" ? @image-url("../assets/coast-play.svg") : @image-url("../assets/coast-update.svg");
+                pad-focused: root.pad-focus == "play"; activated => { root.primary(); }
+            }
+            if root.alternate-play: Action {
+                x: 0px; y: parent.height - self.height; width: play.width; height: tv.step; size: tv.font;
+                label: "Jogar instalada"; pad-focused: root.pad-focus == "play-installed"; activated => { root.play-installed(); }
+            }
+        }
+        Panel {
+            x: tv.width - tv.margin - tv.shelf; y: tv.first; width: tv.shelf; height: tv.height - self.y - tv.bar - tv.side;
+            background: Colors.high-contrast ? Colors.surface : #081f2af4;
+            Tag { x: tv.side; y: tv.side; width: parent.width - 2 * self.x;
+                text: root.transferring ? "TRANSFERÊNCIA    " + root.pct : root.offline ? "MODO OFFLINE" : "BIBLIOTECA";
+                font-size: tv.font * 0.86; }
+            Text {
+                x: tv.side; y: tv.side + tv.font * 1.95; width: parent.width - self.x * 2;
+                height: detail.y - self.y - 24px; text: root.status-text;
+                color: Colors.text; font-size: tv.font * 1.24; font-weight: 700; wrap: word-wrap; overflow: elide;
+            }
+            if root.transferring: Etapas { x: tv.side; y: detail.y - 18px; width: parent.width - 2 * self.x;
+                stage: root.transfer-stage; amount: root.progress; }
+            detail := Note {
+                x: tv.side; y: stack.y - self.height - tv.font;
+                width: parent.width - 2 * self.x; height: tv.font * 3.3;
+                text: root.transfer-stage > 0 ? root.phase-title : root.launcher-update-status;
+                font-size: tv.font; overflow: elide;
+            }
+            stack := VerticalLayout {
+                x: tv.side; y: parent.height - self.height - tv.side; width: parent.width - 2 * self.x;
+                height: tv.step * 3 + 18px; spacing: 9px;
+                Action {
+                    height: tv.step; size: tv.font; destructive: root.can-cancel-transfer;
+                    label: root.can-cancel-transfer ? "Cancelar download" : root.launch-diagnostic != "" ? "Diagnóstico" : "Atualizações";
+                    pad-focused: root.pad-focus == (root.can-cancel-transfer ? "couch-cancel" : root.launch-diagnostic != "" ? "launch-diagnosis" : "mode-updates");
+                    activated => { if root.can-cancel-transfer { root.cancel-transfer(); } else { root.set-page-with-mode(root.launch-diagnostic != "" ? 6 : 3); } }
+                }
+                Action {
+                    height: tv.step; size: tv.font;
+                    label: root.manage-installed ? "Gerenciar instalação" : "Pasta da biblioteca";
+                    pad-focused: root.pad-focus == "manage"; activated => { root.open-manage(); }
+                }
+                Action {
+                    height: tv.step; size: tv.font;
+                    label: root.launcher-update-available ? "Atualizar launcher" : "Opções";
+                    pad-focused: root.pad-focus == "couch-options"; activated => { root.settings-group = 0; root.set-page-with-mode(4); }
+                }
+            }
+        }
+        HorizontalLayout {
+            x: tv.margin; y: tv.height - tv.bar + (tv.bar - self.height) / 2;
+            width: tv.width - 2 * self.x; height: min(61px, tv.bar - 16px); spacing: 9px;
+            Action { horizontal-stretch: 1; height: 100%; size: tv.font; label: "↑    Anterior"; activated => { root.pad-command(1); } }
+            Action { horizontal-stretch: 1; height: 100%; size: tv.font; label: "↓    Próximo"; activated => { root.pad-command(2); } }
+            Action { horizontal-stretch: 1; height: 100%; size: tv.font; label: root.pad-confirm-glyph + "    Confirmar"; active: true; activated => { root.pad-command(3); } }
+            Action { horizontal-stretch: 1; height: 100%; size: tv.font; label: root.pad-back-glyph + "    Voltar"; activated => { root.pad-command(4); } }
+        }
+    }
+
+    // Non-blocking notices stay clear of the play/confirm buttons and modal content.
+    if !root.install-open && !root.manage-open && !root.pc-check-open && !root.runtime-guide-open: Panel {
+        width: min(420px, parent.width - root.content-x * 2);
+        height: root.launcher-mode == 1 ? 44px : 53px;
+        x: parent.width - self.width - root.content-x;
+        y: (root.launcher-mode == 1 ? 71px : root.launcher-mode == 2 ? parent.height * 0.137 :
+            root.content-top + 8px) + (self.opacity < 0.5 ? 5px : 0px);
         opacity: root.visible-toast == "" ? 0 : 1;
         visible: self.opacity > 0;
-        animate opacity { duration: !Colors.animate-ui ? 0ms : 190ms; easing: ease-out; }
-        animate y { duration: !Colors.animate-ui ? 0ms : 170ms; easing: ease-out; }
+        animate opacity { duration: !Colors.animate-ui ? 0ms : 170ms; easing: ease-out; }
+        animate y { duration: !Colors.animate-ui ? 0ms : 145ms; easing: ease-out; }
         background: Colors.surface;
-        Rectangle { x: 12px; y: 23px; width: 7px; height: 7px; border-radius: 4px;
-            background: root.toast-warning ? #f1ae81 : Colors.accent; }
-        Text { x: 28px; y: 6px; width: parent.width - 38px; height: parent.height - 12px;
+        border-color: root.toast-warning ? Colors.sunset : Colors.accent;
+        Rectangle { x: 15px; y: (parent.height - self.height) / 2; width: 7px; height: 7px;
+            border-radius: 4px; background: root.toast-warning ? Colors.sunset : Colors.accent; }
+        Text {
+            x: 34px; y: 4px; width: parent.width - self.x - 12px; height: parent.height - 8px;
             text: root.visible-toast; color: Colors.text; font-weight: 650; font-size: 13px;
-            wrap: word-wrap; overflow: elide; vertical-alignment: center; }
+            wrap: word-wrap; overflow: elide; vertical-alignment: center;
+        }
     }
+
     if root.install-open: Rectangle {
-        width: 100%; height: 100%; background: #030a13bb;
+        width: 100%; height: 100%; background: #031118d4;
         TouchArea { clicked => { root.install-open = false; } }
-        Panel {
+        install := Panel {
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            width: min(parent.width - 28px, root.launcher-mode == 2 ? 660px : 566px);
-            height: min(parent.height - 12px, 370px); background: Colors.surface;
+            width: min(parent.width - 28px, root.launcher-mode == 2 ? 710px : 590px);
+            height: min(parent.height - 16px, root.launcher-mode == 2 ? 470px : 409px);
+            background: Colors.surface;
+            private property <bool> tight: self.height < 355px;
+            private property <length> pad: self.tight ? 13px : 20px;
             TouchArea { }
             FocusScope {
                 init => { self.focus(); }
                 capture-key-pressed(event) => {
+                    if event.text == Key.PageDown || event.text == Key.PageUp {
+                        details.viewport-y = clamp(details.viewport-y + (event.text == Key.PageDown ? -65px : 65px),
+                            min(0px, details.height - details.viewport-height), 0px);
+                        return accept;
+                    }
                     if event.text == Key.Escape { root.install-open = false; return accept; }
                     if event.text == Key.UpArrow || (event.text == Key.Tab && event.modifiers.shift) {
                         root.pad-command(1); return accept;
@@ -1187,66 +1283,80 @@ export component Launcher inherits Window {
                     if event.text == Key.Return || event.text == " " { root.pad-command(3); return accept; }
                     return reject;
                 }
-                Tag { x: 21px; y: 14px; width: parent.width - 42px; text: "COSTA LIVRE 2   /   BIBLIOTECA"; }
-                Name { x: 20px; y: 32px; width: parent.width - 40px; height: 37px;
-                    font-size: 24px; vertical-alignment: center; text: root.install-verb + " Costa Livre 2"; }
-                Tag { x: 21px; y: 76px; width: parent.width - 42px; text: "PASTA DE DESTINO"; }
-                Rectangle {
-                    x: 20px; y: 93px; width: parent.width - 40px; height: parent.height < 300px ? 31px : 44px; border-radius: 7px;
-                    background: Colors.inset; border-width: 1px; border-color: Colors.border;
-                    Text { x: 10px; y: 0px; width: parent.width - 20px; height: 100%;
-                        text: root.install-folder; font-size: 14px; color: Colors.text;
-                        vertical-alignment: center; overflow: elide;
-                        accessible-role: text; accessible-label: root.install-folder;
+                Marque { x: install.pad; y: install.tight ? 10px : 17px;
+                    width: install.tight ? 34px : 48px; height: self.width; }
+                Name {
+                    x: install.pad + (install.tight ? 46px : 64px); y: install.tight ? 7px : 15px;
+                    width: parent.width - self.x - install.pad; height: install.tight ? 26px : 36px;
+                    font-size: install.tight ? 16px : 22px; text: root.install-verb + " Costa Livre 2";
+                }
+                Text {
+                    x: install.pad + (install.tight ? 46px : 64px); y: install.tight ? 32px : 51px;
+                    width: parent.width - self.x - install.pad; text: "Versão " + root.install-tag + "    /    " + root.install-size;
+                    color: Colors.muted; font-size: install.tight ? 12px : 14px; overflow: elide;
+                }
+                Rule { x: install.pad; y: install.tight ? 54px : 81px; width: parent.width - 2 * self.x; }
+                details := PageScroll {
+                    x: install.pad; y: install.tight ? 57px : 92px; width: parent.width - self.x * 2;
+                    height: shortcut.y - self.y - (install.tight ? 6px : 12px);
+                    modal: true; scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        alignment: start; spacing: install.tight ? 4px : 8px; padding-right: 7px;
+                        if root.install-space-warning != "": Note {
+                            color: Colors.warning; text: root.install-space-warning; font-weight: 650;
+                            font-size: install.tight ? 12px : 14px;
+                        }
+                        Tag { text: "PASTA DE DESTINO"; }
+                        Note {
+                            text: root.install-folder; font-size: install.tight ? 12px : 15px;
+                            wrap: char-wrap; color: Colors.text;
+                            accessible-role: text; accessible-label: root.install-folder;
+                        }
+                        Note {
+                            text: root.install-space-text; color: Colors.muted; font-size: install.tight ? 12px : 14px;
+                        }
                     }
                 }
-                Note { x: 21px; y: parent.height < 300px ? 125px : 145px; width: parent.width - 42px; height: parent.height < 300px ? 18px : 28px;
-                    text: "Versão " + root.install-tag + "   ·   Download: " + root.install-size;
-                    overflow: elide; color: Colors.text; }
-                Note {
-                    x: 21px; y: parent.height < 300px ? 145px : 178px; width: parent.width - 42px;
-                    height: parent.height < 300px ? 45px : 43px;
-                    font-size: parent.height < 300px ? 11px : 13px;
-                    text: parent.height < 300px && root.install-space-warning != ""
-                        ? root.install-space-text + "\n" + root.install-space-warning : root.install-space-text;
+                shortcut := PadCheck {
+                    x: install.pad; y: buttons.y - self.height - (install.tight ? 7px : 15px);
+                    width: parent.width - 2 * self.x; height: install.tight ? 34px : 43px;
+                    modal: true;
+                    text: "Criar atalho do launcher na área de trabalho";
+                    checked <=> root.install-shortcut; pad-focused: root.pad-focus == "install-shortcut";
+                    size: install.tight ? 12px : 14px;
                 }
-                if parent.height > 299px && root.install-space-warning != "": Note {
-                    x: 21px; y: 222px; width: parent.width - 42px; height: 33px;
-                    color: Colors.accent; text: root.install-space-warning;
-                }
-                Rectangle {
-                    x: 20px; y: parent.height - (parent.height < 300px ? 87px : 105px);
-                    width: parent.width - 40px; height: parent.height < 300px ? 28px : 43px;
-                    border-radius: 7px; background: Colors.inset;
-                    Image { x: 8px; y: (parent.height - self.height) / 2; width: 24px; height: 24px; source: @image-url("../assets/costa-livre-2.png"); }
-                    Action { x: 42px; width: parent.width - 48px; height: parent.height; modal: true;
-                        label: (root.install-shortcut ? "✓  " : "") + "Criar atalho: Costa Livre 2 Launcher";
-                        active: root.install-shortcut; pad-focused: root.pad-focus == "install-shortcut";
-                        activated => { root.install-shortcut = !root.install-shortcut; } }
-                }
-                HorizontalLayout {
-                    x: parent.width * 0.34; y: parent.height - 51px; width: parent.width - self.x - 21px; height: 38px; spacing: 9px;
-                    Action { modal: true; label: "Cancelar"; height: 38px;
+                buttons := HorizontalLayout {
+                    x: install.pad; y: parent.height - self.height - install.pad; width: parent.width - 2 * self.x;
+                    height: install.tight ? 37px : 49px; spacing: 10px;
+                    Action { modal: true; label: "Cancelar"; height: 100%; horizontal-stretch: 1;
                         pad-focused: root.pad-focus == "install-back"; activated => { root.install-open = false; } }
-                    Action { modal: true; primary: true; label: root.install-verb; height: 38px;
-                        available: root.install-can-confirm; pad-focused: root.pad-focus == "install-confirm"; activated => { root.install-confirmed(); } }
+                    Action { modal: true; primary: true; label: root.install-verb; height: 100%; horizontal-stretch: 1;
+                        available: root.install-can-confirm; pad-focused: root.pad-focus == "install-confirm";
+                        activated => { root.install-confirmed(); } }
                 }
             }
         }
     }
 
     if root.manage-open: Rectangle {
-        width: 100%; height: 100%; background: #030a13b8;
+        width: 100%; height: 100%; background: #031118d4;
         TouchArea { clicked => { if !root.manage-confirm { root.manage-open = false; } } }
-        Panel {
+        manage := Panel {
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            width: min(parent.width - 32px, root.launcher-mode == 2 ? 650px : 532px);
-            height: root.manage-confirm ? 265px : min(parent.height - 26px, 396px);
+            width: min(parent.width - 28px, root.launcher-mode == 2 ? 680px : 570px);
+            height: min(parent.height - 16px, root.manage-confirm ? 280px : 396px);
             background: Colors.surface;
+            private property <bool> tight: root.height < 425px;
+            private property <length> pad: self.tight ? 13px : 20px;
             TouchArea {} // No click-through, including the surface between controls.
             FocusScope {
                 init => { self.focus(); }
                 capture-key-pressed(event) => {
+                    if event.text == Key.PageDown || event.text == Key.PageUp {
+                        library.viewport-y = clamp(library.viewport-y + (event.text == Key.PageDown ? -54px : 54px),
+                            min(0px, library.height - library.viewport-height), 0px);
+                        return accept;
+                    }
                     if event.text == Key.Escape { root.close-manage(); return accept; }
                     if event.text == Key.UpArrow || (event.text == Key.Tab && event.modifiers.shift) {
                         root.pad-command(1); return accept;
@@ -1261,101 +1371,121 @@ export component Launcher inherits Window {
                 }
                 private property <bool> confirming: root.manage-confirm;
                 changed confirming => { self.focus(); }
+                Tag { x: manage.pad; y: manage.pad; width: parent.width - self.x * 2;
+                    text: root.manage-confirm ? "REMOÇÃO   /   CONFIRMAÇÃO" : "BIBLIOTECA   /   COSTA LIVRE 2";
+                    color: root.manage-confirm ? Colors.warning : Colors.accent; }
                 Name {
-                    x: 20px; y: 18px; width: parent.width - 47px; height: 33px;
+                    x: manage.pad; y: manage.pad + 21px; width: parent.width - 2 * self.x;
                     text: root.manage-confirm ? "Desinstalar Costa Livre 2?" : "Gerenciar instalação";
-                    font-size: root.launcher-mode == 2 ? 25px : 22px;
+                    font-size: manage.tight ? 19px : root.launcher-mode == 2 ? 26px : 23px;
                 }
-                if root.manage-confirm: Note {
-                    x: 20px; y: 61px; height: 90px; width: parent.width - 40px;
-                    text: "Só as versões do jogo instaladas pelo launcher serão removidas. Seus saves, backups e configurações ficam no computador.";
-                    font-size: root.launcher-mode == 2 ? 20px : 16px;
-                }
-                if !root.manage-confirm: Note {
-                    x: 20px; y: 57px; height: 49px; width: parent.width - 40px;
-                    text: root.manage-location; overflow: elide; }
-                if !root.manage-confirm: Text {
-                    x: 20px; y: 106px; height: min(57px, parent.height - 210px); width: parent.width - 40px;
-                    text: root.maintenance-status; color: Colors.muted; font-size: 13px;
-                    wrap: word-wrap; overflow: elide;
+                library := PageScroll {
+                    x: manage.pad; y: manage.tight ? 63px : 89px; width: parent.width - 2 * self.x;
+                    height: parent.height - self.y - (root.manage-confirm ? 91px : manage.tight ? 148px : 170px);
+                    modal: true; scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                    VerticalLayout {
+                        alignment: start; spacing: 10px; padding-right: 8px;
+                        if root.manage-confirm: Note {
+                            text: "Só as versões do jogo instaladas pelo launcher serão removidas. Seus saves, backups e configurações ficam no computador.";
+                            color: Colors.text; font-size: root.launcher-mode == 2 ? 18px : 15px;
+                        }
+                        if !root.manage-confirm: Note {
+                            wrap: char-wrap; text: root.manage-location; color: Colors.text;
+                            font-size: manage.tight ? 12px : 15px;
+                        }
+                        if !root.manage-confirm: Note {
+                            text: root.maintenance-status; color: Colors.muted; font-size: manage.tight ? 12px : 14px;
+                        }
+                    }
                 }
                 if !root.manage-confirm: HorizontalLayout {
-                    x: 20px; y: parent.height - 153px; width: parent.width - 40px; height: 44px; spacing: 8px;
-                    Action { label: "Abrir local da instalação"; modal: true; pad-focused: root.pad-focus == "manage-folder";
-                        activated => { root.manage-action("open"); } }
+                    x: manage.pad; y: parent.height - (manage.tight ? 139px : 153px);
+                    width: parent.width - 2 * self.x; height: 42px; spacing: 8px;
+                    Action { label: manage.tight ? "Abrir pasta" : "Abrir pasta do jogo"; modal: true;
+                        icon: @image-url("../assets/coast-folder.svg"); horizontal-stretch: 1;
+                        pad-focused: root.pad-focus == "manage-folder"; activated => { root.manage-action("open"); } }
                     Action { label: "Verificar arquivos"; modal: true; available: root.manage-installed && root.manage-allowed;
-                        pad-focused: root.pad-focus == "manage-verify"; activated => { root.manage-action("verify"); } }
+                        horizontal-stretch: 1; pad-focused: root.pad-focus == "manage-verify"; activated => { root.manage-action("verify"); } }
                 }
                 if !root.manage-confirm: HorizontalLayout {
-                    x: 20px; y: parent.height - 101px; width: parent.width - 40px; height: 44px; spacing: 8px;
+                    x: manage.pad; y: parent.height - (manage.tight ? 91px : 101px); width: parent.width - 2 * self.x; height: 42px; spacing: 8px;
                     Action { label: "Reparar"; modal: true; available: root.can-repair && root.manage-allowed;
-                        pad-focused: root.pad-focus == "manage-repair"; activated => { root.manage-open = false; root.repair(); } }
+                        horizontal-stretch: 1; pad-focused: root.pad-focus == "manage-repair"; activated => { root.manage-open = false; root.repair(); } }
                     Action { label: "Desinstalar…"; modal: true; destructive: true; available: root.manage-installed && root.manage-allowed;
-                        pad-focused: root.pad-focus == "manage-remove"; activated => { root.manage-confirm = true; } }
+                        horizontal-stretch: 1; pad-focused: root.pad-focus == "manage-remove"; activated => { root.manage-confirm = true; } }
                 }
                 if root.manage-confirm: HorizontalLayout {
-                    x: 20px; y: parent.height - 76px; width: parent.width - 40px; height: 48px; spacing: 10px;
-                    Action { label: "Cancelar"; modal: true; pad-focused: root.pad-focus == "manage-keep";
-                        activated => { root.manage-confirm = false; } }
-                    Action { label: "Desinstalar jogo"; modal: true; destructive: true;
-                        available: root.manage-allowed && root.manage-installed;
-                        pad-focused: root.pad-focus == "manage-confirm";
+                    x: manage.pad; y: parent.height - 78px; width: parent.width - 2 * self.x; height: 46px; spacing: 10px;
+                    Action { label: "Cancelar"; modal: true; height: 100%; horizontal-stretch: 1;
+                        pad-focused: root.pad-focus == "manage-keep"; activated => { root.manage-confirm = false; } }
+                    Action { label: "Desinstalar jogo"; modal: true; destructive: true; height: 100%; horizontal-stretch: 1;
+                        available: root.manage-allowed && root.manage-installed; pad-focused: root.pad-focus == "manage-confirm";
                         activated => { root.manage-action("uninstall"); root.manage-confirm = false; } }
                 }
                 if !root.manage-confirm: Action {
-                    x: 20px; y: parent.height - 48px; width: 124px; height: 33px; modal: true;
-                    label: "Fechar"; pad-focused: root.pad-focus == "manage-close";
-                    activated => { root.manage-open = false; } }
+                    x: manage.pad; y: parent.height - (manage.tight ? 42px : 49px); width: 110px; height: 33px;
+                    modal: true; flat: true; label: "Fechar"; pad-focused: root.pad-focus == "manage-close";
+                    activated => { root.manage-open = false; }
+                }
                 if root.launcher-mode == 2: Tag {
-                    x: 154px; y: parent.height - 33px; width: parent.width - 170px; color: Colors.muted;
-                    text: "↑↓ Selecionar  ·  " + root.pad-confirm-glyph + " Confirmar  ·  " + root.pad-back-glyph + " Voltar"; horizontal-alignment: right; }
+                    x: 141px; y: parent.height - (root.manage-confirm ? 24px : 40px); width: parent.width - self.x - manage.pad;
+                    color: Colors.muted; text: "↑↓ Selecionar   ·   " + root.pad-confirm-glyph + " Confirmar   ·   " + root.pad-back-glyph + " Voltar";
+                    horizontal-alignment: right;
+                }
             }
         }
     }
 
-    // Decorative only: there is no touch/focus area over the home.
-    if Colors.animate-ui && root.launcher-mode == 0 && root.page == 0: Rectangle {
+    // A short, transparent introduction. The launcher is usable while it runs.
+    if Colors.animate-ui && root.launcher-mode == 0 && root.page == 0 && !root.install-open &&
+        !root.manage-open && !root.runtime-guide-open && !root.pc-check-open: Rectangle {
         width: 100%; height: 100%;
-        opacity: root.splash-visible && Colors.animate-ui ? 1 : 0;
-        visible: Colors.animate-ui && self.opacity > 0;
-        animate opacity { duration: 330ms; easing: ease-in-out; }
-        Rectangle {
-            x: root.splash-visible ? parent.width * 0.5 - (root.intro-stroke ? 55px : 12px) : root.content-x;
-            y: root.splash-visible ? 72px : 51px;
-            width: root.splash-visible ? (root.intro-stroke ? 110px : 24px) : parent.width - 2 * root.content-x;
-            height: 2px; border-radius: 1px; background: Colors.accent;
-            animate x, y, width { duration: 280ms; easing: ease-in-out; }
+        opacity: root.splash-visible ? 1 : 0;
+        visible: self.opacity > 0;
+        animate opacity { duration: root.splash-visible ? 60ms : 280ms; easing: ease-out; }
+        Rectangle { width: 100%; height: 100%; background: #031824b0; }
+        Wordmark {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2 - (root.intro-stroke ? 20px : 11px);
+            width: clamp(parent.width * 0.37, 235px, 486px); height: self.width * 0.4375;
+            opacity: root.intro-stroke ? 1 : 0.78;
+            animate y, opacity { duration: 250ms; easing: ease-out; }
         }
         Rectangle {
-            x: parent.width * 0.5 - 14px; y: root.splash-visible ? 69px : 42px;
-            width: root.intro-stroke ? 28px : 0px; height: 28px; clip: true;
-            animate y, width { duration: 200ms; easing: ease-in-out; }
-            Image { width: 28px; height: 28px; source: @image-url("../assets/coast-badge.svg"); }
+            x: (parent.width - self.width) / 2; y: parent.height / 2 + clamp(parent.width * 0.081, 52px, 106px) + 8px;
+            width: root.intro-stroke ? 139px : 22px; height: 3px;
+            border-radius: 2px; background: Colors.accent;
+            animate width { duration: 315ms; easing: ease-out; }
         }
     }
-
 }
 
+// This window can be the first screen seen when an external drive is missing.
 export component LibraryRecovery inherits Window {
     title: "Biblioteca do Costa Livre 2";
     icon: @image-url("../assets/costa-livre-2.png");
-    preferred-width: 470px;
-    preferred-height: 240px;
+    preferred-width: 538px; preferred-height: 332px;
+    min-width: 410px; min-height: 265px;
     background: Colors.background;
+    init => { Palette.color-scheme = ColorScheme.dark; }
     in property <string> detail;
     callback retry();
     callback close-recovery();
-    VerticalLayout {
-        padding: 24px;
-        spacing: 12px;
-        Text { text: "Biblioteca indisponível"; font-size: 21px; color: Colors.text; }
-        Note { text: "Reconecte o disco ou recupere a pasta existente. Nenhum save ou caminho foi alterado."; }
-        Note { text: root.detail; }
-        Rectangle { vertical-stretch: 1; }
-        HorizontalLayout {
-            spacing: 8px;
-            Button { text: "Fechar"; clicked => { root.close-recovery(); } }
-            Button { text: "Tentar de novo"; clicked => { root.retry(); } }
+    Marque { x: 21px; y: 19px; width: 45px; height: 43px; }
+    Tag { x: 80px; y: 20px; width: parent.width - self.x - 12px; text: "COSTA LIVRE 2   /   BIBLIOTECA"; }
+    Name { x: 80px; y: 39px; width: parent.width - self.x - 12px; text: "Biblioteca indisponível"; }
+    Rule { x: 20px; y: 82px; width: parent.width - 40px; }
+    PageScroll {
+        x: 22px; y: 94px; width: parent.width - 2 * self.x; height: parent.height - self.y - 83px;
+        VerticalLayout {
+            padding-right: 12px; spacing: 13px; alignment: start;
+            Note { text: "Reconecte o disco ou recupere a pasta existente. Nenhum save ou caminho foi alterado."; color: Colors.text; }
+            if root.detail != "": Note { text: root.detail; wrap: char-wrap; color: Colors.sand; }
         }
+    }
+    HorizontalLayout {
+        x: 21px; y: parent.height - 63px; width: parent.width - 2 * self.x; height: 43px; spacing: 10px;
+        Action { horizontal-stretch: 1; label: "Fechar"; activated => { root.close-recovery(); } }
+        Action { horizontal-stretch: 1; label: "Tentar de novo"; primary: true; activated => { root.retry(); } }
     }
 }

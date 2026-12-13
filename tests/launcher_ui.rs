@@ -3,7 +3,10 @@
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel};
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 slint::include_modules!();
 
@@ -53,9 +56,12 @@ fn native_views_render_and_route_actions() {
     slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
     let ui = Launcher::new().unwrap();
     window.set_size(PhysicalSize::new(1120, 740));
-    ui.set_platform_label("Linux".into());
+    ui.set_launcher_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_linux_host(true);
+    ui.set_platform_label("Linux · jogo Windows".into());
     ui.set_status_text("Pronto para instalar".into());
-    ui.set_available_text("Versão de demonstração".into());
+    ui.set_available_text("PublicBeta".into());
+    ui.set_release_channel("Beta".into());
     ui.set_radar_size("142 MiB".into());
     ui.set_radar_cities("• Santa Luz: ajustes na orla.".into());
     ui.set_radar_missions("• Melhorias no fluxo das missões.".into());
@@ -85,20 +91,36 @@ fn native_views_render_and_route_actions() {
     let weak = ui.as_weak();
     ui.on_run_pc_check(move |video| {
         let (read, render) = count.get();
-        count.set(if video { (read, render + 1) } else { (read + 1, render) });
+        count.set(if video {
+            (read, render + 1)
+        } else {
+            (read + 1, render)
+        });
         let ui = weak.unwrap();
         ui.set_pc_check_summary("GPU/driver: Intel (i915). Disco: 4 GiB livres.".into());
     });
-    click(&ui, 935.0, 389.0);
+    click(&ui, 942.0, 633.0);
     assert!(ui.get_pc_check_open());
-    assert_eq!(probes.get(), (1, 0), "opening only runs the read-only check");
+    assert_eq!(
+        probes.get(),
+        (1, 0),
+        "opening only runs the read-only check"
+    );
     render(&window, 1120, 740, "26-meu-pc-roda");
     click(&ui, 380.0, 650.0);
-    assert_eq!(probes.get(), (1, 1), "video test requires an explicit click");
+    assert_eq!(
+        probes.get(),
+        (1, 1),
+        "video test requires an explicit click"
+    );
     ui.set_pc_check_busy(true);
     click(&ui, 380.0, 650.0);
-    assert_eq!(probes.get(), (1, 1), "no duplicate process while a probe is running");
-    click(&ui, 1020.0, 103.0);
+    assert_eq!(
+        probes.get(),
+        (1, 1),
+        "no duplicate process while a probe is running"
+    );
+    click(&ui, 1020.0, 123.0);
     assert!(!ui.get_pc_check_open());
     ui.set_pc_check_busy(false);
     ui.set_page(2);
@@ -115,9 +137,16 @@ fn native_views_render_and_route_actions() {
     std::thread::sleep(std::time::Duration::from_millis(250));
     slint::platform::update_timers_and_animations();
     render(&window, 1120, 740, "00-abertura");
-    click(&ui, 120.0, 290.0);
-    assert_eq!(launched.get(), 1, "the opening artwork must not intercept the primary action");
-    assert!(ui.get_splash_visible(), "the decorative opening does not own mouse input");
+    click(&ui, 138.0, 528.0);
+    assert_eq!(
+        launched.get(),
+        1,
+        "the opening artwork must not intercept the primary action"
+    );
+    assert!(
+        ui.get_splash_visible(),
+        "the decorative opening does not own mouse input"
+    );
     ui.set_splash_visible(false);
     ui.set_launcher_light(true);
     assert!(ui.get_launcher_light());
@@ -131,14 +160,14 @@ fn native_views_render_and_route_actions() {
     ui.set_reduce_motion(true);
     slint::platform::update_timers_and_animations();
 
-    click(&ui, 120.0, 290.0);
+    click(&ui, 138.0, 528.0);
     assert_eq!(launched.get(), 1);
     ui.set_action_enabled(false);
-    click(&ui, 120.0, 290.0);
+    click(&ui, 138.0, 528.0);
     assert_eq!(launched.get(), 1, "cannot activate disabled install action");
     ui.set_can_play_installed(true);
     ui.set_action_text("Atualizar".into());
-    click(&ui, 310.0, 290.0);
+    click(&ui, 502.0, 528.0);
     assert_eq!(
         launched.get(),
         3,
@@ -149,13 +178,16 @@ fn native_views_render_and_route_actions() {
     ui.set_action_enabled(true);
     ui.set_has_game(true);
     ui.set_status_text("Jogo instalado".into());
-    ui.set_version_text("Versão instalada".into());
+    ui.set_version_text("PublicBeta".into());
+    ui.set_manage_installed(true);
+    ui.set_location_text("/home/jogador/Jogos/CostaLivre2".into());
+    ui.set_launcher_update_status("Nenhuma atualização nova do launcher.".into());
     render(&window, 1120, 740, "06-inicio-jogar");
 
-    click(&ui, 172.0, 663.0);
+    click(&ui, 403.0, 619.0);
     assert_eq!(ui.get_city(), 1);
     render(&window, 1120, 740, "02-calado");
-    click(&ui, 257.0, 663.0);
+    click(&ui, 633.0, 619.0);
     assert_eq!(ui.get_city(), 2);
     render(&window, 1120, 740, "03-antutu");
     for page in 1..=5 {
@@ -185,7 +217,7 @@ fn native_views_render_and_route_actions() {
     ui.on_releases(move || opened.set(opened.get() + 100));
     ui.set_has_release_link(true);
     ui.set_release_diagnostic("Beta encontrada, mas nenhum pacote foi reconhecido.".into());
-    click(&ui, 685.0, 255.0);
+    click(&ui, 688.0, 331.0);
     assert_eq!(
         launched.get(),
         113,
@@ -195,7 +227,7 @@ fn native_views_render_and_route_actions() {
     let guide = guide_count.clone();
     ui.on_runtime_docs(move || guide.set(guide.get() + 1));
     ui.set_runtime_help("Instalar Wine".into());
-    click(&ui, 685.0, 255.0);
+    click(&ui, 688.0, 331.0);
     assert!(
         ui.get_runtime_guide_open(),
         "Wine guidance opens inside the home tab"
@@ -207,22 +239,22 @@ fn native_views_render_and_route_actions() {
     );
     assert_eq!(launched.get(), 113);
     render(&window, 784, 630, "08-wine-compacto");
-    click(&ui, 660.0, 443.0);
+    click(&ui, 139.0, 541.0);
     assert_eq!(
         guide_count.get(),
         1,
         "documentation opens only by explicit request"
     );
-    click(&ui, 315.0, 443.0);
+    click(&ui, 699.0, 95.0);
     assert!(!ui.get_runtime_guide_open());
     ui.set_runtime_proton(true);
     ui.set_runtime_help("Guia do Proton".into());
-    click(&ui, 685.0, 255.0);
+    click(&ui, 688.0, 331.0);
     assert!(ui.get_runtime_guide_open());
     assert_eq!(guide_count.get(), 1);
     window.set_size(PhysicalSize::new(590, 520));
     render(&window, 590, 520, "09-proton-minimo");
-    click(&ui, 460.0, 329.0);
+    click(&ui, 145.0, 431.0);
     assert_eq!(guide_count.get(), 2);
     click(&ui, 138.0, 31.0);
     assert_eq!(ui.get_page(), 1);
@@ -232,7 +264,7 @@ fn native_views_render_and_route_actions() {
     );
     click(&ui, 74.0, 31.0);
     window.set_size(PhysicalSize::new(784, 630));
-    click(&ui, 685.0, 255.0);
+    click(&ui, 688.0, 331.0);
     assert!(ui.get_runtime_guide_open());
     let cancel_count = Rc::new(Cell::new(0));
     let cancel = cancel_count.clone();
@@ -245,15 +277,23 @@ fn native_views_render_and_route_actions() {
         "transfers restore the home panel"
     );
     ui.set_can_cancel_transfer(true);
-    click(&ui, 685.0, 255.0);
+    click(&ui, 688.0, 331.0);
     assert_eq!(cancel_count.get(), 1);
     ui.set_can_cancel_transfer(false);
     ui.set_committing_transfer(true);
-    click(&ui, 685.0, 255.0);
+    click(&ui, 688.0, 331.0);
     assert_eq!(cancel_count.get(), 1, "commit cannot be cancelled");
     ui.set_committing_transfer(false);
     ui.set_progress(0.62);
-    render(&window, 784, 630, "16-download-real");
+    ui.set_transfer_stage(1);
+    ui.set_action_enabled(false);
+    ui.set_action_text("Baixando…".into());
+    ui.set_status_text("Cancelando a transferência. O download parcial será mantido.".into());
+    render(&window, 784, 630, "16-download-compacto");
+    ui.set_action_enabled(true);
+    ui.set_action_text("Jogar".into());
+    ui.set_status_text("Jogo instalado".into());
+    ui.set_transfer_stage(0);
     ui.set_download_running(false);
     ui.set_progress(0.0);
     ui.set_busy(false);
@@ -262,7 +302,7 @@ fn native_views_render_and_route_actions() {
         2,
         "downloads take priority over runtime help"
     );
-    click(&ui, 685.0, 255.0);
+    click(&ui, 688.0, 331.0);
     assert!(ui.get_runtime_guide_open());
     ui.set_runtime_help("".into());
     slint::platform::update_timers_and_animations();
@@ -272,7 +312,7 @@ fn native_views_render_and_route_actions() {
     );
     ui.set_recovery_message("Falha ao iniciar o jogo.".into());
     ui.set_can_rollback(true);
-    click(&ui, 685.0, 255.0);
+    click(&ui, 688.0, 331.0);
     assert_eq!(
         ui.get_page(),
         3,
@@ -381,7 +421,9 @@ fn native_views_render_and_route_actions() {
     ui.on_manage_action(move |action| {
         let w = guard.unwrap();
         assert!(w.get_manage_open());
-        if action == "open" { check_folder.set(check_folder.get() + 1); }
+        if action == "open" {
+            check_folder.set(check_folder.get() + 1);
+        }
         if action == "uninstall" {
             assert!(w.get_manage_confirm());
             check_remove.set(check_remove.get() + 1);
@@ -397,7 +439,11 @@ fn native_views_render_and_route_actions() {
     let before = launched.get();
     click(&ui, 98.0, 31.0);
     assert!(!ui.get_manage_open());
-    assert_eq!(before, launched.get(), "dismissal cannot click through to the game");
+    assert_eq!(
+        before,
+        launched.get(),
+        "dismissal cannot click through to the game"
+    );
     ui.invoke_open_manage();
     click(&ui, 430.0, 434.0);
     assert_eq!(open_folder.get(), 1);
@@ -410,14 +456,22 @@ fn native_views_render_and_route_actions() {
     click(&ui, 690.0, 485.0);
     render(&window, 1120, 740, "18-confirmar-remocao");
     click(&ui, 690.0, 453.0);
-    assert_eq!(uninstall.get(), 1, "confirmation emits one uninstall request");
+    assert_eq!(
+        uninstall.get(),
+        1,
+        "confirmation emits one uninstall request"
+    );
     ui.set_manage_open(false);
     ui.invoke_set_mode(2);
     window.set_size(PhysicalSize::new(590, 520));
     render(&window, 590, 520, "19-sofa-minimo");
     let seq = ui.get_virtual_pad_sequence();
     click(&ui, 230.0, 495.0);
-    assert_ne!(seq, ui.get_virtual_pad_sequence(), "onscreen controller button routes a command");
+    assert_ne!(
+        seq,
+        ui.get_virtual_pad_sequence(),
+        "onscreen controller button routes a command"
+    );
 
     ui.invoke_set_mode(0);
     window.set_size(PhysicalSize::new(1120, 740));
@@ -437,25 +491,463 @@ fn native_views_render_and_route_actions() {
         confirmations.set(confirmations.get() + 1);
         w.set_install_open(false);
     });
-    assert_eq!(requested.get(), 0, "showing the offer cannot start a download");
+    assert_eq!(
+        requested.get(),
+        0,
+        "showing the offer cannot start a download"
+    );
     render(&window, 1120, 740, "20-oferta-instalar-carregando");
     click(&ui, 660.0, 520.0);
     assert_eq!(requested.get(), 0, "confirmation waits for storage info");
-    ui.set_install_space_text("Jogo instalado: ~0.27 GiB · Temporário: ~0.62 GiB\nLivre na unidade: 15.00 GiB".into());
+    ui.set_install_space_text(
+        "Jogo instalado: ~0.27 GiB · Temporário: ~0.62 GiB\nLivre na unidade: 15.00 GiB".into(),
+    );
     ui.set_install_can_confirm(true);
     render(&window, 1120, 740, "20-oferta-instalar");
     click(&ui, 660.0, 520.0);
     assert_eq!(requested.get(), 1);
     assert!(!ui.get_install_open());
-    ui.set_toast_text("Instalação concluída. Pronto para jogar.".into());
+    ui.set_toast_text("Pacote recebido. Conferindo integridade.".into());
+    ui.set_status_text("Verificando o arquivo de instalação…".into());
+    ui.set_action_enabled(false);
+    ui.set_action_text("Verificando…".into());
+    ui.set_busy(true);
+    ui.set_can_cancel_transfer(true);
     ui.set_transfer_stage(2);
     ui.set_download_running(true);
     ui.set_progress(0.725);
     render(&window, 1120, 740, "21-etapas");
     ui.set_toast_text("".into());
+    ui.set_busy(false);
+    ui.set_can_cancel_transfer(false);
+    ui.set_action_enabled(true);
+    ui.set_status_text("Pronto para jogar.".into());
+    ui.set_action_text("Jogar".into());
     ui.set_download_running(false);
     ui.set_transfer_stage(0);
     ui.invoke_set_mode(2);
     render(&window, 1120, 740, "22-sofa-playstation");
 
+    exercise_santa_luz(&ui, &window, &launched, &requested);
+    ui.hide().unwrap();
+    exercise_recovery(&window);
+    drop(ui);
+    exercise_keyboard(&window);
+}
+
+fn exercise_keyboard(window: &MinimalSoftwareWindow) {
+    use slint::platform::Key;
+    let ui = Launcher::new().unwrap();
+    ui.set_reduce_motion(true);
+    ui.set_offline(true);
+    ui.set_version_text("Não instalado".into());
+    ui.set_status_text("Para instalar o jogo, desative o modo offline em Ferramentas.".into());
+    ui.set_platform_label("Linux · jogo Windows".into());
+    ui.set_action_text("Modo offline".into());
+    ui.show().unwrap();
+    let press = |text: slint::SharedString| {
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+        slint::platform::update_timers_and_animations();
+    };
+    window.set_size(PhysicalSize::new(1060, 526));
+    ui.window().request_redraw();
+    render(window, 1060, 526, "55-desktop-125-logico");
+    for page in 0..7 {
+        press(Key::Tab.into());
+        press(Key::Return.into());
+        assert_eq!(
+            ui.get_page(),
+            page,
+            "Tab/Enter can open each destination without the mouse"
+        );
+    }
+    ui.window().request_redraw();
+    render(window, 1060, 526, "56-teclado-ferramentas");
+    ui.hide().unwrap();
+}
+
+// Fixed fixtures only: no launch, remote social requests, account or installation changes.
+fn exercise_santa_luz(
+    ui: &Launcher,
+    window: &MinimalSoftwareWindow,
+    launched: &Cell<i32>,
+    requested: &Cell<i32>,
+) {
+    ui.invoke_set_mode(0);
+    ui.set_nav_pin_1(-1);
+    ui.set_nav_pin_2(-1);
+    ui.set_nav_pin_3(-1);
+    ui.set_theme_contrast(false);
+    ui.set_theme_opacity(100);
+    ui.set_theme_accent(0);
+    ui.set_city(0);
+    ui.set_cover_choice(0);
+    ui.set_page(0);
+    ui.set_pad_focus("".into());
+    ui.set_progress(0.0);
+    ui.set_recovery_message("".into());
+    ui.set_release_diagnostic("".into());
+    ui.set_can_rollback(false);
+    ui.set_maintenance_location("Pasta atual: /home/jogador/Jogos/CostaLivre2".into());
+    ui.set_location_text("/home/jogador/Jogos/CostaLivre2".into());
+    ui.set_manage_location("/home/jogador/Jogos/CostaLivre2".into());
+    ui.set_release_channel("Estável".into());
+    ui.set_version_text("v0.4.0".into());
+    ui.set_available_text("v0.4.0".into());
+    ui.set_status_text("Jogo instalado. Tudo pronto para jogar.".into());
+    ui.set_action_text("Jogar".into());
+    ui.set_action_enabled(true);
+    ui.set_has_release_link(true);
+    ui.set_has_game(true);
+    ui.set_launcher_auto_available(true);
+    ui.set_launcher_can_check(true);
+    ui.set_maintenance_linux(true);
+    ui.set_linux_host(true);
+    ui.set_platform_label("Linux · jogo Windows".into());
+    ui.set_launch_diagnostic("".into());
+    ui.set_maintenance_runtime("Proton via umu-launcher".into());
+    ui.set_controller_hint("".into());
+    ui.set_social_sync_enabled(true);
+    ui.set_offline_toggle_available(true);
+
+    let at_size = |width: u32, height: u32, name: &str| {
+        window.set_size(PhysicalSize::new(width, height));
+        ui.window().request_redraw();
+        slint::platform::update_timers_and_animations();
+        render(window, width as usize, height as usize, name);
+    };
+    let space = |key: &str| {
+        ui.set_pad_focus(key.into());
+        slint::platform::update_timers_and_animations();
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+        ui.set_pad_focus("".into());
+        slint::platform::update_timers_and_animations();
+    };
+    at_size(1120, 670, "27-santa-luz-padrao");
+    at_size(1366, 768, "27-santa-luz-1366");
+    at_size(590, 520, "28-santa-luz-minimo");
+    ui.set_theme_contrast(true);
+    at_size(1366, 768, "28-santa-luz-contraste");
+    ui.set_theme_contrast(false);
+    ui.set_offline(true);
+    ui.set_has_release_link(false);
+    ui.set_available_text("Não verificado".into());
+    ui.set_status_text("Modo offline. A versão instalada continua disponível.".into());
+    at_size(590, 520, "29-offline");
+    let n = launched.get();
+    click(ui, 467.0, 287.0);
+    assert_eq!(
+        launched.get(),
+        n,
+        "offline status cannot request network refresh"
+    );
+    assert!(
+        ui.get_offline(),
+        "a shortcut alone never changes the saved preference"
+    );
+    assert_eq!(ui.get_page(), 6, "configure offline mode inside tools");
+    ui.set_page(0);
+    ui.set_offline(false);
+    ui.set_has_release_link(true);
+    ui.set_launcher_update_available(true);
+    ui.set_version_text("v0.4.0".into());
+    ui.set_available_text("v0.4.1-beta".into());
+    ui.set_release_channel("Beta".into());
+    ui.set_status_text(
+        "Há uma nova versão do jogo. Você pode continuar jogando a instalada.".into(),
+    );
+    ui.set_action_text("Atualizar".into());
+    ui.set_can_play_installed(true);
+    at_size(590, 520, "30-duas-atualizacoes");
+    ui.set_settings_group(4);
+    space("launcher-notice");
+    assert_eq!(ui.get_page(), 4);
+    assert_eq!(
+        ui.get_settings_group(),
+        0,
+        "the launcher alert must reveal the correct controls"
+    );
+    ui.set_launcher_update_available(false);
+    ui.set_quality_recommendation("Perfil do jogo: as escolhas locais serão mantidas.".into());
+    ui.set_sound_volume(75);
+    ui.set_invite_notifications(false);
+    let preview_count = Rc::new(Cell::new(0));
+    let preview = preview_count.clone();
+    ui.on_test_invite(move || preview.set(preview.get() + 1));
+    let saved = Rc::new(Cell::new(0));
+    let prefs = saved.clone();
+    ui.on_preferences_changed(move || prefs.set(prefs.get() + 1));
+    for group in 0..6 {
+        window.set_size(PhysicalSize::new(1366, 768));
+        slint::platform::update_timers_and_animations();
+        click(ui, 163.0 + 208.0 * group as f32, 225.0);
+        assert_eq!(
+            ui.get_settings_group(),
+            group,
+            "every section is reachable by mouse"
+        );
+        at_size(1366, 768, &format!("31-opcoes-{group}"));
+        at_size(590, 520, &format!("32-opcoes-min-{group}"));
+        match group {
+            0 => {
+                space("settings-beta");
+                assert!(ui.get_beta());
+                assert_eq!(saved.get(), 1);
+                ui.set_busy(true);
+                space("settings-beta");
+                assert!(ui.get_beta(), "busy version options cannot be changed");
+                ui.set_busy(false);
+            }
+            1 => {
+                space("quality-compare");
+                assert!(ui.get_quality_compare());
+                at_size(590, 520, "33-comparacao-sem-capturas");
+                ui.set_quality_compare(false);
+            }
+            2 => {
+                space("settings-contrast");
+                assert!(ui.get_theme_contrast());
+                ui.set_theme_contrast(false);
+            }
+            3 => {
+                space("settings-volume");
+                assert_eq!(ui.get_sound_volume(), 100);
+            }
+            4 => {
+                space("settings-invites");
+                assert!(ui.get_invite_notifications());
+                space("settings-invite-test");
+                assert_eq!(preview_count.get(), 1);
+            }
+            5 => {
+                space("pin-6");
+                assert_eq!(ui.get_nav_pin_1(), 6);
+                space("pin-6");
+                assert_eq!(ui.get_nav_pin_1(), -1);
+            }
+            _ => unreachable!(),
+        }
+    }
+    ui.set_page(2);
+    ui.set_friends_rows(slint::ModelRc::new(slint::VecModel::from(vec![
+        FriendRow {
+            label: "Lia".into(),
+            detail: "Em partida".into(),
+            online: true,
+        },
+        FriendRow {
+            label: "Rui".into(),
+            detail: "Offline".into(),
+            online: false,
+        },
+    ])));
+    ui.set_social_message("Dados locais de teste".into());
+    ui.set_pending_room_text("Convite de teste para uma sessão local".into());
+    ui.set_has_pending_room(true);
+    ui.set_pending_room_ready(true);
+    ui.set_room_link_input("sala-local-de-teste".into());
+    let invites = Rc::new(RefCell::new(Vec::new()));
+    let staged = invites.clone();
+    ui.on_stage_room_link(move |text| staged.borrow_mut().push(text.to_string()));
+    let joined = invites.clone();
+    ui.on_enter_room_link(move || joined.borrow_mut().push("entrar".into()));
+    let clear = invites.clone();
+    ui.on_discard_room_link(move || clear.borrow_mut().push("limpar".into()));
+    at_size(1366, 768, "34-amigos-convite");
+    at_size(590, 520, "35-amigos-minimo");
+    space("friends-stage");
+    space("friends-enter-room");
+    space("friends-discard-room");
+    assert_eq!(
+        &*invites.borrow(),
+        &["sala-local-de-teste", "entrar", "limpar"]
+    );
+
+    ui.set_launch_diagnostic(
+        "O processo terminou antes de abrir uma janela. Confira o log desta tentativa.".into(),
+    );
+    ui.set_launch_log_available(true);
+    ui.set_launch_alternative("Wine".into());
+    ui.set_maintenance_history("Verificação de arquivos: teste local.".into());
+    ui.set_page(6);
+    let ops = Rc::new(RefCell::new(Vec::new()));
+    let commands = ops.clone();
+    ui.on_maintenance_action(move |op, _, _| commands.borrow_mut().push(op.to_string()));
+    at_size(1366, 768, "36-ferramentas-linux");
+    at_size(590, 520, "37-ferramentas-minimo");
+    for key in [
+        "launch-log",
+        "launch-retry",
+        "tools-verify",
+        "tools-wine",
+        "tools-proton",
+        "tools-backup",
+    ] {
+        space(key);
+    }
+    assert_eq!(
+        &*ops.borrow(),
+        &[
+            "play-log",
+            "retry-runtime",
+            "verify",
+            "wine",
+            "proton",
+            "backup"
+        ]
+    );
+    ui.set_maintenance_busy(true);
+    ui.set_maintenance_cancel(true);
+    at_size(590, 520, "38-manutencao-cancelavel");
+    space("tools-cancel");
+    assert_eq!(ops.borrow().last().unwrap(), "cancel");
+    ui.set_maintenance_busy(false);
+    ui.set_maintenance_cancel(false);
+
+    ui.set_page(5);
+    at_size(590, 520, "39-relato-minimo");
+    let reports = Rc::new(Cell::new(0));
+    let requests = reports.clone();
+    ui.on_save_report(move || requests.set(requests.get() + 1));
+    let external = reports.clone();
+    ui.on_open_issues(move || external.set(external.get() + 10));
+    space("report-save");
+    assert_eq!(reports.get(), 1, "local save cannot open a browser");
+    space("report-open");
+    assert_eq!(reports.get(), 11);
+    at_size(590, 520, "39-relato-foco");
+    ui.set_page(0);
+    ui.set_launch_diagnostic("".into());
+    ui.set_maintenance_linux(false);
+    ui.set_linux_host(false);
+    ui.set_platform_label("Windows".into());
+    ui.set_action_text("Jogar".into());
+    ui.set_release_channel("Estável".into());
+    ui.set_available_text("v0.4.0".into());
+    ui.set_can_play_installed(false);
+    ui.set_status_text("Jogo instalado. Tudo pronto para jogar.".into());
+    ui.set_controller_hint("LB/RB  Abas · ↑↓  Ações · A  Jogar".into());
+    ui.set_pad_focus("play".into());
+    at_size(1366, 768, "40-controle-foco");
+    ui.invoke_set_mode(2);
+    ui.set_status_text("Pronto para jogar.".into());
+    ui.set_pad_confirm_glyph("A".into());
+    ui.set_pad_back_glyph("B".into());
+    at_size(1366, 768, "41-sofa-controle");
+    ui.invoke_set_mode(1);
+    ui.set_action_text("Atualizar".into());
+    ui.set_can_play_installed(true);
+    ui.set_available_text("v0.4.1".into());
+    ui.set_status_text("Há uma nova versão do jogo.".into());
+    ui.set_install_verb("Atualizar".into());
+    ui.set_install_tag("v0.4.1".into());
+    at_size(420, 290, "42-mini-alternativo");
+    ui.set_install_open(true);
+    ui.set_install_folder(
+        "D:\\Jogos\\Costa Livre 2\\pasta-com-nome-muito-longo-para-verificar-a-rolagem-do-conteudo"
+            .into(),
+    );
+    ui.set_install_space_text(
+        "Instalação: 0,27 GiB · Temporário: 0,62 GiB\nLivre: 0,04 GiB".into(),
+    );
+    ui.set_install_space_warning(
+        "Sem espaço nem para baixar. Libere espaço ou escolha outra pasta.".into(),
+    );
+    ui.set_install_can_confirm(false);
+    at_size(420, 290, "43-mini-disco");
+    click(ui, 312.0, 250.0);
+    assert_eq!(
+        requested.get(),
+        1,
+        "insufficient space never starts the transfer"
+    );
+    ui.set_install_open(false);
+    ui.invoke_set_mode(0);
+    ui.set_pad_focus("".into());
+    ui.set_controller_hint("".into());
+    ui.set_install_space_warning("".into());
+    ui.set_install_space_text("Instalação: 0,27 GiB · Temporário: 0,62 GiB\nLivre: 15 GiB".into());
+    ui.set_install_can_confirm(true);
+    ui.set_install_open(true);
+    ui.set_install_shortcut(true);
+    at_size(1366, 768, "44-instalar-windows");
+    click(ui, 688.0, 471.0);
+    assert!(
+        !ui.get_install_shortcut(),
+        "shortcut is independent of accepting the offer"
+    );
+    let seq = ui.get_virtual_pad_sequence();
+    let key: slint::SharedString = slint::platform::Key::Tab.into();
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: key });
+    slint::platform::update_timers_and_animations();
+    assert_ne!(
+        ui.get_virtual_pad_sequence(),
+        seq,
+        "the dialog accepts Tab without a gamepad"
+    );
+    assert_eq!(ui.get_virtual_pad_action(), 2);
+    ui.set_install_open(false);
+    ui.set_status_text("Baixando a versão selecionada…".into());
+    ui.set_action_text("Baixando…".into());
+    ui.set_action_enabled(false);
+    ui.set_busy(true);
+    ui.set_download_running(true);
+    ui.set_can_cancel_transfer(true);
+    ui.set_progress(0.52);
+    ui.set_transfer_stage(1);
+    at_size(1366, 768, "45-download");
+    ui.set_page(3);
+    at_size(1366, 768, "46-central");
+    ui.set_download_running(false);
+    ui.set_busy(false);
+    ui.set_transfer_stage(0);
+    ui.set_page(0);
+    ui.set_can_cancel_transfer(false);
+    ui.set_action_enabled(true);
+    ui.set_action_text("Atualizar".into());
+    ui.set_status_text(
+        "Atualização interrompida. Você ainda pode jogar a versão instalada.".into(),
+    );
+    ui.set_toast_warning(true);
+    ui.set_toast_text("O pacote não pôde ser verificado. Nenhuma alteração foi aplicada.".into());
+    at_size(590, 520, "47-erro");
+}
+
+fn exercise_recovery(window: &MinimalSoftwareWindow) {
+    let recovery = LibraryRecovery::new().unwrap();
+    recovery.set_detail(
+        "D:\\Biblioteca\\CostaLivre2   ·   A unidade de teste não está conectada.".into(),
+    );
+    let attempts = Rc::new(Cell::new(0));
+    let retry = attempts.clone();
+    recovery.on_retry(move || retry.set(retry.get() + 1));
+    let close = attempts.clone();
+    recovery.on_close_recovery(move || close.set(close.get() + 10));
+    recovery.show().unwrap();
+    window.set_size(PhysicalSize::new(538, 332));
+    recovery.window().request_redraw();
+    slint::platform::update_timers_and_animations();
+    render(window, 538, 332, "48-recuperacao");
+    for x in [405.0, 121.0] {
+        let position = LogicalPosition::new(x, 289.0);
+        let button = PointerEventButton::Left;
+        recovery
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        recovery
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        slint::platform::update_timers_and_animations();
+    }
+    assert_eq!(attempts.get(), 11, "both recovery actions stay connected");
+    recovery.hide().unwrap();
 }

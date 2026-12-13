@@ -302,12 +302,12 @@ impl ReleaseDiagnostic {
                 "Ainda não há versão publicada. Rascunhos não aparecem no launcher.".into()
             }
             Self::BetaDisabled(info, true) => format!(
-                "Beta {} encontrada para {}. Ative “Incluir versões beta já publicadas” em Configurações.",
+                "Beta {} encontrada para {}. Ative “Receber versões beta do jogo” em Opções → Versões.",
                 info.tag,
                 platform.name()
             ),
             Self::BetaDisabled(info, false) => format!(
-                "Beta {} encontrada, mas não há pacote {} reconhecido. As betas também estão desativadas nas Configurações.",
+                "Beta {} encontrada, mas não há pacote {} reconhecido. As betas estão desativadas em Opções → Versões.",
                 info.tag,
                 platform.name()
             ),
@@ -845,7 +845,7 @@ impl Model {
                 format!("Jogo instalado: {expanded} · Temporário (inclui download): {need}\nLivre na unidade: {free}")
             }).into());
             ui.set_install_space_warning(space.map_or(String::new(), |space| {
-                if !space.can_confirm() { "Sem espaço nem para baixar. Libere espaço ou mude a pasta em Manutenção.".into() }
+                if !space.can_confirm() { "Sem espaço nem para baixar. Libere espaço ou mude a pasta em Ferramentas.".into() }
                 else if space.expanded.is_some() && space.available.is_some_and(|free| free <= space.required()) {
                     "A estimativa pode não caber. Libere espaço ou use outra unidade.".into()
                 } else { "".into() }
@@ -1026,7 +1026,7 @@ impl Model {
             return ("Verifique ou repare a instalação antes de abrir o convite.".into(), false);
         }
         if self.active.as_ref().is_none_or(|v| v.tag != p.tag) {
-            return (format!("Convite salvo para {}. Instale essa versão na aba Atualizações.", p.tag), false);
+            return (format!("Convite salvo para {}. Confira a versão em Versões e atualize pela aba Jogo.", p.tag), false);
         }
         if self.game_running() { return ("O jogo já está aberto. Feche-o ou use Online → Amigos para entrar.".into(), false); }
         if !self.active.as_ref().and_then(|v| install::executable_path(&self.folder, v).ok())
@@ -2314,6 +2314,29 @@ fn sync_preferences_controls(ui: &Launcher, persisted: &Preferences) {
     ui.set_download_rate(persisted.download_rate.min(10240) as i32);
 }
 
+// Slint uses logical pixels. Keep room for the desktop panel and window frame
+// when returning from the borderless couch or mini view on a small display.
+fn fit_launcher_size(
+    desired: (f64, f64), monitor: Option<(f64, f64)>, mini: bool,
+) -> (f64, f64) {
+    let (min_width, min_height) = if mini { (420.0, 290.0) } else { (590.0, 520.0) };
+    let (width, height) = monitor.unwrap_or((f64::INFINITY, f64::INFINITY));
+    (
+        desired.0.min((width - 32.0).floor()).max(min_width),
+        desired.1.min((height - 88.0).floor()).max(min_height),
+    )
+}
+
+fn size_for_monitor(
+    window: &slint::winit_030::winit::window::Window, desired: (f64, f64), mini: bool,
+) -> (f64, f64) {
+    let screen = window.current_monitor().map(|monitor| {
+        let size = monitor.size().to_logical::<f64>(monitor.scale_factor());
+        (size.width, size.height)
+    });
+    fit_launcher_size(desired, screen, mini)
+}
+
 fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notification>) {
     {
         let state = Rc::clone(state);
@@ -2365,16 +2388,25 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         use slint::winit_030::winit::{dpi::LogicalSize, window::Fullscreen};
         let weak = ui.as_weak();
         let previous = Cell::new(0);
+        let desktop_size = Cell::new((1120.0, 670.0));
         ui.on_mode_changed(move || {
             if let Some(w) = weak.upgrade() {
                 let mode = w.get_launcher_mode();
-                if previous.replace(mode) == mode { return; }
+                let from = previous.replace(mode);
+                if from == mode { return; }
                 let _ = w.window().with_winit_window(|window| {
+                    if from == 0 && !window.is_maximized() {
+                        let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+                        if size.width >= 590.0 && size.height >= 520.0 {
+                            desktop_size.set((size.width, size.height));
+                        }
+                    }
                     if mode == 2 {
                         window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                     } else {
                         window.set_fullscreen(None);
-                        let (width, height) = if mode == 1 { (478.0, 330.0) } else { (1120.0, 740.0) };
+                        let desired = if mode == 1 { (478.0, 330.0) } else { desktop_size.get() };
+                        let (width, height) = size_for_monitor(window, desired, mode == 1);
                         let _ = window.request_inner_size(LogicalSize::new(width, height));
                     }
                 });
@@ -2403,7 +2435,8 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                             m.launcher_update_message = "Modo offline: consulta do launcher pausada.".into();
                             m.last_catalog = None;
                             m.release_diagnostic = None;
-                            m.maintenance_status = "Modo offline ativado. Use Jogar para abrir a versão instalada.".into();
+                            m.maintenance_status = "Modo offline ativado. Downloads e sincronização estão pausados.".into();
+                            m.message = offline_status(m.active.is_some()).into();
                         } else {
                             m.next_check = Instant::now();
                             m.maintenance_status = "Modo online ativado.".into();
@@ -2910,6 +2943,18 @@ fn open_browser(url: String, report: bool, events: mpsc::Sender<Notification>) {
 }
 
 type UiAction = (&'static str, fn(&Launcher));
+// Use the same pin callbacks and caps as the pointer UI. Both labels and
+// focus identifiers are static so polling never allocates one per frame.
+const PIN_ACTIONS: [(UiAction, UiAction); 7] = [
+    (("Alternar aba Jogo", |w| w.invoke_toggle_pin(0)), ("Mover jogo", |w| w.invoke_promote_pin(0))),
+    (("Alternar aba Notícias", |w| w.invoke_toggle_pin(1)), ("Mover notícias", |w| w.invoke_promote_pin(1))),
+    (("Alternar aba Amigos", |w| w.invoke_toggle_pin(2)), ("Mover amigos", |w| w.invoke_promote_pin(2))),
+    (("Alternar aba Versões", |w| w.invoke_toggle_pin(3)), ("Mover versões", |w| w.invoke_promote_pin(3))),
+    (("Alternar aba Opções", |w| w.invoke_toggle_pin(4)), ("Mover opções", |w| w.invoke_promote_pin(4))),
+    (("Alternar aba Suporte", |w| w.invoke_toggle_pin(5)), ("Mover suporte", |w| w.invoke_promote_pin(5))),
+    (("Alternar aba Ferramentas", |w| w.invoke_toggle_pin(6)), ("Mover ferramentas", |w| w.invoke_promote_pin(6))),
+];
+
 fn primary_action_id(ui: &Launcher) -> &'static str {
     match ui.get_action_text().as_str() {
         "Atualizar" => "Atualizar",
@@ -2924,7 +2969,7 @@ fn action_focus_key(label: &str) -> &'static str {
     match label {
         "Jogar" | "Atualizar" | "Instalar" | "Reparar" => "play",
         "Jogar instalada" => "play-installed",
-        "Cancelar download" | "Recuperar instalação" | "Ver release" | "Buscar update" | "Instalar Wine" | "Guia do Proton" => "status",
+        "Cancelar download" | "Recuperar instalação" | "Ver release" | "Buscar update" | "Configurar conexão" | "Instalar Wine" | "Guia do Proton" => "status",
         "Trocar cidade" => "play-city",
         "Interface completa" => "mode-exit",
         "Downloads" => "mode-updates",
@@ -2954,6 +2999,34 @@ fn action_focus_key(label: &str) -> &'static str {
         "Modo sofá" => "mode-couch",
         "Abrir releases" => "news-open",
         "Sincronizar amigos" => "friends-refresh",
+        "Guardar convite" => "friends-stage",
+        "Próxima seção" => "settings-section",
+        "Trocar capa" => "settings-cover",
+        "Trocar destaque" => "settings-accent",
+        "Contraste" => "settings-contrast",
+        "Opacidade" => "settings-opacity",
+        "Vinheta" => "settings-startup",
+        "Ouvir vinheta" => "settings-preview-start",
+        "Alternar offline" => "tools-offline",
+        "Verificar saves" => "tools-verify",
+        "Usar Wine" => "tools-wine",
+        "Usar Proton" => "tools-proton",
+        "Backup dos saves" => "tools-backup",
+        "Cancelar manutenção" => "tools-cancel",
+        "Alternar aba Jogo" => "pin-0",
+        "Mover jogo" => "promote-0",
+        "Alternar aba Notícias" => "pin-1",
+        "Mover notícias" => "promote-1",
+        "Alternar aba Amigos" => "pin-2",
+        "Mover amigos" => "promote-2",
+        "Alternar aba Versões" => "pin-3",
+        "Mover versões" => "promote-3",
+        "Alternar aba Opções" => "pin-4",
+        "Mover opções" => "promote-4",
+        "Alternar aba Suporte" => "pin-5",
+        "Mover suporte" => "promote-5",
+        "Alternar aba Ferramentas" => "pin-6",
+        "Mover ferramentas" => "promote-6",
         "Entrar pelo convite" => "friends-enter-room",
         "Limpar convite" => "friends-discard-room",
         "Buscar atualização" => "update-refresh",
@@ -2987,6 +3060,15 @@ fn action_focus_key(label: &str) -> &'static str {
         "Recriar rascunho" => "report-reset",
         _ => "",
     }
+}
+
+fn maintenance(ui: &Launcher, operation: &str) {
+    ui.invoke_maintenance_action(operation.into(), "".into(), "".into());
+}
+
+fn open_launcher_settings(ui: &Launcher) {
+    ui.set_settings_group(0);
+    ui.invoke_set_page_with_mode(4);
 }
 
 fn page_actions(ui: &Launcher) -> Vec<UiAction> {
@@ -3027,8 +3109,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             a.push(("Jogar instalada", Launcher::invoke_play_installed));
         }
         if ui.get_can_cancel_transfer() {
-            let id = if ui.get_launcher_mode() == 2 { "Cancelar no sofá" } else { "Downloads" };
-            a.push((id, Launcher::invoke_cancel_transfer));
+            a.push(("Cancelar no sofá", Launcher::invoke_cancel_transfer));
         } else {
             if ui.get_launch_diagnostic().is_empty() {
                 a.push(("Downloads", |w| w.invoke_set_page_with_mode(3)));
@@ -3038,7 +3119,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
         }
         if ui.get_launcher_mode() == 2 {
             a.push(("Gerenciar instalação", Launcher::invoke_open_manage));
-            a.push(("Opções no sofá", |w| w.invoke_set_page_with_mode(4)));
+            a.push(("Opções no sofá", open_launcher_settings));
         }
         a.push(("Interface completa", |w| w.invoke_set_mode(0)));
         return a;
@@ -3069,21 +3150,25 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 a.push(("Cancelar download", Launcher::invoke_cancel_transfer));
             } else if !ui.get_busy() && !ui.get_runtime_help().is_empty() {
                 let label = if ui.get_runtime_help() == "Instalar Wine" { "Instalar Wine" } else { "Guia do Proton" };
-                a.push((label, |w| w.set_runtime_guide_open(true)));
-            } else if ui.get_recovery_message() != "" && ui.get_can_rollback() {
+                a.push((label, Launcher::invoke_show_runtime_guide));
+            } else if !ui.get_busy() && !ui.get_recovery_message().is_empty() && ui.get_can_rollback() {
                 a.push(("Recuperar instalação", |w| w.set_page(3)));
             } else if !ui.get_busy() && ui.get_has_release_link() {
                 a.push(("Ver release", Launcher::invoke_releases));
-            } else if !ui.get_busy() {
+            } else if !ui.get_busy() && !ui.get_offline() {
                 a.push(("Buscar update", Launcher::invoke_refresh));
+            } else if !ui.get_busy() {
+                a.push(("Configurar conexão", |w| w.set_page(6)));
             }
-            if !ui.get_launch_diagnostic().is_empty() {
+            if ui.get_launch_diagnostic().is_empty() {
+                a.push(("Downloads", |w| w.set_page(3)));
+            } else {
                 a.push(("Diagnóstico de abertura", |w| w.invoke_set_page_with_mode(6)));
             }
             a.push(("Gerenciar instalação", Launcher::invoke_open_manage));
             a.push(("Meu PC roda?", Launcher::invoke_open_pc_check));
             if ui.get_launcher_update_available() {
-                a.push(("Atualização do launcher", |w| w.invoke_set_page_with_mode(4)));
+                a.push(("Atualização do launcher", open_launcher_settings));
             }
             a.push(("Miniplayer", |w| w.invoke_set_mode(1)));
             a.push(("Modo sofá", |w| w.invoke_set_mode(2)));
@@ -3092,11 +3177,16 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
         1 => a.push(("Abrir releases", Launcher::invoke_releases)),
         2 => {
             if ui.get_social_sync_enabled() { a.push(("Sincronizar amigos", Launcher::invoke_social_refresh)); }
-            if ui.get_pending_room_ready() { a.push(("Entrar pelo convite", Launcher::invoke_enter_room_link)); }
+            if !ui.get_room_link_input().is_empty() {
+                a.push(("Guardar convite", |w| w.invoke_stage_room_link(w.get_room_link_input())));
+            }
+            if ui.get_has_pending_room() && ui.get_pending_room_ready() {
+                a.push(("Entrar pelo convite", Launcher::invoke_enter_room_link));
+            }
             if ui.get_has_pending_room() { a.push(("Limpar convite", Launcher::invoke_discard_room_link)); }
         }
         3 => {
-            if !ui.get_busy() {
+            if !ui.get_busy() && !ui.get_offline() {
                 a.push(("Buscar atualização", Launcher::invoke_refresh));
             }
             if ui.get_can_repair() {
@@ -3112,7 +3202,47 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 a.push(("Cancelar instalação", Launcher::invoke_cancel_transfer));
             }
         }
-        4 => {
+        4 => settings_actions(ui, &mut a),
+        5 => {
+            a.push(("Salvar rascunho", Launcher::invoke_save_report));
+            a.push(("Abrir no GitHub", Launcher::invoke_open_issues));
+            a.push(("Recriar rascunho", Launcher::invoke_generate_report));
+        }
+        6 => {
+            if !ui.get_launch_diagnostic().is_empty() {
+                if ui.get_launch_log_available() {
+                    a.push(("Abrir log desta tentativa", |w| maintenance(w, "play-log")));
+                }
+                if !ui.get_launch_alternative().is_empty() {
+                    a.push(("Testar outro runtime", |w| maintenance(w, "retry-runtime")));
+                }
+            }
+            if ui.get_offline_toggle_available() {
+                a.push(("Alternar offline", Launcher::invoke_toggle_offline));
+            }
+            if !ui.get_maintenance_busy() {
+                a.push(("Verificar saves", |w| maintenance(w, "verify")));
+                if ui.get_maintenance_linux() {
+                    a.push(("Usar Wine", |w| maintenance(w, "wine")));
+                    a.push(("Usar Proton", |w| maintenance(w, "proton")));
+                }
+                a.push(("Backup dos saves", |w| maintenance(w, "backup")));
+            }
+            if ui.get_maintenance_cancel() {
+                a.push(("Cancelar manutenção", |launcher| maintenance(launcher, "cancel")));
+            }
+        }
+        _ => {}
+    }
+    a
+}
+
+// Match the group actually visible, so a connected controller cannot confirm
+// a preference on a hidden panel after a mouse or keyboard tab change.
+fn settings_actions(ui: &Launcher, a: &mut Vec<UiAction>) {
+    a.push(("Próxima seção", Launcher::invoke_next_settings_group));
+    match ui.get_settings_group() {
+        0 => {
             if !ui.get_busy() {
                 a.push(("Alternar auto-update", |w| {
                     w.set_auto_update(!w.get_auto_update());
@@ -3123,18 +3253,11 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                     w.invoke_preferences_changed();
                 }));
             }
-            a.push(("Alternar alertas de convite", |w| {
-                w.set_invite_notifications(!w.get_invite_notifications());
-                w.invoke_preferences_changed();
-            }));
-            if !ui.get_invite_test_pending() {
-                a.push(("Testar aviso de convite", Launcher::invoke_test_invite));
-            }
             if ui.get_launcher_auto_available() {
-                if ui.get_launcher_can_check() {
+                if !ui.get_launcher_update_ready() && ui.get_launcher_can_check() {
                     a.push(("Buscar update do launcher", Launcher::invoke_check_launcher_update));
                 }
-                if ui.get_launcher_can_apply() {
+                if ui.get_launcher_update_ready() && ui.get_launcher_can_apply() {
                     a.push(("Reiniciar launcher", Launcher::invoke_apply_launcher_update));
                 }
             }
@@ -3144,41 +3267,6 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             if !ui.get_desktop_launcher_action().is_empty() {
                 a.push(("Instalação no menu", Launcher::invoke_toggle_desktop_launcher));
             }
-            a.push(("Reduzir animações", |w| {
-                w.set_reduce_motion(!w.get_reduce_motion());
-                w.invoke_preferences_changed();
-            }));
-            a.push(("Alternar modo leve", |w| {
-                w.set_low_profile(!w.get_low_profile());
-                w.invoke_preferences_changed();
-            }));
-            a.push(("Modo leve do launcher", |w| {
-                w.set_launcher_light(!w.get_launcher_light());
-                w.invoke_preferences_changed();
-            }));
-            a.push(("Sons do launcher", |w| {
-                w.set_action_sounds(!w.get_action_sounds());
-                w.invoke_preferences_changed();
-            }));
-            a.push(("Modo noturno", |w| {
-                w.set_night_silence(!w.get_night_silence());
-                w.invoke_preferences_changed();
-            }));
-            a.push(("Volume do launcher", Launcher::invoke_step_sound_volume));
-            if !ui.get_night_silence() && ui.get_sound_volume() > 0 {
-                a.push(("Ouvir iniciar jogo", |w| w.invoke_preview_action_sound(false)));
-                a.push(("Ouvir instalação pronta", |w| w.invoke_preview_action_sound(true)));
-            }
-            a.push(("Trocar perfil do jogo", |w| {
-                w.set_game_quality((w.get_game_quality() + 1) % 4);
-                w.set_low_profile(false);
-                w.invoke_preferences_changed();
-            }));
-            a.push(("Comparar perfis", |w| {
-                let show = !w.get_quality_compare();
-                w.set_quality_compare(show);
-                if show { w.invoke_load_quality_previews(); }
-            }));
             if !ui.get_download_running() && !ui.get_restoring() {
                 a.push(("Alternar downloads em segundo plano", |w| {
                     w.set_background_downloads(!w.get_background_downloads());
@@ -3195,47 +3283,133 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                     w.invoke_preferences_changed();
                 }));
             }
+        }
+        1 => {
+            a.push(("Alternar modo leve", |w| {
+                w.set_low_profile(!w.get_low_profile());
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Trocar perfil do jogo", |w| {
+                w.set_game_quality((w.get_game_quality() + 1) % 4);
+                w.set_low_profile(false);
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Comparar perfis", |w| {
+                let show = !w.get_quality_compare();
+                w.set_quality_compare(show);
+                if show { w.invoke_load_quality_previews(); }
+            }));
+        }
+        2 => {
+            a.push(("Reduzir animações", |w| {
+                w.set_reduce_motion(!w.get_reduce_motion());
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Modo leve do launcher", |w| {
+                w.set_launcher_light(!w.get_launcher_light());
+                w.invoke_preferences_changed();
+            }));
             a.push(("Trocar cidade do fundo", |w| {
                 w.set_city((w.get_city() + 1) % 3)
             }));
+            a.push(("Trocar capa", |w| {
+                w.set_cover_choice((w.get_cover_choice() + 1) % 4);
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Trocar destaque", |w| {
+                w.set_theme_accent((w.get_theme_accent() + 1) % 4);
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Contraste", |w| {
+                w.set_theme_contrast(!w.get_theme_contrast());
+                w.invoke_preferences_changed();
+            }));
+            if !ui.get_theme_contrast() {
+                a.push(("Opacidade", |w| {
+                    let next = match w.get_theme_opacity() {
+                        80 | 85 | 90 | 95 => w.get_theme_opacity() + 5,
+                        _ => 80,
+                    };
+                    w.set_theme_opacity(next);
+                    w.invoke_preferences_changed();
+                }));
+            }
+        }
+        3 => {
+            a.push(("Vinheta", |w| {
+                w.set_startup_sound(!w.get_startup_sound());
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Sons do launcher", |w| {
+                w.set_action_sounds(!w.get_action_sounds());
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Modo noturno", |w| {
+                w.set_night_silence(!w.get_night_silence());
+                w.invoke_preferences_changed();
+            }));
+            a.push(("Volume do launcher", Launcher::invoke_step_sound_volume));
+            if !ui.get_night_silence() && ui.get_sound_volume() > 0 {
+                a.push(("Ouvir vinheta", Launcher::invoke_preview_startup_sound));
+                a.push(("Ouvir iniciar jogo", |w| w.invoke_preview_action_sound(false)));
+                a.push(("Ouvir instalação pronta", |w| w.invoke_preview_action_sound(true)));
+            }
+        }
+        4 => {
+            a.push(("Alternar alertas de convite", |w| {
+                w.set_invite_notifications(!w.get_invite_notifications());
+                w.invoke_preferences_changed();
+            }));
+            if !ui.get_invite_test_pending() {
+                a.push(("Testar aviso de convite", Launcher::invoke_test_invite));
+            }
         }
         5 => {
-            a.push(("Salvar rascunho", Launcher::invoke_save_report));
-            a.push(("Abrir no GitHub", Launcher::invoke_open_issues));
-            a.push(("Recriar rascunho", Launcher::invoke_generate_report));
-        }
-        6 => {
-            if !ui.get_launch_diagnostic().is_empty() {
-                if ui.get_launch_log_available() {
-                    a.push(("Abrir log desta tentativa", |w| w.invoke_maintenance_action("play-log".into(), "".into(), "".into())));
+            let pins = [ui.get_nav_pin_1(), ui.get_nav_pin_2(), ui.get_nav_pin_3()];
+            for (i, &(toggle, promote)) in PIN_ACTIONS.iter().enumerate() {
+                let pinned = pins.contains(&(i as i32));
+                if pinned || pins[2] < 0 {
+                    a.push(toggle);
                 }
-                if !ui.get_launch_alternative().is_empty() {
-                    a.push(("Testar outro runtime", |w| w.invoke_maintenance_action("retry-runtime".into(), "".into(), "".into())));
+                if pinned && pins[0] != i as i32 {
+                    a.push(promote);
                 }
-            }
-            if ui.get_maintenance_cancel() {
-                a.push(("Cancelar manutenção", |launcher| launcher.invoke_maintenance_action("cancel".into(), "".into(), "".into())));
             }
         }
         _ => {}
     }
-    a
 }
+
+fn scrollable(ui: &Launcher) -> bool {
+    ui.get_manage_open() || ui.get_install_open() || (ui.get_launcher_mode() == 0 &&
+        (matches!(ui.get_page(), 1..=4 | 6) || ui.get_pc_check_open() || ui.get_runtime_guide_open()))
+}
+
+#[cfg(test)]
+mod pad_navigation_tests;
 
 #[derive(Default)]
 struct PadUi {
     tab: i32,
     mode: i32,
-    popup: (bool, bool, bool, bool),
+    group: i32,
+    popup: (bool, bool, bool, bool, bool),
     virtual_sequence: i32,
     showed_controller_tip: bool,
     focus: Option<&'static str>,
-    hint_key: Option<(i32, u32, Option<&'static str>, &'static str, &'static str)>,
+    hint_key: Option<(i32, u64, Option<&'static str>, &'static str, &'static str)>,
 }
 impl PadUi {
     fn switch_context(&mut self, ui: &Launcher) {
-        let popup = (ui.get_manage_open(), ui.get_manage_confirm(), ui.get_install_open(), ui.get_pc_check_open());
-        if self.tab != ui.get_page() || self.mode != ui.get_launcher_mode() || self.popup != popup {
+        let popup = (
+            ui.get_manage_open(), ui.get_manage_confirm(), ui.get_install_open(),
+            ui.get_pc_check_open(), ui.get_runtime_guide_open(),
+        );
+        let group = if ui.get_page() == 4 { ui.get_settings_group() } else { 0 };
+        if self.tab != ui.get_page() || self.mode != ui.get_launcher_mode()
+            || self.popup != popup || self.group != group
+        {
+            self.group = group;
             self.tab = ui.get_page();
             self.mode = ui.get_launcher_mode();
             self.popup = popup;
@@ -3273,8 +3447,17 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             actions.push(action);
         }
     }
+    navigate(ui, nav, actions);
+    update_controller_hint(
+        ui, nav, pad.status() == PadStatus::Connected, confirm_glyph, back_glyph, bumper_glyph,
+    );
+}
+
+// Kept independent of the physical device backend for deterministic navigation tests.
+fn navigate(ui: &Launcher, nav: &mut PadUi, actions: impl IntoIterator<Item = PadAction>) {
     for ev in actions {
-        let was_manage = nav.popup;
+        nav.switch_context(ui);
+        let previous = (nav.popup, nav.tab, nav.mode, nav.group);
         if nav.focus.is_none() {
             nav.focus = page_actions(ui).first().map(|a| a.0);
         }
@@ -3291,7 +3474,7 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             PadAction::Back if ui.get_page() == 0 && ui.get_pc_check_open() => ui.set_pc_check_open(false),
             PadAction::Back if ui.get_runtime_guide_open() => ui.set_runtime_guide_open(false),
             PadAction::Back => ui.set_page(0),
-            PadAction::ScrollPrevious | PadAction::ScrollNext if matches!(ui.get_page(), 1..=3) && !ui.get_manage_open() && !ui.get_install_open() && ui.get_launcher_mode() == 0 => {
+            PadAction::ScrollPrevious | PadAction::ScrollNext if scrollable(ui) => {
                 ui.set_pad_scroll_direction(if ev == PadAction::ScrollNext { 1 } else { -1 });
                 ui.set_pad_scroll_sequence(ui.get_pad_scroll_sequence().wrapping_add(1));
             }
@@ -3324,9 +3507,18 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             }
         }
         nav.switch_context(ui);
-        if nav.popup != was_manage { break; }
+        // A queued second confirmation belongs to the previous surface, not to
+        // the one just opened. In particular, never double-confirm a removal.
+        if ev == PadAction::Confirm || previous != (nav.popup, nav.tab, nav.mode, nav.group) { break; }
     }
-    let hint = if pad.status() == PadStatus::Connected || ui.get_launcher_mode() == 2 || ui.get_manage_open() || ui.get_install_open() {
+}
+
+fn update_controller_hint(
+    ui: &Launcher, nav: &mut PadUi, connected: bool,
+    confirm_glyph: &'static str, back_glyph: &'static str, bumper_glyph: &'static str,
+) {
+    nav.switch_context(ui);
+    let hint = if connected || ui.get_launcher_mode() == 2 || ui.get_manage_open() || ui.get_install_open() {
         let flags = [
             ui.get_invite_test_pending(),
             ui.get_action_enabled(),
@@ -3353,11 +3545,36 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
             ui.get_launcher_update_available(),
             ui.get_launcher_mode() == 2,
             ui.get_install_open(),
+            ui.get_install_can_confirm(),
+            ui.get_pc_check_open(),
+            ui.get_pc_check_busy(),
+            ui.get_launcher_auto_available(),
+            ui.get_launcher_update_ready(),
+            !ui.get_launch_diagnostic().is_empty(),
+            ui.get_launch_log_available(),
+            !ui.get_launch_alternative().is_empty(),
+            ui.get_offline(),
+            ui.get_offline_toggle_available(),
+            ui.get_maintenance_cancel(),
+            ui.get_maintenance_linux(),
+            ui.get_maintenance_busy(),
+            ui.get_has_pending_room(),
+            ui.get_pending_room_ready(),
+            !ui.get_room_link_input().is_empty(),
+            ui.get_night_silence(),
+            ui.get_sound_volume() > 0,
+            ui.get_theme_contrast(),
+            ui.get_runtime_help() == "Instalar Wine",
         ];
         let availability = flags
             .into_iter()
             .enumerate()
-            .fold(0u32, |bits, (i, enabled)| bits | (u32::from(enabled) << i));
+            .fold(0u64, |bits, (i, enabled)| bits | (u64::from(enabled) << i));
+        // Three values from -1 to 6, disjoint from action-availability flags.
+        let availability = availability
+            | ((ui.get_nav_pin_1() + 1) as u64) << 48
+            | ((ui.get_nav_pin_2() + 1) as u64) << 51
+            | ((ui.get_nav_pin_3() + 1) as u64) << 54;
         let action = primary_action_id(ui);
         let key = (ui.get_page(), availability, nav.focus, action, confirm_glyph);
         if nav.hint_key == Some(key) {
@@ -3379,14 +3596,15 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
         if ui.get_pad_focus() != focus {
             ui.set_pad_focus(focus.into());
         }
-        let help = if matches!(ui.get_page(), 1..=3) { "  ·  ←→ Rolar" } else { "" };
+        let help = if scrollable(ui) { "  ·  ←→ Rolar" } else { "" };
         match actions.iter().find(|a| Some(a.0) == nav.focus) {
             Some((label, _)) => format!("{bumper_glyph}  Abas · ↑↓  Ações · {confirm_glyph}  {label}{help}"),
             None => format!("{bumper_glyph}  Abas · ↑↓  Ações · {back_glyph}  Início"),
         }
     } else {
         nav.hint_key = None;
-        ui.set_pad_focus("".into());
+        nav.focus = None;
+        if !ui.get_pad_focus().is_empty() { ui.set_pad_focus("".into()); }
         String::new()
     };
     if hint.as_str() != ui.get_controller_hint().as_str() {
@@ -3402,6 +3620,14 @@ fn open_launcher_lock(anchor: &Path, restarting: bool) -> Result<install::Launch
             Err(error) if !restarting || Instant::now() >= deadline => return Err(error),
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
+    }
+}
+
+fn offline_status(installed: bool) -> &'static str {
+    if installed {
+        "Modo offline. A busca por novas versões está pausada."
+    } else {
+        "Para instalar o jogo, desative o modo offline em Ferramentas."
     }
 }
 
@@ -3454,6 +3680,7 @@ fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
     let _ = invites::set_desktop_identity();
     let ui = Launcher::new().context("abrir interface Slint")?;
+    ui.set_linux_host(platform == Platform::Linux);
     ui.set_platform_label(if platform == Platform::Linux {
         "Linux · jogo Windows"
     } else {
@@ -3648,7 +3875,8 @@ fn main() -> Result<()> {
         });
         if state.prefs.offline {
             state.launcher_update_message = "Modo offline: consulta do launcher pausada.".into();
-            state.message = preferences_warning.clone().unwrap_or_else(|| "Modo offline. Você pode abrir a versão instalada.".into());
+            state.message = preferences_warning.clone()
+                .unwrap_or_else(|| offline_status(state.active.is_some()).into());
         }
         state.check_launcher_catalog(tx.clone());
         // The game catalog already checks as soon as interrupted-transfer recovery finishes.
@@ -3660,6 +3888,7 @@ fn main() -> Result<()> {
     let nav = RefCell::new(PadUi::default());
     let mut progress_dirty = false;
     let mut read_next_room_link = Instant::now();
+    let mut fit_desktop = true;
     #[cfg(target_os = "linux")]
     let mut awaiting_update_ack = restarting;
     timer.start(TimerMode::Repeated, Duration::from_millis(55), move || {
@@ -3671,6 +3900,16 @@ fn main() -> Result<()> {
                     let _ = ui.hide();
                     return;
                 }
+            }
+            if std::mem::take(&mut fit_desktop) && ui.get_launcher_mode() == 0 {
+                let _ = ui.window().with_winit_window(|window| {
+                    if window.is_maximized() || window.fullscreen().is_some() { return; }
+                    let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+                    let (w, h) = size_for_monitor(window, (size.width, size.height), false);
+                    if size.width > w + 0.5 || size.height > h + 0.5 {
+                        let _ = window.request_inner_size(slint::winit_030::winit::dpi::LogicalSize::new(w, h));
+                    }
+                });
             }
             let mut model = state_timer.borrow_mut();
             if !ui.get_install_open() && let Some((asset, _, _)) = model.install_offer.take() {

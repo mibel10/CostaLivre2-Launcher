@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 140">
+  <defs>
+    <linearGradient id="sunset" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ffdf9a"/><stop offset=".56" stop-color="#ff9563"/><stop offset="1" stop-color="#ff725a"/>
+    </linearGradient>
+  </defs>
+  <!-- Hand-lettered, with no font dependency. -->
+  <g transform="translate(17 3) skewX(-7)" fill="#fff7df" fill-rule="evenodd">
+    <path d="M39 24H24v-6q0-5-4-5t-4 5v25q0 5 4 5t4-5v-7h15v7q0 17-19 17T1 43V17Q1 0 20 0t19 17Z"/>
+    <path d="M44 17Q44 0 64 0t20 17v26q0 17-20 17T44 43Zm16 0v26q0 5 4 5t4-5V17q0-5-4-5t-4 5Z"/>
+    <path d="M127 20h-15v-4q0-4-4-4t-4 4q0 4 8 8 16 7 16 19 0 17-20 17-19 0-19-16v-5h15v4q0 5 4 5 5 0 5-4 0-5-8-8-16-7-16-20 0-16 19-16 19 0 19 16Z"/>
+    <path d="M132 1h39v14h-12v44h-15V15h-12Z"/>
+    <path d="M179 1h24l10 58h-16l-1-10h-10l-1 10h-16Zm12 12-4 24h8Z"/>
+    <path d="M1 66h16v44h18v14H1ZM40 66h16v58H40ZM60 66h16l5 44 5-44h16l-10 58H70Z"/>
+    <path d="M107 66h23q16 0 16 14v3q0 9-8 12 8 2 8 12v17h-16v-17q0-6-5-6h-2v23h-16Zm16 12v12h3q5 0 5-6t-5-6Z"/>
+    <path d="M152 66h54l-4 13h-34v9h29l-3 13h-26v10h40l-4 13h-52Z"/>
+    <path d="M217 44V33Q217 0 259 0t42 34q0 22-24 41l-25 21h49v28h-85v-24q0-12 17-26l22-19q14-12 14-22 0-8-9-8-10 0-10 12v7Z" fill="url(#sunset)"/>
+    <path fill="#fff7df" d="M1 131h207v3H1z"/>
+    <path fill="#ff9266" d="M216 131h85v3h-85z"/>
+  </g>
+</svg>

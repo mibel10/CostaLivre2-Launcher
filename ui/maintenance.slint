@@ -1,4 +1,5 @@
-import { Button, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { LineEdit } from "std-widgets.slint";
+import { Action, Colors, Panel, Chapter, Note, Rule, PageScroll } from "coast.slint";
 
 export component Maintenance inherits Rectangle {
     in property <string> status;
@@ -17,80 +18,128 @@ export component Maintenance inherits Rectangle {
     in property <bool> offline-toggle-available;
     callback execute(string, string, string);
     callback toggle-offline();
+    in property <int> scroll-event;
+    in property <int> direction;
+    private property <bool> narrow: root.width < 810px;
+    private property <length> gutter: root.narrow ? 11px : 18px;
+    private property <length> margin: root.narrow ? 12px : 19px;
+    private property <length> left-width: clamp(root.width * 0.42, 253px, 560px);
 
-    ScrollView {
-        x: 21px; y: 13px; width: parent.width - 42px; height: parent.height - 26px;
-        VerticalLayout {
-            spacing: 9px; padding-right: 10px;
-            if root.launch-diagnostic != "": VerticalLayout {
-                spacing: 6px;
-                Text { text: "DIAGNÓSTICO DE ABERTURA"; color: #83ccff; font-weight: 750; font-size: 12px; }
-                Text { text: root.launch-diagnostic; color: #eaf4ff; wrap: word-wrap; font-size: 14px; }
-                if root.launch-log-available: Button {
-                    text: (root.pad-focus == "launch-log" ? "› " : "") + "Abrir log desta tentativa";
-                    clicked => { root.execute("play-log", "", ""); }
+    Panel {
+        x: 0px; y: 0px; width: root.left-width; height: 100%;
+        health := PageScroll {
+            x: root.margin; y: root.margin - 5px; width: parent.width - 2 * self.x;
+            height: parent.height - self.y - root.margin;
+            scroll-event: root.scroll-event; direction: root.direction;
+            VerticalLayout {
+                spacing: 9px; padding-right: 9px; alignment: start;
+                if root.launch-diagnostic != "": Chapter { text: "DIAGNÓSTICO DE ABERTURA"; ink: Colors.sand; }
+                if root.launch-diagnostic != "": Note { text: root.launch-diagnostic; color: Colors.text; }
+                if root.launch-diagnostic != "" && root.launch-log-available: Action {
+                    label: root.narrow ? "Abrir log da tentativa" : "Abrir log desta tentativa";
+                    primary: true; pad-focused: root.pad-focus == "launch-log"; reveal(y,h) => { health.reveal-row(y,h); }
+                    activated => { root.execute("play-log", "", ""); }
                 }
-                if root.launch-alternative != "": Button {
-                    text: (root.pad-focus == "launch-retry" ? "› " : "") + "Selecionar e testar " + root.launch-alternative;
-                    clicked => { root.execute("retry-runtime", "", ""); }
+                if root.launch-diagnostic != "" && root.launch-alternative != "": Action {
+                    label: "Selecionar e testar " + root.launch-alternative;
+                    pad-focused: root.pad-focus == "launch-retry"; reveal(y,h) => { health.reveal-row(y,h); }
+                    activated => { root.execute("retry-runtime", "", ""); }
                 }
-                if root.launch-alternative != "": Text {
-                    text: "Esse teste muda o runtime selecionado sem misturar os saves dos dois perfis.";
-                    color: #a7b9d5; wrap: word-wrap;
+                if root.launch-diagnostic != "" && root.launch-alternative != "": Note {
+                    text: "O teste troca o runtime. Os saves dos dois perfis continuam separados.";
                 }
-            }
-            Text { text: "PRONTIDÃO E CONEXÃO"; color: #83ccff; font-weight: 750; font-size: 12px; }
-            Text {
-                text: root.status; color: #eaf4ff; wrap: word-wrap; font-size: 14px;
-            }
-            CheckBox {
-                text: "Modo offline do launcher"; checked: root.offline; enabled: root.offline-toggle-available;
-                toggled => { root.toggle-offline(); }
-            }
-            Text { text: "Não consulta releases nem tenta sincronizar amigos. O jogo instalado continua disponível."; color: #a7b9d5; wrap: word-wrap; }
-            Button { text: "Verificar prontidão e saves"; enabled: !root.busy; clicked => { root.execute("verify", "", ""); } }
-            if root.linux: Text { text: root.runtime; color: #a7b9d5; wrap: word-wrap; }
-            if root.linux: HorizontalLayout {
-                spacing: 6px;
-                Button { text: "Usar Wine"; enabled: !root.busy; clicked => { root.execute("wine", "", ""); } }
-                Button { text: "Usar Proton"; enabled: !root.busy; clicked => { root.execute("proton", "", ""); } }
-            }
-            Text { text: "INSTALAÇÃO E BACKUPS"; color: #83ccff; font-weight: 750; font-size: 12px; }
-            Text { text: root.location; color: #a7b9d5; wrap: word-wrap; }
-            Button { text: "Criar backup dos saves locais"; enabled: !root.busy; clicked => { root.execute("backup", "", ""); } }
-            Text {
-                text: "Informe o caminho completo do arquivo do pacote, ou um diretório novo para a cópia da instalação.";
-                color: #a7b9d5; wrap: word-wrap;
-            }
-            path := LineEdit {
-                placeholder-text: "Caminho absoluto"; enabled: !root.busy;
-            }
-            proof := LineEdit {
-                placeholder-text: "Código SHA-256 do PC de origem (para importar sem internet)";
-                enabled: !root.busy;
-            }
-            if root.fingerprint != "": LineEdit {
-                text: root.fingerprint; read-only: true;
-            }
-            HorizontalLayout {
-                spacing: 6px;
-                Button {
-                    text: "Exportar pacote"; enabled: !root.busy && !root.offline && path.text != "";
-                    clicked => { root.execute("export", path.text, ""); }
+                if root.launch-diagnostic != "": Rule {}
+                Chapter { text: "CONEXÃO"; }
+                Note { text: root.status; color: Colors.text; }
+                Action {
+                    label: root.offline ? "Modo offline · ligado" : "Modo offline · desligado";
+                    choice: true; active: root.offline; available: root.offline-toggle-available;
+                    pad-focused: root.pad-focus == "tools-offline"; reveal(y,h) => { health.reveal-row(y,h); }
+                    activated => { root.toggle-offline(); }
                 }
-                Button {
-                    text: "Importar pacote"; enabled: !root.busy && path.text != "";
-                    clicked => { root.execute("import", path.text, proof.text); }
+                Note { text: "Offline, o launcher pausa a busca de versões e a sincronização de amigos. Ainda é possível jogar se já houver uma instalação válida."; }
+                Action {
+                    label: "Verificar prontidão e saves"; available: !root.busy;
+                    pad-focused: root.pad-focus == "tools-verify"; reveal(y,h) => { health.reveal-row(y,h); }
+                    activated => { root.execute("verify", "", ""); }
+                }
+                if root.linux: Chapter { text: "COMPATIBILIDADE LINUX"; }
+                if root.linux: Note { text: root.runtime; }
+                if root.linux: runtimes := HorizontalLayout {
+                    spacing: 6px; height: 42px;
+                    Action {
+                        label: "Usar Wine"; available: !root.busy; horizontal-stretch: 1;
+                        pad-focused: root.pad-focus == "tools-wine"; reveal(y,h) => { health.reveal-row(runtimes.y,h); }
+                        activated => { root.execute("wine", "", ""); }
+                    }
+                    Action {
+                        label: "Usar Proton"; available: !root.busy; horizontal-stretch: 1;
+                        pad-focused: root.pad-focus == "tools-proton"; reveal(y,h) => { health.reveal-row(runtimes.y,h); }
+                        activated => { root.execute("proton", "", ""); }
+                    }
                 }
             }
-            Button {
-                text: "Copiar instalação e trocar de pasta"; enabled: !root.busy && path.text != "";
-                clicked => { root.execute("move", path.text, ""); }
+        }
+    }
+    Panel {
+        x: root.left-width + root.gutter; y: 0px; width: parent.width - self.x; height: 100%;
+        files := PageScroll {
+            x: root.margin; y: root.margin - 5px; width: parent.width - 2 * self.x;
+            height: parent.height - self.y - root.margin - (root.cancel-available ? 53px : 0px);
+            scroll-event: root.scroll-event; direction: root.direction;
+            VerticalLayout {
+                spacing: 9px; padding-right: 9px; alignment: start;
+                Chapter { text: "BIBLIOTECA E BACKUPS"; }
+                Note { text: root.location; color: Colors.text; wrap: char-wrap; }
+                Action {
+                    label: "Criar backup dos saves locais"; available: !root.busy;
+                    pad-focused: root.pad-focus == "tools-backup"; reveal(y,h) => { files.reveal-row(y,h); }
+                    activated => { root.execute("backup", "", ""); }
+                }
+                Rule {}
+                Chapter { text: "TRANSFERIR INSTALAÇÃO"; }
+                Note { text: "Informe o caminho completo do arquivo do pacote ou uma nova pasta para a cópia do jogo."; }
+                path := LineEdit { placeholder-text: "Caminho absoluto"; enabled: !root.busy; height: 39px;
+                    accessible-label: "Caminho absoluto do pacote ou da nova pasta";
+                    changed has-focus => { if self.has-focus { files.reveal-row(self.y, self.height); } }
+                }
+                Note { text: "Para importar offline, confira o SHA-256 no computador de origem."; }
+                proof := LineEdit { placeholder-text: "SHA-256 de origem"; enabled: !root.busy; height: 39px;
+                    accessible-label: "Código SHA-256 de origem";
+                    changed has-focus => { if self.has-focus { files.reveal-row(self.y, self.height); } }
+                }
+                if root.fingerprint != "": LineEdit { text: root.fingerprint; read-only: true;
+                    accessible-label: "SHA-256 do pacote";
+                    changed has-focus => { if self.has-focus { files.reveal-row(self.y, self.height); } }
+                }
+                transfer := HorizontalLayout {
+                    spacing: 6px; height: 42px;
+                    Action {
+                        label: root.narrow ? "Exportar" : "Exportar pacote"; available: !root.busy && !root.offline && path.text != "";
+                        horizontal-stretch: 1; reveal(y,h) => { files.reveal-row(transfer.y,h); }
+                        activated => { root.execute("export", path.text, ""); }
+                    }
+                    Action {
+                        label: root.narrow ? "Importar" : "Importar pacote"; available: !root.busy && path.text != "";
+                        horizontal-stretch: 1; reveal(y,h) => { files.reveal-row(transfer.y,h); }
+                        activated => { root.execute("import", path.text, proof.text); }
+                    }
+                }
+                Action {
+                    label: root.narrow ? "Copiar e trocar de pasta" : "Copiar instalação e trocar de pasta";
+                    available: !root.busy && path.text != "";
+                    reveal(y,h) => { files.reveal-row(y,h); }
+                    activated => { root.execute("move", path.text, ""); }
+                }
+                Note { text: "A pasta antiga fica intacta. A troca só acontece depois de validar a cópia."; }
+                Chapter { text: "HISTÓRICO DE MANUTENÇÃO"; }
+                Note { text: root.history; }
             }
-            Text { text: "A pasta antiga fica intacta. Após validar a cópia, o launcher passa a usar o novo local."; color: #a7b9d5; wrap: word-wrap; }
-            if root.cancel-available: Button { text: "Cancelar manutenção"; clicked => { root.execute("cancel", "", ""); } }
-            Text { text: "HISTÓRICO DE MANUTENÇÃO"; color: #83ccff; font-weight: 750; font-size: 12px; }
-            Text { text: root.history; color: #a7b9d5; wrap: word-wrap; }
+        }
+        if root.cancel-available: Action {
+            x: root.margin; y: parent.height - self.height - root.margin; width: parent.width - 2 * self.x;
+            label: "Cancelar manutenção"; destructive: true; pad-focused: root.pad-focus == "tools-cancel";
+            activated => { root.execute("cancel", "", ""); }
         }
     }
 }

@@ -1,0 +1,407 @@
+//! UI navigation tests exercise the same dispatch code as gilrs. No actual user,
+//! network, installation, controller device or rendering backend is required.
+use super::*;
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+use slint::platform::{Platform as SlintPlatform, WindowAdapter};
+
+struct Offscreen;
+impl SlintPlatform for Offscreen {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+        Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+    }
+}
+
+#[test]
+fn desktop_and_mini_restore_at_logical_monitor_size() {
+    let desktop = (1120.0, 670.0);
+    for (display, expected) in [
+        (Some((1366.0, 768.0)), desktop),
+        (Some((1366.0 / 1.25, 768.0 / 1.25)), (1060.0, 526.0)),
+        (Some((1024.0, 600.0)), (992.0, 520.0)),
+        (Some((1920.0, 1080.0)), desktop),
+        (None, desktop),
+    ] {
+        assert_eq!(fit_launcher_size(desktop, display, false), expected);
+        assert_eq!(
+            fit_launcher_size((478.0, 330.0), display, true),
+            (478.0, 330.0)
+        );
+    }
+    assert_eq!(
+        fit_launcher_size((900.0, 610.0), Some((1920.0, 1080.0)), false),
+        (900.0, 610.0)
+    );
+    assert!(offline_status(false).contains("instalar"));
+    assert!(!offline_status(false).contains("versão instalada"));
+}
+
+fn sync(ui: &Launcher, nav: &mut PadUi) {
+    slint::platform::update_timers_and_animations();
+    update_controller_hint(ui, nav, true, "A", "B", "LB/RB");
+}
+
+fn press(ui: &Launcher, nav: &mut PadUi, action: PadAction) {
+    navigate(ui, nav, [action]);
+    sync(ui, nav);
+}
+
+fn select(ui: &Launcher, nav: &mut PadUi, key: &str) {
+    sync(ui, nav);
+    for _ in 0..=page_actions(ui).len() {
+        if ui.get_pad_focus().as_str() == key {
+            return;
+        }
+        press(ui, nav, PadAction::NextAction);
+    }
+    panic!("focus {key} not reachable on page {}", ui.get_page());
+}
+
+fn check_unique_targets(ui: &Launcher) {
+    let mut targets = std::collections::HashSet::new();
+    for (label, _) in page_actions(ui) {
+        let key = action_focus_key(label);
+        assert!(!key.is_empty(), "missing focus key: {label}");
+        assert!(targets.insert(key), "ambiguous focus key: {key}");
+    }
+}
+
+#[test]
+fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
+    use PadAction::{Back, Confirm, NextTab, PreviousTab, ScrollNext};
+    slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+    let ui = Launcher::new().unwrap();
+    ui.set_reduce_motion(true);
+    ui.set_action_text("Jogar".into());
+    ui.set_action_enabled(true);
+    ui.set_install_can_confirm(false);
+    ui.set_pc_check_busy(false);
+    ui.set_manage_installed(true);
+    ui.set_manage_allowed(true);
+    ui.set_can_repair(true);
+    ui.set_social_sync_enabled(true);
+    ui.set_launcher_auto_available(true);
+    ui.set_launcher_can_check(true);
+    ui.set_offline_toggle_available(true);
+    ui.set_maintenance_linux(true);
+    ui.set_maintenance_busy(false);
+    let mut nav = PadUi::default();
+    sync(&ui, &mut nav);
+    assert_eq!(ui.get_pad_focus(), "play");
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let trace = events.clone();
+    ui.on_maintenance_action(move |op, _, _| trace.borrow_mut().push(op.to_string()));
+    let removals = Rc::new(Cell::new(0));
+    let count = removals.clone();
+    ui.on_manage_action(move |op| {
+        if op == "uninstall" {
+            count.set(count.get() + 1);
+        }
+    });
+
+    for page in 0..7 {
+        ui.set_page(page);
+        sync(&ui, &mut nav);
+        check_unique_targets(&ui);
+    }
+    ui.set_page(0);
+    select(&ui, &mut nav, "pc-open");
+    press(&ui, &mut nav, Confirm);
+    assert!(ui.get_pc_check_open());
+    select(&ui, &mut nav, "pc-video");
+    ui.set_pc_check_busy(true);
+    sync(&ui, &mut nav);
+    assert_eq!(ui.get_pad_focus(), "pc-back");
+    let seq = ui.get_pad_scroll_sequence();
+    press(&ui, &mut nav, ScrollNext);
+    assert_eq!(ui.get_pad_scroll_sequence(), seq + 1);
+    press(&ui, &mut nav, Back);
+    assert!(!ui.get_pc_check_open());
+
+    ui.set_runtime_help("Instalar Wine".into());
+    select(&ui, &mut nav, "status");
+    press(&ui, &mut nav, Confirm);
+    assert!(ui.get_runtime_guide_open());
+    assert_eq!(ui.get_pad_focus(), "runtime-back");
+    press(&ui, &mut nav, Back);
+    assert!(!ui.get_runtime_guide_open());
+    ui.set_runtime_help("".into());
+    ui.set_offline(true);
+    assert!(
+        !page_actions(&ui)
+            .iter()
+            .any(|&(name, _)| name == "Buscar update")
+    );
+    select(&ui, &mut nav, "status");
+    press(&ui, &mut nav, Confirm);
+    assert_eq!(ui.get_page(), 6);
+    assert!(
+        ui.get_offline(),
+        "a shortcut never enables network access by itself"
+    );
+    press(&ui, &mut nav, Back);
+    select(&ui, &mut nav, "mode-updates");
+    press(&ui, &mut nav, Confirm);
+    assert_eq!(ui.get_page(), 3);
+    assert!(
+        !page_actions(&ui)
+            .iter()
+            .any(|&(name, _)| name == "Buscar atualização")
+    );
+
+    ui.set_offline(false);
+    ui.set_page(2);
+    ui.set_room_link_input("convite local de teste".into());
+    let received = Rc::new(Cell::new(false));
+    let flag = received.clone();
+    ui.on_stage_room_link(move |text| flag.set(text == "convite local de teste"));
+    select(&ui, &mut nav, "friends-stage");
+    press(&ui, &mut nav, Confirm);
+    assert!(received.get());
+    ui.set_has_pending_room(true);
+    ui.set_pending_room_ready(true);
+    select(&ui, &mut nav, "friends-enter-room");
+    ui.set_pending_room_ready(false);
+    sync(&ui, &mut nav);
+    assert_ne!(ui.get_pad_focus(), "friends-enter-room");
+
+    ui.set_page(4);
+    ui.set_settings_group(0);
+    for index in 0..6 {
+        sync(&ui, &mut nav);
+        assert_eq!(ui.get_settings_group(), index);
+        check_unique_targets(&ui);
+        select(&ui, &mut nav, "settings-section");
+        press(&ui, &mut nav, Confirm);
+    }
+    assert_eq!(ui.get_settings_group(), 0);
+    ui.set_desktop_launcher_action("Remover launcher do menu".into());
+    let asks = Rc::new(Cell::new(0));
+    let requests = asks.clone();
+    let weak = ui.as_weak();
+    ui.on_toggle_desktop_launcher(move || {
+        requests.set(requests.get() + 1);
+        weak.unwrap().set_confirm_desktop_removal(true);
+    });
+    select(&ui, &mut nav, "settings-launcher-desktop");
+    navigate(&ui, &mut nav, [Confirm, Confirm]);
+    sync(&ui, &mut nav);
+    assert_eq!(
+        asks.get(),
+        1,
+        "same-tick confirmations cannot remove a desktop entry"
+    );
+    assert!(ui.get_confirm_desktop_removal());
+    select(&ui, &mut nav, "settings-beta");
+    ui.set_settings_group(2); // a mouse changed sections before confirmation
+    sync(&ui, &mut nav);
+    assert_eq!(ui.get_pad_focus(), "settings-section");
+    assert!(!ui.get_beta());
+    assert!(!ui.get_confirm_desktop_removal());
+    select(&ui, &mut nav, "settings-cover");
+    press(&ui, &mut nav, Confirm);
+    assert_eq!(ui.get_cover_choice(), 1);
+    select(&ui, &mut nav, "settings-contrast");
+    press(&ui, &mut nav, Confirm);
+    assert!(
+        !page_actions(&ui)
+            .iter()
+            .any(|&(name, _)| name == "Opacidade")
+    );
+
+    ui.set_settings_group(4);
+    select(&ui, &mut nav, "settings-invites");
+    press(&ui, &mut nav, Confirm);
+    assert!(ui.get_invite_notifications());
+    ui.set_settings_group(5);
+    for id in [3, 6, 2] {
+        select(&ui, &mut nav, &format!("pin-{id}"));
+        press(&ui, &mut nav, Confirm);
+    }
+    assert_eq!(ui.invoke_ordered_page(0), 3);
+    assert!(
+        !page_actions(&ui)
+            .iter()
+            .any(|&(name, _)| action_focus_key(name) == "pin-0")
+    );
+    select(&ui, &mut nav, "promote-6");
+    press(&ui, &mut nav, Confirm);
+    assert_eq!(ui.invoke_ordered_page(0), 6);
+    ui.set_page(6);
+    press(&ui, &mut nav, NextTab);
+    assert_eq!(ui.get_page(), 3);
+    press(&ui, &mut nav, PreviousTab);
+    assert_eq!(ui.get_page(), 6);
+    select(&ui, &mut nav, "tools-verify");
+    press(&ui, &mut nav, Confirm);
+    assert_eq!(&*events.borrow(), &["verify"]);
+    ui.set_maintenance_busy(true);
+    sync(&ui, &mut nav);
+    assert_ne!(ui.get_pad_focus(), "tools-verify");
+    ui.set_maintenance_cancel(true);
+    select(&ui, &mut nav, "tools-cancel");
+    press(&ui, &mut nav, Confirm);
+    assert_eq!(&*events.borrow(), &["verify", "cancel"]);
+
+    ui.set_page(0);
+    sync(&ui, &mut nav);
+    select(&ui, &mut nav, "manage");
+    press(&ui, &mut nav, Confirm);
+    assert!(ui.get_manage_open());
+    select(&ui, &mut nav, "manage-remove");
+    navigate(&ui, &mut nav, [Confirm, PadAction::NextAction, Confirm]);
+    sync(&ui, &mut nav);
+    assert!(ui.get_manage_confirm());
+    assert_eq!(ui.get_pad_focus(), "manage-keep");
+    assert_eq!(removals.get(), 0);
+    select(&ui, &mut nav, "manage-confirm");
+    ui.set_manage_allowed(false);
+    sync(&ui, &mut nav);
+    assert!(!ui.get_manage_confirm());
+    assert_eq!(removals.get(), 0);
+    press(&ui, &mut nav, Back);
+    ui.set_install_open(true);
+    sync(&ui, &mut nav);
+    assert_eq!(ui.get_pad_focus(), "install-back");
+    assert!(
+        !page_actions(&ui)
+            .iter()
+            .any(|&(name, _)| name == "Confirmar instalação")
+    );
+    ui.set_install_can_confirm(true);
+    select(&ui, &mut nav, "install-confirm");
+    ui.set_install_can_confirm(false);
+    sync(&ui, &mut nav);
+    assert_eq!(ui.get_pad_focus(), "install-back");
+    press(&ui, &mut nav, Back);
+    ui.set_can_cancel_transfer(true);
+    for mode in [1, 2] {
+        ui.invoke_set_mode(mode);
+        select(&ui, &mut nav, "couch-cancel");
+        press(&ui, &mut nav, Back);
+        assert_eq!(ui.get_launcher_mode(), 0);
+    }
+    update_controller_hint(&ui, &mut nav, false, "A", "B", "LB/RB");
+    assert!(ui.get_pad_focus().is_empty());
+    assert!(ui.get_controller_hint().is_empty());
+}
+
+// A separate test process isolates both the Slint platform singleton and the
+// real app's data directory. No account, network, game or active profile.
+#[cfg(target_os = "linux")]
+#[test]
+fn offline_main_renders_and_persists_the_selected_city() {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use slint::{LogicalPosition, PhysicalSize, Rgb8Pixel};
+
+    const CHILD: &str = "CL2_OFFLINE_UI_SANDBOX";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::Builder::new()
+            .prefix("cl2-ui-")
+            .tempdir()
+            .unwrap();
+        let data = home.path().join("data");
+        let library = data.join("costa-livre-2-launcher");
+        fs::create_dir_all(&library).unwrap();
+        let prefs = Preferences {
+            offline: true,
+            reduce_motion: true,
+            ..Preferences::default()
+        };
+        write_preferences(&library, &prefs).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .env_clear()
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", &data)
+            .env(CHILD, &library)
+            .env("LANG", "C.UTF-8")
+            .env("PATH", "/usr/bin:/bin");
+        if let Some(to) = std::env::var_os("CL2_UI_PREVIEW_DIR") {
+            child.env("CL2_UI_PREVIEW_DIR", to);
+        }
+        let output = child
+            .args([
+                "--exact",
+                "pad_navigation_tests::offline_main_renders_and_persists_the_selected_city",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (saved, err) = read_preferences(&library);
+        assert!(err.is_none() && saved.offline);
+        assert_eq!(
+            saved.city, 1,
+            "city preference passes through the real Rust binding"
+        );
+        assert!(
+            saved.beta,
+            "the real beta toggle persists without leaving offline mode"
+        );
+        return;
+    }
+    let library = install::default_root();
+    assert_eq!(library, PathBuf::from(std::env::var_os(CHILD).unwrap()));
+    let (prefs, err) = read_preferences(&library);
+    assert!(prefs.offline && err.is_none());
+
+    struct MainWindow(Rc<MinimalSoftwareWindow>);
+    impl SlintPlatform for MainWindow {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+        fn run_event_loop(&self) -> Result<(), slint::PlatformError> {
+            let window = &self.0;
+            window.set_size(PhysicalSize::new(1366, 768));
+            let tap = |x, y| {
+                let position = LogicalPosition::new(x, y);
+                let button = PointerEventButton::Left;
+                window.dispatch_event(WindowEvent::PointerMoved { position });
+                window.dispatch_event(WindowEvent::PointerPressed { position, button });
+                window.dispatch_event(WindowEvent::PointerReleased { position, button });
+                slint::platform::update_timers_and_animations();
+            };
+            let frame = |name: &str| {
+                slint::platform::update_timers_and_animations();
+                window.request_redraw();
+                let mut pixels = vec![Rgb8Pixel::default(); 1366 * 768];
+                assert!(window.draw_if_needed(|renderer| {
+                    renderer.render(&mut pixels, 1366);
+                }));
+                assert!(pixels.iter().filter(|p| p.r > 180 && p.g > 120).count() > 1000);
+                if let Some(path) = std::env::var_os("CL2_UI_PREVIEW_DIR") {
+                    use std::io::Write;
+                    let dir = PathBuf::from(path);
+                    fs::create_dir_all(&dir).unwrap();
+                    let mut file =
+                        std::io::BufWriter::new(fs::File::create(dir.join(name)).unwrap());
+                    write!(file, "P6\n1366 768\n255\n").unwrap();
+                    for pixel in &pixels {
+                        file.write_all(&[pixel.r, pixel.g, pixel.b]).unwrap();
+                    }
+                    file.flush().unwrap();
+                }
+            };
+            frame("49-linux-offline-inicio.ppm");
+            tap(1140.0, 425.0); // Configurar conexão
+            frame("53-linux-offline-conexao.ppm");
+            tap(73.0, 35.0); // Jogo
+            frame("54-linux-offline-volta.ppm");
+            tap(490.0, 649.0); // Calado
+            frame("50-linux-offline-calado.ppm");
+            tap(570.0, 35.0); // Opções
+            frame("51-linux-offline-opcoes.ppm");
+            tap(455.0, 380.0); // Receber versões beta do jogo
+            frame("52-linux-offline-beta.ppm");
+            Ok(())
+        }
+    }
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(MainWindow(window))).unwrap();
+    super::main().unwrap();
+}
