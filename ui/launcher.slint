@@ -152,6 +152,15 @@ export component Launcher inherits Window {
     in property <string> radar-cities;
     in property <string> radar-missions;
     in property <string> recovery-message;
+    in property <string> rollback-explanation;
+    in property <string> refresh-wait;
+    in property <bool> importing;
+    in property <bool> inspecting;
+    private property <string> cancel-label: root.importing ? "Cancelar importação" : root.inspecting ? "Cancelar verificação" : "Cancelar download";
+    private property <bool> can-refresh: !root.busy && !root.offline && root.refresh-wait == "";
+    private property <int> offer-reveal: 0;
+    public function view-offer() { root.offer-reveal += 1; }
+    private property <bool> has-offer: root.presence-current >= 0 && root.offer.id != "";
     in property <string> launch-diagnostic;
     in property <bool> launch-log-available;
     in property <string> launch-alternative;
@@ -207,7 +216,9 @@ export component Launcher inherits Window {
     in property <string> install-verb: "Instalar";
     callback install-confirmed();
     changed install-open => { Colors.modal-open = root.install-open || root.manage-open; }
-    private property <string> phase-title: root.transfer-stage == 1 ? "1 de 3 · Baixando" :
+    out property <string> phase-title: root.inspecting ? "Verificando arquivos" :
+        root.importing && root.transfer-stage == 1 ? "Lendo pacote local" :
+        root.transfer-stage == 1 ? "1 de 3 · Baixando" :
         root.transfer-stage == 2 ? "2 de 3 · Verificando" : root.transfer-stage == 3 ? "3 de 3 · Instalando" : "";
     in property <bool> manage-allowed;
     in-out property <bool> manage-open;
@@ -375,7 +386,7 @@ export component Launcher inherits Window {
     private property <string> status-action: root.committing-transfer ? "Consolidando" : root.download-running ?
         (root.can-cancel-transfer ? "Cancelar" : "Cancelando") : root.runtime-help != "" ? root.runtime-help :
         root.recovery-message != "" && root.can-rollback ? "Recuperar" :
-        root.has-release-link ? "Notas da versão ↗" : root.offline ? "Configurar conexão" : "Buscar atualização";
+        root.has-release-link ? "Notas da versão ↗" : root.offline ? "Configurar conexão" : root.refresh-wait != "" ? root.refresh-wait : "Buscar atualização";
     private property <string> channel: root.offline ? "Offline" : root.release-channel;
     private property <string> city-label: root.districts[root.art-city];
     private property <string> pct: round(clamp(root.progress, 0, 1) * 100) + "%";
@@ -500,8 +511,10 @@ export component Launcher inherits Window {
             Text {
                 x: parent.edge; y: version.y + (parent.dense ? 28px : 37px);
                 width: parent.sub; height: min(95px, status-line.y - self.y - 7px);
-                wrap: word-wrap; overflow: elide; accessible-role: text; accessible-label: root.status-text;
-                text: root.status-text; color: root.warning && !root.transferring ? Colors.warning : Colors.muted;
+                wrap: word-wrap; overflow: elide; accessible-role: text; accessible-label: self.text;
+                text: root.library-notice ? root.visible-toast : root.status-text;
+                color: root.library-notice ? (root.toast-warning ? Colors.warning : Colors.accent) :
+                    root.warning && !root.transferring ? Colors.warning : Colors.muted;
                 font-size: parent.dense ? 13px : 14px;
             }
             status-line := Rectangle {
@@ -518,7 +531,9 @@ export component Launcher inherits Window {
                 x: parent.edge; y: quicks.y - (parent.dense ? 50px : 75px);
                 width: parent.sub; height: parent.line;
                 label: root.status-action; pad-focused: root.pad-focus == "status";
-                active: root.warning; available: root.can-cancel-transfer || !root.busy;
+                active: root.warning; available: root.can-cancel-transfer || (!root.busy &&
+                    (root.refresh-wait == "" || root.offline || root.has-release-link || root.runtime-help != "" ||
+                    (root.recovery-message != "" && root.can-rollback)));
                 activated => {
                     if root.can-cancel-transfer { root.cancel-transfer(); }
                     else if root.runtime-help != "" { root.show-runtime-guide(); }
@@ -763,12 +778,20 @@ export component Launcher inherits Window {
                     pad-focused: root.pad-focus == "friends-refresh"; label: root.social-loading ? "Atualizando…" : "Sincronizar";
                     primary: true; available: root.social-sync-enabled; activated => { root.social-refresh(); }
                 }
+                if root.has-offer: Action {
+                    x: root.pad; y: root.pad + 43px; width: parent.width - 2 * self.x; height: 36px;
+                    label: "Convite de " + root.offer.label; active: true;
+                    accessible-label: "Ver convite de " + root.offer.label + " para " + root.offer.detail;
+                    pad-focused: root.pad-focus == "friends-offer-view";
+                    activated => { root.view-offer(); }
+                }
                 people := PageScroll {
-                    x: root.pad; y: root.pad + 52px; width: parent.width - 2 * self.x; height: parent.height - self.y - root.pad;
+                    private property <int> reveal-request: root.offer-reveal;
+                    changed reveal-request => { self.viewport-y = 0px; }
+                    x: root.pad; y: root.pad + (root.has-offer ? 87px : 52px); width: parent.width - 2 * self.x; height: parent.height - self.y - root.pad;
                     scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
                     VerticalLayout {
                         spacing: 9px; alignment: start; padding-right: 10px;
-                        if root.social-message != "": Note { text: root.social-message; }
                         if root.presence-current >= 0 && (root.offer.id != "" || root.more-offers): offer-box := VerticalLayout {
                             spacing: 6px;
                             Chapter { text: "CONVITES RECEBIDOS"; }
@@ -783,14 +806,14 @@ export component Launcher inherits Window {
                             if root.offer.id != "": HorizontalLayout {
                                 height: 40px; spacing: 6px;
                                 Action {
-                                    label: "Entrar"; primary: true;
+                                    label: "Entrar"; primary: true; accessible-label: "Entrar com " + root.offer.label;
                                     pad-focused: root.pad-focus == "friends-offer-accept";
                                     available: root.social-sync-enabled && root.offer-joinable;
                                     reveal(y,h) => { people.reveal-row(offer-box.y,offer-box.height); }
                                     activated => { root.social-submit("accept",root.offer.id); }
                                 }
                                 Action {
-                                    label: "Recusar"; available: root.social-sync-enabled;
+                                    label: "Recusar"; accessible-label: "Recusar convite de " + root.offer.label; available: root.social-sync-enabled;
                                     pad-focused: root.pad-focus == "friends-offer-decline";
                                     reveal(y,h) => { people.reveal-row(offer-box.y,offer-box.height); }
                                     activated => { root.social-submit("decline",root.offer.id); }
@@ -799,6 +822,7 @@ export component Launcher inherits Window {
                             if !root.offer-joinable: Note { text: "Para entrar, abra Online no jogo, escolha seu nome e saia da sala atual."; }
                             Rule {}
                         }
+                        if root.social-message != "": Note { text: root.social-message; }
                         if root.presence-current >= 0 && (root.recipient.id != "" || root.more-recipients): send-box := VerticalLayout {
                             spacing: 6px;
                             private property <int> selection: root.friend-picked;
@@ -924,7 +948,7 @@ export component Launcher inherits Window {
                     VerticalLayout {
                         spacing: 9px; padding-right: 10px; alignment: start;
                         Chapter { text: "AÇÕES"; }
-                        Action { label: "Buscar atualização"; primary: true; available: !root.busy && !root.offline;
+                        Action { label: root.refresh-wait != "" && !root.offline ? root.refresh-wait : "Buscar atualização"; primary: true; available: root.can-refresh;
                             pad-focused: root.pad-focus == "update-refresh"; reveal(y, h) => { operations.reveal-row(y, h); }
                             activated => { root.refresh(); } }
                         Action { label: "Reparar instalação"; available: root.can-repair;
@@ -935,13 +959,12 @@ export component Launcher inherits Window {
                             available: root.can-rollback; active: root.confirm-recovery; activated => { root.rollback(); } }
                         if root.transferring: Action {
                             pad-focused: root.pad-focus == "update-cancel"; reveal(y, h) => { operations.reveal-row(y, h); }
-                            label: root.committing-transfer ? "Consolidando" : !root.can-cancel-transfer ? "Cancelando" : "Cancelar download";
+                            label: root.committing-transfer ? "Consolidando" : !root.can-cancel-transfer ? "Cancelando" : root.cancel-label;
                             available: root.can-cancel-transfer; destructive: true; activated => { root.cancel-transfer(); }
                         }
                         if root.recovery-message != "": Tag { text: "RECUPERAÇÃO"; color: Colors.sand; }
                         if root.recovery-message != "": Note {
-                            text: root.recovery-message + (root.can-rollback ? " Os saves transacionais conhecidos são copiados antes da troca. Preferências legadas do sistema e dados em nuvem ficam de fora."
-                                : " Não há versão anterior disponível para restaurar."); }
+                            text: root.recovery-message + " " + root.rollback-explanation; }
                         if root.offline: Note { text: "Para buscar versões, desligue o modo offline em Ferramentas."; color: Colors.sand; }
                     }
                 }
@@ -1371,7 +1394,7 @@ export component Launcher inherits Window {
                 height: tv.step * 3 + 18px; spacing: 9px;
                 Action {
                     height: tv.step; size: tv.font; destructive: root.can-cancel-transfer;
-                    label: root.can-cancel-transfer ? "Cancelar download" : root.launch-diagnostic != "" ? "Diagnóstico" : "Atualizações";
+                    label: root.can-cancel-transfer ? root.cancel-label : root.launch-diagnostic != "" ? "Diagnóstico" : "Atualizações";
                     pad-focused: root.pad-focus == (root.can-cancel-transfer ? "couch-cancel" : root.launch-diagnostic != "" ? "launch-diagnosis" : "mode-updates");
                     activated => { if root.can-cancel-transfer { root.cancel-transfer(); } else { root.set-page-with-mode(root.launch-diagnostic != "" ? 6 : 3); } }
                 }
@@ -1397,8 +1420,9 @@ export component Launcher inherits Window {
         }
     }
 
-    // Non-blocking notices stay clear of the play/confirm buttons and modal content.
-    if !root.install-open && !root.manage-open && !root.pc-check-open && !root.runtime-guide-open: Panel {
+    // In the library, keep the selected version and channel visible while a notice is up.
+    private property <bool> library-notice: root.launcher-mode == 0 && root.page == 0 && root.visible-toast != "";
+    if !root.library-notice && !root.install-open && !root.manage-open && !root.pc-check-open && !root.runtime-guide-open: Panel {
         width: min(420px, parent.width - root.content-x * 2);
         height: root.launcher-mode == 1 ? 44px : 53px;
         x: parent.width - self.width - root.content-x;

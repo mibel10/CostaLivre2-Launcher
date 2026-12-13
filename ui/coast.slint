@@ -288,22 +288,16 @@ export component Etapas inherits Rectangle {
     in property <int> stage;
     height: 8px;
     accessible-role: progress-indicator;
-    accessible-label: "Baixando, verificando e instalando";
+    accessible-label: "Progresso da transferência";
     accessible-value: clamp(root.amount, 0, 1);
     accessible-value-minimum: 0.0;
     accessible-value-maximum: 1.0;
-    for i in 3: Rectangle {
-        x: (root.width + 5px) * i / 3; y: 0px; width: (root.width - 10px) / 3; height: root.height;
-        clip: true; border-radius: 3px; background: root.stage == i + 1 ? Colors.accent.with-alpha(0.25) : Colors.border;
-        Rectangle {
-            x: 0px; y: 0px; height: parent.height; border-radius: 3px;
-            width: parent.width * (root.stage == 0 ? clamp(root.amount, 0, 1) :
-                i == 0 ? clamp(root.amount / 0.72, 0, 1) :
-                i == 1 ? (root.stage >= 3 ? 1 : 0) :
-                clamp((root.amount - 0.73) / 0.27, 0, 1));
-            background: Colors.accent;
-            animate width { duration: Colors.animate-ui ? 160ms : 0ms; easing: ease-out; }
-        }
+    clip: true; border-radius: 3px; background: Colors.border;
+    Rectangle {
+        x: 0px; y: 0px; height: parent.height; border-radius: 3px;
+        width: parent.width * clamp(root.amount, 0, 1);
+        background: Colors.accent;
+        animate width { duration: Colors.animate-ui ? 160ms : 0ms; easing: ease-out; }
     }
 }
 

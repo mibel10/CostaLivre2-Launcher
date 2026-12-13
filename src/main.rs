@@ -203,6 +203,7 @@ struct Model {
     release_failures: u32,
     last_catalog: Option<Instant>,
     rate_limited_until: Option<Instant>,
+    cooldown_seconds: u64,
     next_activation_probe: Instant,
     profile_error: Option<String>,
     next_progress_paint: Instant,
@@ -398,6 +399,32 @@ fn select_library_with_recovery(anchor: &Path) -> Result<Option<PathBuf>> {
 fn save_library(anchor: &Path, location: &Path) -> Result<()> {
     storage_tools::library::remember(anchor, location)
 }
+fn remaining_wait(limit: Option<Instant>, now: Instant) -> u64 {
+    let left = limit.map_or(Duration::ZERO, |until| until.saturating_duration_since(now));
+    left.as_secs().saturating_add(u64::from(left.subsec_nanos() > 0))
+}
+
+fn rollback_hint(previous: Option<bool>, ready: bool) -> &'static str {
+    match (previous, ready) {
+        (Some(true), true) => "Os saves transacionais conhecidos são copiados antes da troca. Preferências legadas do sistema e dados em nuvem ficam de fora.",
+        (Some(true), false) => "Há uma versão anterior. Para restaurar, feche o jogo e aguarde o fim da operação atual.",
+        (Some(false), _) => "Nenhuma versão anterior foi encontrada nesta biblioteca.",
+        (None, _) => "Verificando se há uma versão anterior…",
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn distinguish_busy_rollback_and_cooldown_from_absence() {
+    let now = Instant::now();
+    assert_eq!(remaining_wait(None, now), 0);
+    assert_eq!(remaining_wait(Some(now), now), 0);
+    assert_eq!(remaining_wait(Some(now + Duration::from_millis(1001)), now), 2);
+    assert!(rollback_hint(Some(true), false).starts_with("Há uma"));
+    assert!(rollback_hint(Some(false), false).starts_with("Nenhuma"));
+    assert!(rollback_hint(None, false).starts_with("Verificando"));
+}
+
 fn utc_day(seconds: u64) -> String {
     // Convert Unix days to a Gregorian calendar date.
     let z = (seconds / 86400).min(2_932_896) as i64 + 719468;
@@ -766,6 +793,11 @@ impl Model {
         let running = self.game_running();
         let can_background_update =
             running && has_game && self.busy == Busy::Idle && self.newer() && self.prefs.background_downloads;
+        let importing = downloading && matches!(&self.active_transfer, Some((Operation::Import, _)));
+        let inspecting = downloading && self.progress == 0.0 &&
+            matches!(&self.active_transfer, Some((Operation::Repair, _)));
+        ui.set_importing(importing);
+        ui.set_inspecting(inspecting);
         let stage = if downloading {
             if committing || self.prepared.is_some() || self.progress >= 0.73 { 3 }
             else if self.progress >= 0.725 { 2 } else { 1 }
@@ -773,9 +805,9 @@ impl Model {
         let action = if downloading {
             if self.prepared.is_some() && running { "Feche o jogo" }
             else if committing || stage == 3 { "Instalando…" }
-            else if stage == 2 || self.progress == 0.0 && self.active_transfer.as_ref().is_some_and(|(op, _)| *op == Operation::Repair) {
+            else if stage == 2 || inspecting {
                 "Verificando…"
-            } else { "Baixando…" }
+            } else if importing { "Importando…" } else { "Baixando…" }
         } else if self.desktop_working {
             "Alterando menu…"
         } else if self.busy == Busy::Restoring {
@@ -901,6 +933,11 @@ impl Model {
                 && !self.friends_helper
                 && self.disk_snapshot.as_ref().is_some_and(|disk| disk.has_previous),
         );
+        ui.set_rollback_explanation(rollback_hint(
+            self.disk_snapshot.as_ref().map(|v| v.has_previous), ui.get_can_rollback()
+        ).into());
+        let seconds = remaining_wait(self.rate_limited_until, Instant::now());
+        ui.set_refresh_wait(if seconds > 0 { format!("Aguarde {seconds} s").into() } else { "".into() });
         ui.set_progress(self.progress);
         let folder = self
             .active
@@ -2258,6 +2295,12 @@ impl Model {
     }
 
     fn tick(&mut self, tx: &mpsc::Sender<Notification>) -> bool {
+        let seconds = remaining_wait(self.rate_limited_until, Instant::now());
+        if self.cooldown_seconds != seconds {
+            self.cooldown_seconds = seconds;
+            if seconds == 0 { self.rate_limited_until = None; }
+            return true;
+        }
         if self.friends_live_until.is_some_and(|until| Instant::now() >= until) {
             self.friends_live_until = None;
             self.friends_stale = true;
@@ -3247,6 +3290,7 @@ fn action_focus_key(label: &str) -> &'static str {
         "Sincronizar amigos" => "friends-refresh",
         "Alternar presença" => "friends-choose",
         "Aplicar presença" => "friends-apply",
+        "Ver convite recebido" => "friends-offer-view",
         "Próximo convite" => "friends-offer-next",
         "Entrar na sala do amigo" => "friends-offer-accept",
         "Recusar convite" => "friends-offer-decline",
@@ -3412,9 +3456,9 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 a.push(("Recuperar instalação", |w| w.set_page(3)));
             } else if !ui.get_busy() && ui.get_has_release_link() {
                 a.push(("Ver release", Launcher::invoke_releases));
-            } else if !ui.get_busy() && !ui.get_offline() {
+            } else if !ui.get_busy() && !ui.get_offline() && ui.get_refresh_wait().is_empty() {
                 a.push(("Buscar update", Launcher::invoke_refresh));
-            } else if !ui.get_busy() {
+            } else if !ui.get_busy() && ui.get_offline() {
                 a.push(("Configurar conexão", |w| w.set_page(6)));
             }
             if ui.get_launch_diagnostic().is_empty() {
@@ -3436,6 +3480,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             if ui.get_social_sync_enabled() {
                 a.push(("Sincronizar amigos", Launcher::invoke_social_refresh));
                 if ui.get_presence_current() >= 0 {
+                    if !ui.get_offer().id.is_empty() { a.push(("Ver convite recebido", Launcher::invoke_view_offer)); }
                     if ui.get_more_offers() {
                         a.push(("Próximo convite", |w| w.invoke_social_cycle(true)));
                     }
@@ -3470,7 +3515,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             if ui.get_has_pending_room() { a.push(("Limpar convite", Launcher::invoke_discard_room_link)); }
         }
         3 => {
-            if !ui.get_busy() && !ui.get_offline() {
+            if !ui.get_busy() && !ui.get_offline() && ui.get_refresh_wait().is_empty() {
                 a.push(("Buscar atualização", Launcher::invoke_refresh));
             }
             if ui.get_can_repair() {
@@ -3681,7 +3726,7 @@ struct PadUi {
     virtual_sequence: i32,
     showed_controller_tip: bool,
     focus: Option<&'static str>,
-    hint_key: Option<(i32, u64, Option<&'static str>, &'static str, &'static str)>,
+    hint_key: Option<(i32, u128, Option<&'static str>, &'static str, &'static str)>,
 }
 impl PadUi {
     fn switch_context(&mut self, ui: &Launcher) {
@@ -3858,17 +3903,18 @@ fn update_controller_hint(
             ui.get_sound_volume() > 0,
             ui.get_theme_contrast(),
             ui.get_runtime_help() == "Instalar Wine",
+            !ui.get_refresh_wait().is_empty(),
         ];
-        debug_assert!(flags.len() <= 55);
+        debug_assert!(flags.len() <= 64);
         let availability = flags
             .into_iter()
             .enumerate()
-            .fold(0u64, |bits, (i, enabled)| bits | (u64::from(enabled) << i));
+            .fold(0u128, |bits, (i, enabled)| bits | (u128::from(enabled) << i));
         // Three values from -1 to 6, disjoint from action-availability flags.
         let availability = availability
-            | ((ui.get_nav_pin_1() + 1) as u64) << 55
-            | ((ui.get_nav_pin_2() + 1) as u64) << 58
-            | ((ui.get_nav_pin_3() + 1) as u64) << 61;
+            | ((ui.get_nav_pin_1() + 1) as u128) << 64
+            | ((ui.get_nav_pin_2() + 1) as u128) << 67
+            | ((ui.get_nav_pin_3() + 1) as u128) << 70;
         let action = primary_action_id(ui);
         let key = (ui.get_page(), availability, nav.focus, action, confirm_glyph);
         if nav.hint_key == Some(key) {
@@ -4124,6 +4170,7 @@ fn main() -> Result<()> {
         release_failures: 0,
         last_catalog: None,
         rate_limited_until: None,
+        cooldown_seconds: 0,
         next_activation_probe: Instant::now(),
         next_progress_paint: Instant::now(),
         profile_error: None,
