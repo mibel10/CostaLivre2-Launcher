@@ -11,6 +11,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod channel;
+pub use channel::{Action, Channel, MODES};
+
 const MAX_BYTES: u64 = 350_000;
 const SNAPSHOT_TTL: u64 = 45;
 
@@ -59,6 +62,14 @@ pub struct Snapshot {
     pub invites: Vec<Invite>,
     #[serde(default)]
     pub live: bool,
+    #[serde(default)]
+    caller: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    changing: bool,
+    #[serde(skip)]
+    authorized: bool,
 }
 impl Snapshot {
     pub fn live_ttl(&self, now: u64) -> Option<Duration> {
@@ -118,6 +129,7 @@ impl Drop for Request {
         // Reap our helper before removing its result so a late write can't
         // immediately recreate this response.
         let _ = fs::remove_file(&self.response);
+        let _ = fs::remove_file(self.response.with_extension("proof"));
     }
 }
 
@@ -196,8 +208,13 @@ pub fn refresh(
     allow_helper: bool,
     cancel: &AtomicBool,
 ) -> Result<Snapshot> {
-    ensure!(!cancel.load(Ordering::Relaxed), "sincronização cancelada");
+    refresh_with_channel(root, installed, in_game, allow_helper, cancel, None)
+}
+
+fn bridge_folder(root: &Path, installed: Option<&Installed>, in_game: bool) -> Result<PathBuf> {
     crate::release::Platform::current()?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = (root, installed, in_game);
     #[cfg(target_os = "linux")]
     let bridge_root = if installed.is_some_and(|v| crate::compat::uses_compat(&v.executable)) {
         ensure!(in_game, "Abra o jogo pelo launcher para sincronizar Amigos no Linux.");
@@ -240,6 +257,19 @@ pub fn refresh(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o700))?;
     }
+    Ok(folder)
+}
+
+pub fn refresh_with_channel(
+    root: &Path,
+    installed: Option<&Installed>,
+    in_game: bool,
+    allow_helper: bool,
+    cancel: &AtomicBool,
+    channel: Option<&Channel>,
+) -> Result<Snapshot> {
+    ensure!(!cancel.load(Ordering::Relaxed), "sincronização cancelada");
+    let folder = bridge_folder(root, installed, in_game)?;
     clean_stale_requests(&folder);
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|e| anyhow!("não consegui gerar um pedido local: {e}"))?;
@@ -273,7 +303,10 @@ pub fn refresh(
                 "resposta de amigos acima do limite"
             );
             let utc = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-            let snapshot = decode(&bytes, &nonce, utc)?;
+            let mut snapshot = decode(&bytes, &nonce, utc)?;
+            snapshot.authorized = in_game && channel.is_some_and(|key| {
+                key.authenticate(&snapshot, &bytes, &request.response.with_extension("proof")).is_ok()
+            });
             ensure!(!cancel.load(Ordering::Relaxed), "sincronização cancelada");
             return Ok(snapshot);
         }
@@ -362,7 +395,7 @@ fn clean_stale_requests(folder: &Path) {
             .is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()))
             && matches!(
                 path.extension().and_then(|n| n.to_str()),
-                Some("req" | "json" | "tmp")
+                Some("req" | "json" | "tmp" | "proof" | "act" | "ack")
             );
         if managed
             && fs::symlink_metadata(&path).ok().is_some_and(|meta| {
@@ -457,7 +490,8 @@ mod presence_regressions {
     #[test]
     fn presence_ttl_cannot_be_extended_by_a_future_timestamp() {
         let mut snapshot = Snapshot { schema: String::new(), nonce: String::new(), owner: String::new(),
-            status: String::new(), utc: 100, friends: vec![], invites: vec![], live: true };
+            status: String::new(), utc: 100, friends: vec![], invites: vec![], live: true,
+            caller: String::new(), mode: String::new(), changing: false, authorized: false };
         assert_eq!(snapshot.live_ttl(98), Some(Duration::from_secs(45)));
         assert_eq!(snapshot.live_ttl(144), Some(Duration::from_secs(1)));
         assert_eq!(snapshot.live_ttl(145), Some(Duration::ZERO));

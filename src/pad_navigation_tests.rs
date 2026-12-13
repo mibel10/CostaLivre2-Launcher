@@ -150,6 +150,19 @@ fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
 
     ui.set_offline(false);
     ui.set_page(2);
+    ui.set_social_sync_enabled(true);
+    assert!(!page_actions(&ui).iter().any(|(name, _)| *name == "Aplicar presença"));
+    ui.set_presence_current(0);
+    let presence = Rc::new(Cell::new(-1));
+    let captured = presence.clone();
+    ui.on_apply_presence(move |value| captured.set(value));
+    select(&ui, &mut nav, "friends-choose");
+    press(&ui, &mut nav, Confirm);
+    assert_eq!(presence.get(), -1);
+    select(&ui, &mut nav, "friends-apply");
+    press(&ui, &mut nav, Confirm);
+    assert_eq!(presence.get(), 1);
+    ui.set_presence_current(-1);
     ui.set_room_link_input("convite local de teste".into());
     let received = Rc::new(Cell::new(false));
     let flag = received.clone();

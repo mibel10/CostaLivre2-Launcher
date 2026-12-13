@@ -295,6 +295,12 @@ export component Launcher inherits Window {
     in property <bool> social-loading;
     in property <bool> social-sync-enabled;
     callback social-refresh();
+    in property <int> presence-current: -1;
+    in property <bool> presence-changing: false;
+    in-out property <int> presence-choice: 0;
+    private property <[string]> presence-labels: ["Automático", "Online", "Ausente", "Ocupado", "Invisível"];
+    changed presence-current => { root.presence-choice = max(0,root.presence-current); }
+    callback apply-presence(int);
     callback stage-room-link(string);
     callback enter-room-link();
     callback discard-room-link();
@@ -712,7 +718,27 @@ export component Launcher inherits Window {
                             Text { x: 43px; y: 0px; height: parent.height; width: parent.width - 53px;
                                 text: root.social-profile; vertical-alignment: center; overflow: elide; color: Colors.text; }
                         }
-                        Note { text: "Login feito pelo jogo. A lista de amigos não dá permissão para entrar em salas."; }
+                        if root.presence-current >= 0: Chapter { text: "MINHA PRESENÇA"; }
+                        if root.presence-current >= 0: Note {
+                            text: (root.presence-changing ? "Pendente: " : "Ativa: ") + root.presence-labels[max(0,root.presence-current)] + " · nesta sessão";
+                            color: root.presence-changing ? Colors.sand : Colors.mint;
+                        }
+                        if root.presence-current >= 0: Action {
+                            pad-focused: root.pad-focus == "friends-choose";
+                            label: root.presence-labels[root.presence-choice] + "  ›";
+                            available: root.social-sync-enabled;
+                            reveal(y,h) => { inbox.reveal-row(self.y,h); }
+                            activated => { root.presence-choice = mod(root.presence-choice + 1, 5); }
+                        }
+                        if root.presence-current >= 0: Action {
+                            pad-focused: root.pad-focus == "friends-apply"; label: "Aplicar"; primary: true;
+                            available: root.social-sync-enabled && root.presence-choice != root.presence-current;
+                            reveal(y,h) => { inbox.reveal-row(self.y,h); }
+                            activated => { root.apply-presence(root.presence-choice); }
+                        }
+                        Note { text: root.presence-current >= 0 ?
+                            "Só Automático compartilha a atividade. Invisível aparece offline." :
+                            "Login pelo jogo. Para mudar a presença, abra uma versão compatível pelo launcher."; }
                     }
                 }
             }

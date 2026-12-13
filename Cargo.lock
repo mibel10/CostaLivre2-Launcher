@@ -844,6 +844,7 @@ dependencies = [
  "hex",
  "notify-rust",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

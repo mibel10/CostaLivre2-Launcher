@@ -976,6 +976,16 @@ pub fn launch_with_args(root: &Path, version: &Installed, args: &[&str]) -> Resu
     launch_using(root, version, args, crate::compat::game_command)
 }
 
+pub fn launch_with_social(
+    root: &Path, version: &Installed, args: &[&str], channel: &crate::social::Channel,
+) -> Result<Child> {
+    launch_using(root, version, args, |root, exe| {
+        let mut cmd = crate::compat::game_command(root, exe)?;
+        channel.bind(&mut cmd);
+        Ok(cmd)
+    })
+}
+
 fn launch_using(
     root: &Path,
     version: &Installed,

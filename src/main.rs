@@ -212,6 +212,7 @@ struct Model {
     rollback_until: Option<(u64, Instant)>,
     pending_room_link: Option<costa_livre_launcher::invite_link::Pending>,
     room_link_notice: String,
+    social_channel: Option<Arc<costa_livre_launcher::social::Channel>>,
     friends_loading: bool,
     friends_helper: bool,
     friends_cancel: Option<Arc<AtomicBool>>,
@@ -257,7 +258,8 @@ enum Notification {
     ActivationDeferred(install::PreparedInstall),
     Checked { beta: bool, result: Result<ReleaseAvailability> },
     Progress(f32, String),
-    Launched(Result<(Child, Option<saves::Observation>)>),
+    Launched(Result<(Child, Option<saves::Observation>, Option<Arc<costa_livre_launcher::social::Channel>>)>),
+    SocialAction(u64, Result<&'static str>),
     Interrupted(Result<Option<reliability::InterruptedTransfer>>),
     HistoryDone(PathBuf, String),
     MaintenanceCommitting,
@@ -625,6 +627,7 @@ impl Model {
     }
 
     fn advance_social_session(&mut self) {
+        if !self.game_running() { self.social_channel = None; }
         self.friends_revision = self.friends_revision.wrapping_add(1);
         self.cancel_pending_friends();
         self.friends = None;
@@ -1009,15 +1012,39 @@ impl Model {
         let installed = self.active.clone();
         let game_open = self.game_running();
         let epoch = self.friends_epoch;
+        let channel = self.social_channel.clone();
         std::thread::spawn(move || {
-            let reply = costa_livre_launcher::social::refresh(
+            let reply = costa_livre_launcher::social::refresh_with_channel(
                 &root,
                 installed.as_ref(),
                 game_open,
                 allow_helper,
                 &cancel,
+                channel.as_deref(),
             );
             let _ = sender.send(Notification::Friends(epoch, reply));
+        });
+    }
+
+    fn social_action(&mut self, tx: mpsc::Sender<Notification>, verb: &str, target: &str) {
+        if self.friends_loading || self.close_pending || self.launch_pending || self.prefs.offline
+            || !self.game_running() || self.friends_stale || self.profile_error.is_some()
+            || self.friends_live_until.is_none_or(|ttl| Instant::now() >= ttl) { return; }
+        let (Some(channel),Some(snapshot),Some(installed)) =
+            (self.social_channel.clone(), self.friends.as_ref(), self.active.clone()) else { return; };
+        let command = match snapshot.action(verb, target, costa_livre_launcher::invite_link::utc()) {
+            Ok(command) => command,
+            Err(error) => { self.toast(error.to_string(), true); return; }
+        };
+        self.friends_loading = true;
+        self.friends_status = "Confirmando com o jogo…".into();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.friends_cancel = Some(Arc::clone(&cancel));
+        let root = self.folder.clone();
+        let epoch = self.friends_epoch;
+        std::thread::spawn(move || {
+            let result = channel.send(&root, &installed, command, &cancel);
+            let _ = tx.send(Notification::SocialAction(epoch, result));
         });
     }
 
@@ -1072,6 +1099,11 @@ impl Model {
             self.painted_friends_revision
                 .set(Some(self.friends_revision));
         }
+        let presence = self.friends.as_ref()
+            .filter(|_| !self.prefs.offline && !self.friends_stale && self.game_running() && self.profile_error.is_none())
+            .and_then(|s| s.presence());
+        ui.set_presence_current(presence.map_or(-1, |p| p.0));
+        ui.set_presence_changing(presence.is_some_and(|p| p.1));
         ui.set_social_message(self.friends_status.clone().into());
         ui.set_social_profile(self.friends.as_ref().filter(|_| !self.prefs.offline)
             .map(|snapshot| format!("Conta Unity •{}", snapshot.owner_suffix()))
@@ -1229,11 +1261,16 @@ impl Model {
                     expiry = pending.expires.to_string();
                     command_args.extend([link::HANDOFF_FLAG, pending.code.as_str(), expiry.as_str()]);
                 }
-                let launch = || install::launch_with_args(&folder, &version, &command_args);
+                // Failure to establish an ephemeral key must not break offline play.
+                let channel = costa_livre_launcher::social::Channel::generate().ok().map(Arc::new);
+                let launch = || match channel.as_ref() {
+                    Some(ch) => install::launch_with_social(&folder, &version, &command_args, ch),
+                    None => install::launch_with_args(&folder, &version, &command_args),
+                };
                 let child = if let Some(pending) = room.as_ref() {
                     link::consume_for_launch(&invite_mailbox, pending, launch)?
                 } else { launch()? };
-                Ok((child, observation))
+                Ok((child, observation, channel))
             })();
             let _ = tx.send(Notification::Launched(result));
         });
@@ -1713,6 +1750,21 @@ impl Model {
                 (false, Err(e)) => self.message = format!("Não consegui abrir o navegador: {e:#}."),
                 (false, Ok(())) => {},
             },
+            Notification::SocialAction(epoch, result) => {
+                if epoch != self.friends_epoch { return; }
+                self.friends_loading = false;
+                self.friends_cancel = None;
+                let failed = result.is_err();
+                self.friends_status = match result {
+                    Ok(text) => text.to_string(),
+                    Err(e) => e.to_string(),
+                };
+                self.toast(self.friends_status.clone(), failed);
+                // Never resend after a timeout. Get fresh state before enabling another action.
+                self.friends_stale = true;
+                self.friends_revision = self.friends_revision.wrapping_add(1);
+                self.next_friends_refresh = Instant::now() + Duration::from_secs(1);
+            }
             Notification::Friends(epoch, result) => {
                 if epoch != self.friends_epoch {
                     return;
@@ -1746,6 +1798,9 @@ impl Model {
                                 snapshot.friends.len()
                             )
                         };
+                        if snapshot.presence().is_some_and(|p| p.1) {
+                            self.next_friends_refresh = Instant::now() + Duration::from_secs(8);
+                        }
                         self.friends = Some(snapshot);
                     }
                     Err(e) => {
@@ -1764,7 +1819,8 @@ impl Model {
             Notification::Launched(result) => {
                 self.launch_pending = false;
                 match result {
-                    Ok((child, observation)) => {
+                    Ok((child, observation, channel)) => {
+                        self.social_channel = channel;
                         if !self.close_pending && self.prefs.appearance.action_sounds {
                             launcher_sound::play(launcher_sound::Cue::Game,
                                 self.prefs.appearance.sound_volume, self.prefs.appearance.night_silence);
@@ -2846,6 +2902,17 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let w = ui.as_weak();
         let m = Rc::clone(state);
         let tx = tx.clone();
+        ui.on_apply_presence(move |index| {
+            let Some(mode) = costa_livre_launcher::social::MODES.get(index as usize) else { return; };
+            let mut m = m.borrow_mut();
+            m.social_action(tx.clone(), "presence", mode);
+            if let Some(ui) = w.upgrade() { m.paint(&ui); }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
+        let tx = tx.clone();
         ui.on_social_refresh(move || {
             let mut m = m.borrow_mut();
             m.refresh_friends(tx.clone(), true);
@@ -3065,6 +3132,8 @@ fn action_focus_key(label: &str) -> &'static str {
         "Modo sofá" => "mode-couch",
         "Abrir releases" => "news-open",
         "Sincronizar amigos" => "friends-refresh",
+        "Alternar presença" => "friends-choose",
+        "Aplicar presença" => "friends-apply",
         "Guardar convite" => "friends-stage",
         "Próxima seção" => "settings-section",
         "Trocar capa" => "settings-cover",
@@ -3245,7 +3314,15 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
         }
         1 => a.push(("Abrir releases", Launcher::invoke_releases)),
         2 => {
-            if ui.get_social_sync_enabled() { a.push(("Sincronizar amigos", Launcher::invoke_social_refresh)); }
+            if ui.get_social_sync_enabled() {
+                a.push(("Sincronizar amigos", Launcher::invoke_social_refresh));
+                if ui.get_presence_current() >= 0 {
+                    a.push(("Alternar presença", |w| w.set_presence_choice((w.get_presence_choice() + 1) % 5)));
+                    if ui.get_presence_choice() != ui.get_presence_current() {
+                        a.push(("Aplicar presença", |w| w.invoke_apply_presence(w.get_presence_choice())));
+                    }
+                }
+            }
             if !ui.get_room_link_input().is_empty() {
                 a.push(("Guardar convite", |w| w.invoke_stage_room_link(w.get_room_link_input())));
             }
@@ -3597,6 +3674,8 @@ fn update_controller_hint(
             ui.get_can_rollback(),
             ui.get_has_release_link(),
             ui.get_social_sync_enabled(),
+            ui.get_presence_current() >= 0,
+            ui.get_presence_choice() != ui.get_presence_current(),
             ui.get_can_repair(),
             ui.get_recovery_message() != "",
             ui.get_restoring(),
@@ -3898,6 +3977,7 @@ fn main() -> Result<()> {
         rollback_until: None,
         pending_room_link,
         room_link_notice: String::new(),
+        social_channel: None,
         friends_loading: false,
         friends_helper: false,
         friends_cancel: None,
