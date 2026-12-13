@@ -3919,6 +3919,10 @@ fn minimized_tick_keeps_background_tasks_alive_without_foreground_cadence() {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    if let Some(result) = costa_livre_launcher::pc_check::probe_child() {
+        return Ok(result?);
+    }
     let platform = Platform::current()?;
     if std::env::args().any(|a| a == "--launcher-version") {
         println!("{}", distribution::VERSION);

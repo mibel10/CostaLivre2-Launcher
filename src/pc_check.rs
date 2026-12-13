@@ -9,6 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(all(windows, feature = "desktop"))]
+mod native;
+#[cfg(all(windows, feature = "desktop"))]
+pub use native::probe_child;
 const RESERVE: u64 = crate::install::INSTALL_RESERVE;
 const GIB: f64 = (1024_u64 * 1024 * 1024) as f64;
 const HELPER: &[u8] = include_bytes!("../assets/pc-check-x64.exe");
@@ -140,10 +144,16 @@ pub fn summary(root: &Path, package: Option<u64>, cancel: &AtomicBool) -> String
         };
         format!("{basics}\n\n{gpu}\n\n{gl}\n\n{vk}\n\n{space}\n\n{runtime}")
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(windows, feature = "desktop"))]
+    {
+        let machine = native::basics();
+        let gpu = native::adapters(cancel);
+        format!("{machine}\n\n{gpu}\n\n{space}\n\nRuntime: Windows nativo. Testar vídeo verifica Direct3D 11 e OpenGL separadamente.")
+    }
+    #[cfg(not(any(target_os = "linux", all(windows, feature = "desktop"))))]
     {
         let _ = cancel;
-        format!("{space}\n\nRuntime: Windows nativo, sem Wine ou Proton. Use Testar vídeo para identificar a GPU e testar o DirectX 11.")
+        format!("{space}\n\nRuntime: consultas nativas indisponíveis nesta compilação.")
     }
 }
 
@@ -186,7 +196,7 @@ fn vulkan_summary(cancel: &AtomicBool) -> String {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows, feature = "desktop"), test))]
 fn vk_devices(output: &str) -> String {
     let mut hardware = Vec::new();
     let mut software = Vec::new();
@@ -211,7 +221,7 @@ fn vk_devices(output: &str) -> String {
         }
     }
     if !hardware.is_empty() { format!("Vulkan detectado: {}.", hardware.into_iter().take(3).collect::<Vec<_>>().join(", ")) }
-    else if !software.is_empty() { format!("Vulkan: só renderização por software ({}). Confira o driver antes de usar Proton/DXVK.", software[0]) }
+    else if !software.is_empty() { format!("Vulkan: só renderização por software ({}). Confira o driver da GPU.", software[0]) }
     else { "Vulkan: nenhum adaptador gráfico confirmado.".into() }
 }
 
@@ -262,7 +272,10 @@ fn gpu_result(file: &Path) -> Option<(String, u32)> {
 }
 
 pub fn video(root: &Path, offline: bool, cancel: &AtomicBool) -> String {
-    video_impl(root, offline, cancel).unwrap_or_else(|e| format!("Teste não iniciado: {e:#}"))
+    let result = video_impl(root, offline, cancel).unwrap_or_else(|e| format!("Teste não iniciado: {e:#}"));
+    #[cfg(all(windows, feature = "desktop"))]
+    let result = format!("{result}\n{}", native::gl(cancel));
+    result
 }
 
 fn video_impl(root: &Path, offline: bool, cancel: &AtomicBool) -> anyhow::Result<String> {
@@ -294,7 +307,8 @@ fn video_impl(root: &Path, offline: bool, cancel: &AtomicBool) -> anyhow::Result
         command.env("WINEDLLOVERRIDES", "mscoree,mshtml=");
     }
     command.stdout(Stdio::null()).stderr(Stdio::null());
-    let status = run(&mut command, Duration::from_secs(60), cancel)?;
+    let timeout = if cfg!(windows) { 53 } else { 60 };
+    let status = run(&mut command, Duration::from_secs(timeout), cancel)?;
     let gpu = gpu_result(&scratch.path().join("pc-check-gpu.txt"));
     Ok(match (status, gpu) {
         (Some(status), Some((name, level))) if status.success() => {
@@ -312,7 +326,7 @@ fn video_impl(root: &Path, offline: bool, cancel: &AtomicBool) -> anyhow::Result
             };
             format!("{label}: {hint} ({s})")
         }
-        (None, _) => format!("{label}: tempo limite (60 s), sem confirmação. Termine a configuração do runtime e tente novamente."),
+        (None, _) => format!("{label}: tempo limite ({timeout} s), sem confirmação. Termine a configuração do runtime e tente novamente."),
     })
 }
 
@@ -372,7 +386,6 @@ mod tests {
         assert!(gpu_result(&path).is_none());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn distinguishes_software_and_hardware_vulkan() {
         let software = "deviceType = PHYSICAL_DEVICE_TYPE_CPU\ndeviceName = llvmpipe (LLVM)";
@@ -388,6 +401,16 @@ mod tests {
         let mut process = Command::new("/bin/sleep");
         let result = run(process.arg("10"), Duration::from_millis(100), &AtomicBool::new(false)).unwrap();
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn software_graphics_names_cover_both_platforms() {
+        for gpu in ["Microsoft Basic Render Driver", "Microsoft WARP", "llvmpipe (LLVM)", "SwiftShader"] {
+            assert!(software_renderer(gpu));
+        }
+        assert!(!software_renderer("Intel(R) HD Graphics 4400"));
+        assert!(vk_devices("deviceType = PHYSICAL_DEVICE_TYPE_CPU\r\ndeviceName = llvmpipe\r\n")
+            .contains("só renderização por software"));
     }
 
     #[test]

@@ -79,7 +79,17 @@ adaptadores Vulkan quando `vulkaninfo` estiver instalado e o runtime que seria
 usado (Wine ou Proton/umu). Se a consulta Vulkan não estiver disponível, isso
 não é tratado como incompatibilidade.
 
-**Testar vídeo** abre uma janela temporária e apresenta um quadro via D3D11.
+No Windows, a leitura mostra a build do SO, arquitetura, CPU, RAM e adaptadores
+DXGI. A memória compartilhável não é VRAM dedicada. Em drivers antigos, a
+versão da UMD D3D9 pode não coincidir com a do pacote. O D3D12 é consultado
+por adaptador com D3D12CreateDevice sem criar o dispositivo: aceitar um feature
+level não confirma um quadro nem a compatibilidade do jogo. O Vulkan usa
+vulkaninfo.exe apenas quando instalado na pasta de sistema. Falha ou timeout na
+consulta significa **não verificado**, não incompatibilidade.
+
+**Testar vídeo** abre uma janela temporária e tenta apresentar um quadro via D3D11.
+No Windows também testa um contexto OpenGL/WGL isolado, sem inferir a versão
+máxima do driver a partir do contexto criado.
 No Linux, o teste usa um prefixo temporário separado: não toca em saves nem no
 prefixo do jogo. O umu pode baixar seus próprios componentes se necessário,
 por isso o teste Proton não roda no modo offline. Ver um quadro é uma prova
