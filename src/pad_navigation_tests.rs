@@ -159,6 +159,8 @@ fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
     assert!(received.get());
     ui.set_has_pending_room(true);
     ui.set_pending_room_ready(true);
+    assert!(!page_actions(&ui).iter().any(|(name, _)| *name == "Entrar pelo convite"));
+    ui.set_room_link_input("".into());
     select(&ui, &mut nav, "friends-enter-room");
     ui.set_pending_room_ready(false);
     sync(&ui, &mut nav);
