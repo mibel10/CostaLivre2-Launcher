@@ -169,6 +169,7 @@ mod tests {
             id: id.into(),
             sender: "Amigo".into(),
             room: "Santa Luz".into(),
+            expires: 0,
         }
     }
     #[test]

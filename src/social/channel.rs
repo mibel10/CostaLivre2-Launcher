@@ -102,6 +102,24 @@ impl Channel {
             "queued" => {
                 Ok("Alteração recebida pelo jogo. Aguardando confirmação do Unity Friends.")
             }
+            "sent" => Ok("Convite enviado ao Unity Friends. Entrega ainda não confirmada."),
+            "cancel_sent" => {
+                Ok("Retirada enviada. Não revoga o código da sala nem alcança versões antigas.")
+            }
+            "dismissed" => Ok("Convite recusado neste jogo."),
+            "joining" => {
+                Ok("Entrada solicitada. Confira a sala e eventuais pedidos de senha no jogo.")
+            }
+            "expired" => Err(anyhow!("O convite expirou ou não está mais disponível.")),
+            "menu" => Err(anyhow!(
+                "Abra o menu Online do jogo e escolha um nome antes de entrar."
+            )),
+            "unavailable" => Err(anyhow!(
+                "Sala indisponível ou sem vagas. Sincronize novamente."
+            )),
+            "unconfirmed" => Err(anyhow!(
+                "O serviço não confirmou a operação. Confira no jogo antes de repetir."
+            )),
             "limited" => Err(anyhow!("Muitas ações. Aguarde alguns segundos.")),
             _ => Err(anyhow!(
                 "O jogo recusou a ação. Sincronize e tente novamente."
@@ -183,13 +201,24 @@ impl Snapshot {
             .map(|x| (x as i32, self.changing))
     }
     pub fn action(&self, verb: &str, target: &str, now: u64) -> Result<Action> {
-        let until = self.utc.saturating_add(super::SNAPSHOT_TTL);
+        let mut until = self.utc.saturating_add(super::SNAPSHOT_TTL);
         ensure!(
             self.authorized && self.live && now < until && self.utc <= now.saturating_add(2),
             "Sincronize o jogo antes da ação."
         );
         let allowed = match verb {
             "presence" => MODES.contains(&target),
+            "send" | "cancel" if hex_id(target) => self
+                .friends
+                .iter()
+                .any(|f| f.target == target && f.withdraw == (verb == "cancel")),
+            "accept" | "decline" if hex_id(target) => self.invites.iter().any(|i| {
+                if i.id != target || i.expires <= now || (verb == "accept" && !self.joinable) {
+                    return false;
+                }
+                until = until.min(i.expires);
+                true
+            }),
             _ => false,
         };
         ensure!(allowed, "Ação indisponível.");
@@ -242,6 +271,42 @@ mod tests {
         assert!(s.action("write", "online", 201).is_err());
     }
 
+    #[test]
+    fn actions_are_bound_to_origin_kind_and_live_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let ch = Channel([9; 32]);
+        let mut s = snapshot(&ch, dir.path(), 200);
+        let handle = "e".repeat(64);
+        let id = "1".repeat(64);
+        s.friends.push(crate::social::Friend {
+            name: "Ana".into(),
+            state: "Online".into(),
+            online: true,
+            target: handle.clone(),
+            withdraw: false,
+        });
+        s.invites.push(crate::social::Invite {
+            id: id.clone(),
+            sender: "Bia".into(),
+            room: "Luz".into(),
+            expires: 215,
+        });
+        assert!(s.action("send", &handle, 201).is_ok());
+        assert!(s.action("cancel", &handle, 201).is_err());
+        s.friends[0].withdraw = true;
+        assert!(s.action("send", &handle, 201).is_err());
+        assert!(s.action("cancel", &handle, 201).is_ok());
+        assert!(s.action("send", &id, 201).is_err());
+        assert!(s.action("decline", &id, 201).is_ok());
+        assert!(s.action("accept", &id, 201).is_err());
+        s.joinable = true;
+        assert_eq!(s.action("accept", &id, 201).unwrap().until, 215);
+        assert!(s.action("accept", &id, 215).is_err());
+        assert!(s.action("decline", &id, 215).is_err());
+        s.authorized = false;
+        assert!(s.action("decline", &id, 201).is_err());
+        assert!(s.action("cancel", &handle, 201).is_err());
+    }
     #[test]
     fn ack_is_specific_to_session_and_request() {
         let ch = Channel([9; 32]);

@@ -1079,6 +1079,55 @@ impl Model {
             !self.close_pending && !self.launch_pending && self.busy == Busy::Idle && !self.friends_helper)
     }
 
+    fn live_card(&self, ui: &Launcher, inbox: bool, step: bool) {
+        let previous = if inbox { ui.get_offer() } else { ui.get_recipient() };
+        let mut card = SocialCard::default();
+        let mut count = 0;
+        let current = self.friends.as_ref().filter(|s|
+            s.presence().is_some() && !self.friends_stale && self.game_running() &&
+            !self.prefs.offline && self.profile_error.is_none());
+        if let Some(snapshot) = current {
+            let mut found = false;
+            let mut index = 0;
+            let mut visit = |id: &str, label: &str, detail: &str, withdraw: bool| {
+                if id.is_empty() { return; }
+                if (count == 0 && (step || previous.id.is_empty())) ||
+                    (!step && previous.id == id) || (step && found) {
+                    index = count + 1;
+                    card = SocialCard { id: id.into(), label: label.into(), detail: detail.into(), withdraw };
+                }
+                found = previous.id == id;
+                count += 1;
+            };
+            if inbox {
+                let now = costa_livre_launcher::invite_link::utc();
+                for i in snapshot.invites.iter().filter(|i| i.expires > now) {
+                    visit(&i.id,&i.sender,&i.room,false);
+                }
+            } else {
+                for f in &snapshot.friends {
+                    visit(&f.target,&f.name,f.visible_presence().0,f.withdraw);
+                }
+            }
+            if count != 0 && index == 0 {
+                // Never silently substitute a different recipient after a list refresh.
+                card.label = "Escolha novamente".into();
+                card.detail = "A lista mudou".into();
+            } else if count > 1 {
+                card.detail = format!("{index}/{count} · {}",card.detail).into();
+            }
+        }
+        let rotate = count > 1 || (count == 1 && card.id.is_empty());
+        if inbox {
+            ui.set_offer(card);
+            ui.set_more_offers(rotate);
+            ui.set_offer_joinable(current.is_some_and(|s| s.joinable));
+        } else {
+            ui.set_recipient(card);
+            ui.set_more_recipients(rotate);
+        }
+    }
+
     fn paint_friends(&self, ui: &Launcher) {
         let (link_status, can_open) = self.room_link_state();
         ui.set_pending_room_text(if self.room_link_notice.is_empty() { link_status } else { self.room_link_notice.clone() }.into());
@@ -1096,6 +1145,8 @@ impl Model {
                 })
                 .collect::<Vec<_>>();
             ui.set_friends_rows(slint::ModelRc::new(slint::VecModel::from(model)));
+            self.live_card(ui, true, false);
+            self.live_card(ui, false, false);
             self.painted_friends_revision
                 .set(Some(self.friends_revision));
         }
@@ -2902,6 +2953,23 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let w = ui.as_weak();
         let m = Rc::clone(state);
         let tx = tx.clone();
+        ui.on_social_submit(move |verb, target| {
+            let mut m = m.borrow_mut();
+            m.social_action(tx.clone(), verb.as_str(), target.as_str());
+            if let Some(ui) = w.upgrade() { m.paint(&ui); }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
+        ui.on_social_cycle(move |inbox| {
+            if let Some(ui) = w.upgrade() { m.borrow().live_card(&ui, inbox, true); }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
+        let tx = tx.clone();
         ui.on_apply_presence(move |index| {
             let Some(mode) = costa_livre_launcher::social::MODES.get(index as usize) else { return; };
             let mut m = m.borrow_mut();
@@ -3134,6 +3202,12 @@ fn action_focus_key(label: &str) -> &'static str {
         "Sincronizar amigos" => "friends-refresh",
         "Alternar presença" => "friends-choose",
         "Aplicar presença" => "friends-apply",
+        "Próximo convite" => "friends-offer-next",
+        "Entrar na sala do amigo" => "friends-offer-accept",
+        "Recusar convite" => "friends-offer-decline",
+        "Próximo amigo" => "friends-recipient-next",
+        "Convidar amigo" => "friends-recipient-send",
+        "Cancelar convite" => "friends-recipient-cancel",
         "Guardar convite" => "friends-stage",
         "Próxima seção" => "settings-section",
         "Trocar capa" => "settings-cover",
@@ -3317,6 +3391,25 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             if ui.get_social_sync_enabled() {
                 a.push(("Sincronizar amigos", Launcher::invoke_social_refresh));
                 if ui.get_presence_current() >= 0 {
+                    if ui.get_more_offers() {
+                        a.push(("Próximo convite", |w| w.invoke_social_cycle(true)));
+                    }
+                    if !ui.get_offer().id.is_empty() {
+                        if ui.get_offer_joinable() {
+                            a.push(("Entrar na sala do amigo", |w| w.invoke_social_submit("accept".into(),w.get_offer().id)));
+                        }
+                        a.push(("Recusar convite", |w| w.invoke_social_submit("decline".into(),w.get_offer().id)));
+                    }
+                    if ui.get_more_recipients() {
+                        a.push(("Próximo amigo", |w| w.invoke_social_cycle(false)));
+                    }
+                    if !ui.get_recipient().id.is_empty() {
+                        if ui.get_recipient().withdraw {
+                            a.push(("Cancelar convite", |w| w.invoke_social_submit("cancel".into(),w.get_recipient().id)));
+                        } else {
+                            a.push(("Convidar amigo", |w| w.invoke_social_submit("send".into(),w.get_recipient().id)));
+                        }
+                    }
                     a.push(("Alternar presença", |w| w.set_presence_choice((w.get_presence_choice() + 1) % 5)));
                     if ui.get_presence_choice() != ui.get_presence_current() {
                         a.push(("Aplicar presença", |w| w.invoke_apply_presence(w.get_presence_choice())));
@@ -3676,6 +3769,12 @@ fn update_controller_hint(
             ui.get_social_sync_enabled(),
             ui.get_presence_current() >= 0,
             ui.get_presence_choice() != ui.get_presence_current(),
+            ui.get_more_offers(),
+            !ui.get_offer().id.is_empty(),
+            ui.get_offer_joinable(),
+            ui.get_more_recipients(),
+            !ui.get_recipient().id.is_empty(),
+            ui.get_recipient().withdraw,
             ui.get_can_repair(),
             ui.get_recovery_message() != "",
             ui.get_restoring(),
@@ -3715,15 +3814,16 @@ fn update_controller_hint(
             ui.get_theme_contrast(),
             ui.get_runtime_help() == "Instalar Wine",
         ];
+        debug_assert!(flags.len() <= 55);
         let availability = flags
             .into_iter()
             .enumerate()
             .fold(0u64, |bits, (i, enabled)| bits | (u64::from(enabled) << i));
         // Three values from -1 to 6, disjoint from action-availability flags.
         let availability = availability
-            | ((ui.get_nav_pin_1() + 1) as u64) << 48
-            | ((ui.get_nav_pin_2() + 1) as u64) << 51
-            | ((ui.get_nav_pin_3() + 1) as u64) << 54;
+            | ((ui.get_nav_pin_1() + 1) as u64) << 55
+            | ((ui.get_nav_pin_2() + 1) as u64) << 58
+            | ((ui.get_nav_pin_3() + 1) as u64) << 61;
         let action = primary_action_id(ui);
         let key = (ui.get_page(), availability, nav.focus, action, confirm_glyph);
         if nav.hint_key == Some(key) {

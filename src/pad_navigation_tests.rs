@@ -162,6 +162,22 @@ fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
     select(&ui, &mut nav, "friends-apply");
     press(&ui, &mut nav, Confirm);
     assert_eq!(presence.get(), 1);
+    ui.set_offer(SocialCard { id: "entry".into(), ..Default::default() });
+    ui.set_recipient(SocialCard { id: "target".into(), ..Default::default() });
+    assert!(!page_actions(&ui).iter().any(|(x,_)| *x == "Entrar na sala do amigo"));
+    ui.set_offer_joinable(true);
+    let actions = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let observed = actions.clone();
+    ui.on_social_submit(move |verb,id| observed.borrow_mut().push((verb.to_string(),id.to_string())));
+    for target in ["friends-offer-accept","friends-offer-decline","friends-recipient-send"] {
+        select(&ui, &mut nav, target);
+        press(&ui, &mut nav, Confirm);
+    }
+    ui.set_recipient(SocialCard { id: "last".into(), withdraw: true, ..Default::default() });
+    select(&ui,&mut nav,"friends-recipient-cancel");
+    press(&ui,&mut nav,Confirm);
+    assert_eq!(*actions.borrow(),vec![("accept".into(),"entry".into()),("decline".into(),"entry".into()),
+        ("send".into(),"target".into()),("cancel".into(),"last".into())]);
     ui.set_presence_current(-1);
     ui.set_room_link_input("convite local de teste".into());
     let received = Rc::new(Cell::new(false));

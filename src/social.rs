@@ -43,12 +43,18 @@ pub struct Friend {
     pub name: String,
     pub state: String,
     pub online: bool,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub withdraw: bool,
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct Invite {
     pub id: String,
     pub sender: String,
     pub room: String,
+    #[serde(default)]
+    pub expires: u64,
 }
 #[derive(Debug, Deserialize)]
 pub struct Snapshot {
@@ -68,6 +74,8 @@ pub struct Snapshot {
     mode: String,
     #[serde(default)]
     changing: bool,
+    #[serde(default)]
+    pub joinable: bool,
     #[serde(skip)]
     authorized: bool,
 }
@@ -164,7 +172,8 @@ fn decode(data: &[u8], nonce: &str, utc: u64) -> Result<Snapshot> {
     }
     snap.invites.truncate(24);
     snap.invites
-        .retain(|i| i.id.len() == 64 && i.id.bytes().all(|b| b.is_ascii_hexdigit()));
+        .retain(|i| i.id.len() == 64 && i.id.bytes().all(|b| b.is_ascii_hexdigit())
+            && (i.expires == 0 || (i.expires > utc && i.expires <= utc.saturating_add(330))));
     for i in &mut snap.invites {
         i.sender = i
             .sender
@@ -473,7 +482,7 @@ mod presence_regressions {
     use super::*;
     #[test]
     fn recognized_presence_is_not_replaced_by_a_false_legacy_online_flag() {
-        let mut friend = Friend { name: "Jogador".into(), state: "Ausente".into(), online: false };
+        let mut friend = Friend { name: "Jogador".into(), state: "Ausente".into(), online: false, target: String::new(), withdraw: false };
         assert_eq!(friend.visible_presence(), ("Ausente", true));
         friend.online = true;
         friend.state = "INVISÍVEL".into();
@@ -491,7 +500,7 @@ mod presence_regressions {
     fn presence_ttl_cannot_be_extended_by_a_future_timestamp() {
         let mut snapshot = Snapshot { schema: String::new(), nonce: String::new(), owner: String::new(),
             status: String::new(), utc: 100, friends: vec![], invites: vec![], live: true,
-            caller: String::new(), mode: String::new(), changing: false, authorized: false };
+            caller: String::new(), mode: String::new(), changing: false, authorized: false, joinable: false };
         assert_eq!(snapshot.live_ttl(98), Some(Duration::from_secs(45)));
         assert_eq!(snapshot.live_ttl(144), Some(Duration::from_secs(1)));
         assert_eq!(snapshot.live_ttl(145), Some(Duration::ZERO));

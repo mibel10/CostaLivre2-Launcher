@@ -2,6 +2,7 @@ import { AboutSlint, Palette, TextEdit, LineEdit } from "std-widgets.slint";
 import { Maintenance } from "maintenance.slint";
 import { Colors, Tag, Name, Note, Panel, Chapter, Rule, Badge, Marque, Wordmark, Action, PadCheck, Nav, Etapas, Backdrop, Heading, Postcard, PageScroll } from "coast.slint";
 
+export struct SocialCard { id: string, label: string, detail: string, withdraw: bool }
 export struct FriendRow { label: string, detail: string, online: bool }
 export component Launcher inherits Window {
     title: "Costa Livre 2 | Launcher";
@@ -301,6 +302,13 @@ export component Launcher inherits Window {
     private property <[string]> presence-labels: ["Automático", "Online", "Ausente", "Ocupado", "Invisível"];
     changed presence-current => { root.presence-choice = max(0,root.presence-current); }
     callback apply-presence(int);
+    in property <SocialCard> recipient;
+    in property <SocialCard> offer;
+    in property <bool> more-recipients;
+    in property <bool> more-offers;
+    in property <bool> offer-joinable;
+    callback social-submit(string, string);
+    callback social-cycle(bool);
     callback stage-room-link(string);
     callback enter-room-link();
     callback discard-room-link();
@@ -751,12 +759,67 @@ export component Launcher inherits Window {
                     pad-focused: root.pad-focus == "friends-refresh"; label: root.social-loading ? "Atualizando…" : "Sincronizar";
                     primary: true; available: root.social-sync-enabled; activated => { root.social-refresh(); }
                 }
-                PageScroll {
+                people := PageScroll {
                     x: root.pad; y: root.pad + 52px; width: parent.width - 2 * self.x; height: parent.height - self.y - root.pad;
                     scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
                     VerticalLayout {
                         spacing: 9px; alignment: start; padding-right: 10px;
                         if root.social-message != "": Note { text: root.social-message; }
+                        if root.presence-current >= 0 && (root.offer.id != "" || root.more-offers): offer-box := VerticalLayout {
+                            spacing: 6px;
+                            Chapter { text: "CONVITES RECEBIDOS"; }
+                            Note { text: root.offer.label; color: Colors.text; }
+                            Note { text: root.offer.detail; color: Colors.sand; }
+                            if root.more-offers: Action {
+                                label: "Próximo convite"; available: root.social-sync-enabled;
+                                pad-focused: root.pad-focus == "friends-offer-next";
+                                reveal(y,h) => { people.reveal-row(offer-box.y,offer-box.height); }
+                                activated => { root.social-cycle(true); }
+                            }
+                            if root.offer.id != "": HorizontalLayout {
+                                height: 40px; spacing: 6px;
+                                Action {
+                                    label: "Entrar"; primary: true;
+                                    pad-focused: root.pad-focus == "friends-offer-accept";
+                                    available: root.social-sync-enabled && root.offer-joinable;
+                                    reveal(y,h) => { people.reveal-row(offer-box.y,offer-box.height); }
+                                    activated => { root.social-submit("accept",root.offer.id); }
+                                }
+                                Action {
+                                    label: "Recusar"; available: root.social-sync-enabled;
+                                    pad-focused: root.pad-focus == "friends-offer-decline";
+                                    reveal(y,h) => { people.reveal-row(offer-box.y,offer-box.height); }
+                                    activated => { root.social-submit("decline",root.offer.id); }
+                                }
+                            }
+                            if !root.offer-joinable: Note { text: "Para entrar, abra Online no jogo, escolha seu nome e saia da sala atual."; }
+                            Rule {}
+                        }
+                        if root.presence-current >= 0 && (root.recipient.id != "" || root.more-recipients): send-box := VerticalLayout {
+                            spacing: 6px;
+                            Chapter { text: root.recipient.withdraw ? "CONVITE ENVIADO" : "CONVIDAR PARA A SALA"; }
+                            Note { text: root.recipient.label; color: Colors.text; }
+                            Note { text: root.recipient.detail; }
+                            if root.more-recipients: Action {
+                                label: "Próximo amigo"; available: root.social-sync-enabled;
+                                pad-focused: root.pad-focus == "friends-recipient-next";
+                                reveal(y,h) => { people.reveal-row(send-box.y,send-box.height); }
+                                activated => { root.social-cycle(false); }
+                            }
+                            if root.recipient.id != "": Action {
+                                primary: !root.recipient.withdraw;
+                                label: root.recipient.withdraw ? "Cancelar convite" : "Convidar";
+                                pad-focused: root.pad-focus == (root.recipient.withdraw ? "friends-recipient-cancel" : "friends-recipient-send");
+                                available: root.social-sync-enabled;
+                                reveal(y,h) => { people.reveal-row(send-box.y,send-box.height); }
+                                activated => { root.social-submit(root.recipient.withdraw ? "cancel" : "send",root.recipient.id); }
+                            }
+                            if root.recipient.withdraw: Note { text: "Cancelar retira o convite em versões compatíveis. Não revoga o código da sala no Relay."; color: Colors.sand; }
+                            Rule {}
+                        }
+                        if root.presence-current >= 0 && root.recipient.id == "" && !root.more-recipients && root.friends-rows.length > 0:
+                            Note { text: "Para convidar, entre em uma sala MPS com vaga e sincronize."; }
+
                         if root.friends-rows.length == 0 && !root.social-loading: Rectangle {
                             height: root.short ? 115px : 164px;
                             Image { x: (parent.width - self.width) / 2; y: 14px; width: 44px; height: 44px;
