@@ -104,6 +104,8 @@ export component Action inherits Rectangle {
     private property <bool> interactive: root.available && (!Colors.modal-open || root.modal);
     private property <bool> highlighted: root.pad-focused || keyboard.has-focus;
     private property <bool> has-icon: root.icon.width > 0;
+    private property <length> press-shift: Colors.animate-ui && touch.pressed && root.interactive ? 1.5px : 0px;
+    animate press-shift { duration: Colors.animate-ui ? 90ms : 0ms; easing: ease-out; }
     private property <color> ink: !root.available ? Colors.muted : root.destructive ? #ffdcd5
         : root.primary ? #062329 : root.active ? Colors.accent : Colors.text;
     callback activated;
@@ -152,7 +154,7 @@ export component Action inherits Rectangle {
     private property <length> available-space: max(0px, root.width - 2 * root.margin - (arrow ? 15px : 0px));
     private property <length> start: root.leading ? root.margin : max(root.margin, (root.width - label-view.preferred-width - root.icon-space) / 2);
     if root.has-icon: Image {
-        x: root.start; y: (parent.height - self.height) / 2;
+        x: root.start; y: (parent.height - self.height) / 2 + root.press-shift;
         width: root.icon-size; height: self.width; source: root.icon;
         image-fit: contain; colorize: root.leading && root.available && !root.primary ? Colors.accent : root.ink;
         accessible-role: none;
@@ -160,7 +162,7 @@ export component Action inherits Rectangle {
     label-view := Text {
         x: root.start + root.icon-space;
         width: max(0px, root.available-space - root.icon-space - (root.start - root.margin)); height: 100%;
-        y: 0px; text: root.label; color: root.ink; font-size: root.size;
+        y: root.press-shift; text: root.label; color: root.ink; font-size: root.size;
         font-weight: root.prominent ? 800 : 650; vertical-alignment: center; overflow: elide;
     }
     if root.arrow: Text {

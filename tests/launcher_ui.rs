@@ -739,12 +739,12 @@ fn exercise_santa_luz(
         FriendRow {
             label: "Lia".into(),
             detail: "Em partida".into(),
-            online: true,
+            online: true, target: "first".into(),
         },
         FriendRow {
             label: "Rui".into(),
             detail: "Offline".into(),
-            online: false,
+            online: false, target: "second".into(),
         },
     ])));
     ui.set_social_message("Dados locais de teste".into());
@@ -770,6 +770,48 @@ fn exercise_santa_luz(
         &*invites.borrow(),
         &["sala-local-de-teste", "entrar", "limpar"]
     );
+
+    // Test both live-only controls and a refresh without sending to any real account.
+    let ids = Rc::new(RefCell::new(Vec::new()));
+    let picks = ids.clone();
+    ui.on_choose_recipient(move |id| picks.borrow_mut().push(id.to_string()));
+    let submissions = Rc::new(RefCell::new(Vec::new()));
+    let jobs = submissions.clone();
+    ui.on_social_submit(move |op, target| {
+        jobs.borrow_mut().push((op.to_string(), target.to_string()));
+    });
+    ui.set_has_pending_room(false);
+    ui.set_pending_room_text("".into());
+    ui.set_social_profile("Conta Unity •teste".into());
+    ui.set_presence_current(0);
+    ui.set_recipient(SocialCard {
+        id: "first".into(), label: "Lia".into(), detail: "1/2 · Em partida".into(), withdraw: false,
+    });
+    ui.set_more_recipients(true);
+    at_size(1366, 768, "34b-amigos-escolher");
+    space("friends-pick-1");
+    assert_eq!(&*ids.borrow(), &["second"]);
+    assert!(submissions.borrow().is_empty(), "selecting a friend cannot send an invitation");
+    ui.set_recipient(SocialCard {
+        id: "second".into(), label: "Rui".into(), detail: "2/2 · Offline".into(), withdraw: true,
+    });
+    ui.set_offer(SocialCard {
+        id: "test-invite".into(), label: "Amigo de teste".into(), detail: "Orla".into(), withdraw: false,
+    });
+    ui.set_offer_joinable(true);
+    at_size(1366, 768, "34c-amigos-receber");
+    at_size(590, 520, "35b-amigos-receber-minimo");
+    space("friends-offer-accept");
+    space("friends-recipient-cancel");
+    assert_eq!(&*submissions.borrow(), &[
+        ("accept".to_owned(), "test-invite".to_owned()),
+        ("cancel".to_owned(), "second".to_owned()),
+    ]);
+    ui.set_presence_current(-1);
+    ui.set_more_recipients(false);
+    ui.set_offer_joinable(false);
+    ui.set_offer(SocialCard::default());
+    ui.set_recipient(SocialCard::default());
 
     ui.set_launch_diagnostic(
         "O processo terminou antes de abrir uma janela. Confira o log desta tentativa.".into(),

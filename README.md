@@ -9,7 +9,7 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 - Instala, atualiza e abre o mesmo ZIP Windows do jogo nos dois sistemas. No Linux, o launcher continua nativo e abre o jogo via Proton (com `umu-run`) ou Wine. Atualização automática é opcional; a primeira instalação sempre exige clicar em **Instalar**. Uma versão mais antiga só entra por ação explícita de voltar.
 - Mostra progresso, cancela transferências, pode reinstalar a release disponível e volta para a instalação anterior. Retoma downloads interrompidos do mesmo pacote, inclusive após reabrir o launcher; não usa atualizações diferenciais.
 - Instala em `%LOCALAPPDATA%\CostaLivre2Launcher` no Windows e `$XDG_DATA_HOME/costa-livre-2-launcher` no Linux (normalmente `~/.local/share/costa-livre-2-launcher`). Cada instalação usa uma pasta diferente e só se torna ativa depois da verificação e extração. Não move nem altera os saves do Unity, nem apaga as versões anteriores automaticamente.
-- **Amigos** mostra a lista e a presença reais do Unity Friends usando uma build compatível do jogo. A V1 atualiza o jogo, não o próprio launcher.
+- **Amigos** mostra a lista e a presença reais do Unity Friends usando uma build compatível do jogo. Em uma sessão compatível aberta pelo launcher também permite editar presença e gerenciar convites de sala.
 
 ## Radar, modo leve e recuperação
 
@@ -28,11 +28,16 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 ## Sincronizar amigos
 
 1. Instale uma build do Costa Livre 2 que inclua o protocolo local `cl2-friends-v1`.
-2. Abra o jogo e acesse **Online → Amigos**, aguardando a conexão com Unity Friends.
+2. Abra o jogo pelo launcher e acesse **Online → Amigos**, aguardando a conexão com Unity Friends.
 3. Na aba **Amigos** do launcher, clique em **Sincronizar**. O sufixo da conta corresponde ao ID mostrado no jogo. O launcher mostra os contatos reais e atualiza automaticamente a aba enquanto o jogo aberto por ele estiver rodando.
 4. Depois da primeira sincronização bem-sucedida naquela instalação, **Sincronizar** também pode consultar explicitamente um modo discreto do mesmo executável com o jogo fechado. Uma versão antiga nunca é iniciada nesse modo. Com Proton/Wine, sincronize com o jogo aberto; não é iniciada uma segunda sessão em segundo plano.
 
-O jogo é o único a autenticar no Unity: o launcher não lê tokens do Unity, não cria um segundo usuário e não publica sua própria presença. A troca local usa apenas uma resposta temporária com ID de conta, nomes e presença (apagada após leitura). Fechar o launcher não desconecta o jogo. A aba é somente leitura; pedidos e convites continuam no jogo.
+O jogo continua sendo o único a autenticar no Unity. O launcher não lê tokens do Unity, não cria outro usuário e não publica presença por conta própria. Abrir o jogo fora do launcher, fechá-lo, perder a sessão ou usar uma versão sem o canal de ações limita a aba à consulta. Fechar o launcher não desconecta o jogo.
+
+- **Minha presença:** escolha Automático, Online, Ausente, Ocupado ou Invisível e aplique. A escolha vale para a sessão atual. Apenas Automático publica a atividade do jogo; Invisível aparece offline. A indicação pendente distingue a solicitação da confirmação pelo Unity Friends.
+- **Convidar:** entre numa sala MPS com vaga, sincronize e selecione um amigo. A seleção não envia nada: clique em **Convidar** para transmitir. O envio ao Friends não garante que o cliente remoto recebeu. A retirada envia uma mensagem de cancelamento a clientes compatíveis, não revoga o código no Relay e não desconecta quem já entrou.
+- **Receber:** no menu Online do jogo, fora de uma sala e com o nome escolhido, use **Entrar**. O jogo valida o convite novamente e abre o fluxo normal de conexão, inclusive a solicitação de senha quando aplicável. **Recusar** remove o convite localmente; não publica sua decisão ao remetente.
+- O canal de ações usa uma chave aleatória por processo, identificadores opacos vinculados à conta e à sala, autenticação HMAC, prazos curtos e deduplicação local. O código da sala e as credenciais Unity não trafegam nesses pedidos. Não é uma defesa contra outro processo que já controle a mesma conta do sistema operacional. Não fornece revogação central nem uso único no servidor.
 
 O vínculo permanente no jogo usa **Unity Player Accounts**, preservando o PlayerId anterior. Ele depende de habilitar o provedor, cadastrar Windows e preencher o Client ID no projeto Unity. A lista no mesmo PC também pode ser consultada com a sessão já existente, sem o vínculo permanente.
 

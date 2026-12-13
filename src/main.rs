@@ -1088,8 +1088,12 @@ impl Model {
             !self.close_pending && !self.launch_pending && self.busy == Busy::Idle && !self.friends_helper)
     }
 
-    fn live_card(&self, ui: &Launcher, inbox: bool, step: bool) {
+    fn live_card(&self, ui: &Launcher, inbox: bool, step: bool, selected: Option<&str>) {
         let previous = if inbox { ui.get_offer() } else { ui.get_recipient() };
+        // Select by the signed per-room handle, never by a changing list index.
+        // A removed selection must stay blank even across successive refreshes.
+        let wanted = selected.unwrap_or(previous.id.as_str());
+        let initial = wanted.is_empty() && previous.label.is_empty();
         let mut card = SocialCard::default();
         let mut count = 0;
         let current = self.friends.as_ref().filter(|s|
@@ -1100,12 +1104,12 @@ impl Model {
             let mut index = 0;
             let mut visit = |id: &str, label: &str, detail: &str, withdraw: bool| {
                 if id.is_empty() { return; }
-                if (count == 0 && (step || previous.id.is_empty())) ||
-                    (!step && previous.id == id) || (step && found) {
+                if (count == 0 && (step || initial)) ||
+                    (!step && wanted == id) || (step && found) {
                     index = count + 1;
                     card = SocialCard { id: id.into(), label: label.into(), detail: detail.into(), withdraw };
                 }
-                found = previous.id == id;
+                found = wanted == id;
                 count += 1;
             };
             if inbox {
@@ -1118,7 +1122,7 @@ impl Model {
                     visit(&f.target,&f.name,f.visible_presence().0,f.withdraw);
                 }
             }
-            if count != 0 && index == 0 {
+            if index == 0 && !initial {
                 // Never silently substitute a different recipient after a list refresh.
                 card.label = "Escolha novamente".into();
                 card.detail = "A lista mudou".into();
@@ -1145,17 +1149,21 @@ impl Model {
         if self.painted_friends_revision.get() != Some(self.friends_revision) {
             let rows = self.friends.as_ref().map(|snapshot| &snapshot.friends);
             let live = self.friends.as_ref().is_some_and(|s| s.live) && !self.friends_stale;
+            let authorized = live && self.friends.as_ref().is_some_and(|s| s.presence().is_some());
             let model = rows
                 .into_iter()
                 .flatten()
                 .map(|f| {
                     let (detail, online) = if live { f.visible_presence() } else { ("Presença não confirmada", false) };
-                    FriendRow { label: f.name.clone().into(), detail: detail.into(), online }
+                    FriendRow {
+                        label: f.name.clone().into(), detail: detail.into(), online,
+                        target: (if authorized { f.target.as_str() } else { "" }).into(),
+                    }
                 })
                 .collect::<Vec<_>>();
             ui.set_friends_rows(slint::ModelRc::new(slint::VecModel::from(model)));
-            self.live_card(ui, true, false);
-            self.live_card(ui, false, false);
+            self.live_card(ui, true, false, None);
+            self.live_card(ui, false, false, None);
             self.painted_friends_revision
                 .set(Some(self.friends_revision));
         }
@@ -2990,7 +2998,17 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let w = ui.as_weak();
         let m = Rc::clone(state);
         ui.on_social_cycle(move |inbox| {
-            if let Some(ui) = w.upgrade() { m.borrow().live_card(&ui, inbox, true); }
+            if let Some(ui) = w.upgrade() { m.borrow().live_card(&ui, inbox, true, None); }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let m = Rc::clone(state);
+        ui.on_choose_recipient(move |id| {
+            if let Some(ui) = w.upgrade() && ui.get_social_sync_enabled() &&
+                ui.get_presence_current() >= 0 && !id.is_empty() {
+                m.borrow().live_card(&ui, false, false, Some(id.as_str()));
+            }
         });
     }
     {

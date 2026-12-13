@@ -3,7 +3,7 @@ import { Maintenance } from "maintenance.slint";
 import { Colors, Tag, Name, Note, Panel, Chapter, Rule, Badge, Marque, Wordmark, Action, PadCheck, Nav, Etapas, Backdrop, Heading, Postcard, PageScroll } from "coast.slint";
 
 export struct SocialCard { id: string, label: string, detail: string, withdraw: bool }
-export struct FriendRow { label: string, detail: string, online: bool }
+export struct FriendRow { label: string, detail: string, online: bool, target: string }
 export component Launcher inherits Window {
     title: "Costa Livre 2 | Launcher";
     icon: @image-url("../assets/costa-livre-2.png");
@@ -311,6 +311,8 @@ export component Launcher inherits Window {
     in property <bool> offer-joinable;
     callback social-submit(string, string);
     callback social-cycle(bool);
+    callback choose-recipient(string);
+    private property <int> friend-picked: 0;
     callback stage-room-link(string);
     callback enter-room-link();
     callback discard-room-link();
@@ -799,9 +801,24 @@ export component Launcher inherits Window {
                         }
                         if root.presence-current >= 0 && (root.recipient.id != "" || root.more-recipients): send-box := VerticalLayout {
                             spacing: 6px;
+                            private property <int> selection: root.friend-picked;
+                            changed selection => {
+                                if self.selection > 0 { people.reveal-row(send-box.y, send-box.height); }
+                            }
                             Chapter { text: root.recipient.withdraw ? "CONVITE ENVIADO" : "CONVIDAR PARA A SALA"; }
-                            Note { text: root.recipient.label; color: Colors.text; }
-                            Note { text: root.recipient.detail; }
+                            Rectangle {
+                                height: 60px; border-radius: 9px;
+                                background: Colors.accent.with-alpha(0.08);
+                                Rectangle { x: 0px; y: 10px; width: 3px; height: 40px; border-radius: 1.5px; background: Colors.accent; }
+                                Text {
+                                    x: 14px; y: 9px; width: parent.width - 24px; text: root.recipient.label;
+                                    color: Colors.text; font-size: 16px; font-weight: 700; overflow: elide;
+                                }
+                                Text {
+                                    x: 14px; y: 33px; width: parent.width - 24px; text: root.recipient.detail;
+                                    color: Colors.muted; font-size: 13px; overflow: elide;
+                                }
+                            }
                             if root.more-recipients: Action {
                                 label: "Próximo amigo"; available: root.social-sync-enabled;
                                 pad-focused: root.pad-focus == "friends-recipient-next";
@@ -829,16 +846,40 @@ export component Launcher inherits Window {
                             Note { x: 5px; y: 72px; width: parent.width - 10px; horizontal-alignment: center;
                                 text: root.offline ? "Modo offline" : "Nenhuma presença para mostrar"; color: Colors.text; }
                         }
-                        for friend in root.friends-rows: Rectangle {
-                            height: 63px; border-radius: 9px; background: Colors.inset;
+                        for friend[i] in root.friends-rows: contact := Rectangle {
+                            private property <bool> selectable: root.presence-current >= 0 && friend.target != "";
+                            private property <bool> picked: self.selectable && friend.target == root.recipient.id;
+                            private property <color> status-ink: !friend.online ? Colors.muted :
+                                friend.detail == "Ocupado" ? Colors.sunset : friend.detail == "Ausente" ? Colors.sand : Colors.mint;
+                            private property <length> action-width: self.selectable ? (self.width < 310px ? 66px : 104px) : 0px;
+                            height: 63px; border-radius: 9px;
+                            background: self.picked ? Colors.accent.with-alpha(0.1) : Colors.inset;
+                            border-width: 1px; border-color: self.picked ? Colors.accent : transparent;
+                            animate background, border-color { duration: Colors.animate-ui ? 150ms : 0ms; easing: ease-out; }
                             Rectangle {
-                                x: 13px; y: 15px; width: 9px; height: 9px; border-radius: 5px;
-                                background: friend.online ? Colors.mint : Colors.muted;
+                                x: 9px; y: 14px; width: 35px; height: 35px; border-radius: 18px;
+                                background: contact.status-ink.with-alpha(0.12);
+                                Image { x: 8px; y: 8px; width: 19px; height: 19px; source: @image-url("../assets/coast-friends.svg"); colorize: contact.status-ink; accessible-role: none; }
+                                Rectangle {
+                                    x: 24px; y: 24px; width: 12px; height: 12px; border-radius: 6px;
+                                    border-width: 2px; border-color: Colors.inset; background: contact.status-ink;
+                                }
                             }
-                            Text { x: 33px; y: 9px; width: parent.width - 45px; text: friend.label;
+                            Text { x: 54px; y: 9px; width: max(1px,parent.width - 74px - contact.action-width); text: friend.label;
                                 color: Colors.text; font-size: 15px; font-weight: 700; overflow: elide; }
-                            Text { x: 33px; y: 34px; width: parent.width - 45px; text: friend.detail; font-size: 13px;
-                                color: friend.online ? Colors.mint : Colors.muted; overflow: elide; }
+                            Text { x: 54px; y: 34px; width: max(1px,parent.width - 74px - contact.action-width);
+                                text: friend.detail; font-size: 13px; color: contact.status-ink; overflow: elide; }
+                            if contact.selectable: Action {
+                                x: parent.width - self.width - 9px; y: 13px;
+                                width: contact.action-width; height: 37px;
+                                label: contact.picked ? "Atual" : contact.width < 310px ? "Ver" : "Selecionar";
+                                accessible-label: "Selecionar " + friend.label + " para convite";
+                                active: contact.picked; choice: true;
+                                available: root.social-sync-enabled;
+                                pad-focused: root.pad-focus == "friends-pick-" + i;
+                                reveal(y,h) => { people.reveal-row(contact.y,contact.height); }
+                                activated => { root.choose-recipient(friend.target); root.friend-picked += 1; }
+                            }
                         }
                     }
                 }
