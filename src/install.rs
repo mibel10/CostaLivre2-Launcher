@@ -594,20 +594,24 @@ pub(crate) fn sync_dir(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sync_tree_dirs(root: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                sync_tree_dirs(&entry.path())?;
-            }
+// A background download may sit on disk for hours while the previous player
+// holds the profile. Count regular files, including the inventory, and reject
+// links, special files and additions before accepting the prepared payload.
+fn sync_stage_dirs(root: &Path, depth: usize, left: &mut usize, cancel: &AtomicBool) -> Result<()> {
+    ensure!(depth <= 32, TransferDiagnosis::PackageCorrupt);
+    for entry in fs::read_dir(root)? {
+        ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
+        let path = entry?.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        ensure!(!redirected(&metadata), TransferDiagnosis::PackageCorrupt);
+        if metadata.is_dir() {
+            sync_stage_dirs(&path, depth + 1, left, cancel)?;
+        } else {
+            ensure!(metadata.is_file() && *left > 0, TransferDiagnosis::PackageCorrupt);
+            *left -= 1;
         }
-        sync_dir(root)?;
     }
-    #[cfg(not(unix))]
-    let _ = root;
-    Ok(())
+    sync_dir(root)
 }
 
 #[cfg(windows)]
@@ -944,10 +948,10 @@ fn collect_fixture_inventory(payload: &Path, cancel: &AtomicBool) -> Result<()> 
             }
         }
     }
-    write_inventory(payload, inventory)
+    write_inventory(payload, inventory).map(|_| ())
 }
 
-fn write_inventory(payload: &Path, mut inventory: Vec<InventoryEntry>) -> Result<()> {
+fn write_inventory(payload: &Path, mut inventory: Vec<InventoryEntry>) -> Result<[u8; 32]> {
     inventory.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let body = serde_json::to_vec(&inventory)?;
     ensure!(
@@ -960,7 +964,7 @@ fn write_inventory(payload: &Path, mut inventory: Vec<InventoryEntry>) -> Result
         .open(payload.join(INVENTORY))?;
     list.write_all(&body)?;
     list.sync_all()?;
-    Ok(())
+    Ok(Sha256::digest(&body).into())
 }
 
 /// Verify presence and size against the locally generated inventory. Old
@@ -1424,11 +1428,11 @@ pub fn repair_estimate(root: &Path, v: &Installed, c: &Candidate, cancel: &Atomi
 
 fn selective_repair(
     root: &Path, active: Installed, stage: &Path, cancel: &AtomicBool,
+    entries: Vec<InventoryEntry>, list_hash: [u8; 32],
     begin_commit: impl FnOnce() -> bool,
 ) -> Result<Installed> {
     let payload = root.join("versions").join(&active.directory);
     ensure!(repair_directory(&root.join("versions"))?, "biblioteca ausente");
-    let entries = read_inventory(stage)?;
     let mut buffer = vec![0; 128 * 1024];
     let mut repairs = Vec::new();
     for item in entries {
@@ -1442,7 +1446,7 @@ fn selective_repair(
     let inventory = Path::new(INVENTORY);
     let current_inventory = repair_target(&payload, inventory, false)?;
     let len = fs::metadata(stage.join(inventory))?.len();
-    let list_hash = sha256_file(&stage.join(inventory), len, cancel, &mut buffer)?;
+    let list_hash = hex::encode(list_hash);
     if !current_inventory.as_ref().is_some_and(|path|
         sha256_file(path, len, cancel, &mut buffer).is_ok_and(|hash| hash == list_hash))
     {
@@ -1479,12 +1483,40 @@ pub struct PreparedInstall {
     executable: PathBuf,
     published: String,
     archive_sha256: String,
+    inventory_digest: [u8; 32],
     selective: bool,
 }
 
 impl PreparedInstall {
     pub fn identity(&self) -> (&str, u64) { (&self.tag, self.asset_id) }
     pub fn for_repair(mut self) -> Self { self.selective = true; self }
+
+    // Keep a digest of the original inventory in memory, not in the directory
+    // being checked. Re-hash on the activation worker while cancellation is
+    // still possible, even for a selective repair of an existing installation.
+    fn check_staged(&self, payload: &Path, cancel: &AtomicBool) -> Result<Vec<InventoryEntry>> {
+        ensure!(repair_directory(self.stage.path())? && repair_directory(payload)?,
+            TransferDiagnosis::PackageCorrupt);
+        let index = repair_target(payload, Path::new(INVENTORY), false)?
+            .context(TransferDiagnosis::PackageCorrupt)?;
+        let data = read_bounded(File::open(index)?, MAX_INVENTORY_BYTES)?;
+        ensure!(Sha256::digest(&data)[..] == self.inventory_digest, TransferDiagnosis::PackageCorrupt);
+        let entries: Vec<InventoryEntry> = serde_json::from_slice(&data)?;
+        drop(data);
+        ensure!(!entries.is_empty() && entries.len() <= MAX_FILES, TransferDiagnosis::PackageCorrupt);
+        let mut left = entries.len() + 1;
+        sync_stage_dirs(payload, 0, &mut left, cancel)?;
+        ensure!(left == 0, TransferDiagnosis::PackageCorrupt);
+        let mut buffer = vec![0; 128 * 1024];
+        for entry in &entries {
+            let path = repair_target(payload, &entry.path, false)?.context(TransferDiagnosis::PackageCorrupt)?;
+            ensure!(fs::metadata(&path)?.len() == entry.size, TransferDiagnosis::PackageCorrupt);
+            ensure!(sha256_file(&path, entry.size, cancel, &mut buffer)? == entry.sha256,
+                TransferDiagnosis::PackageCorrupt);
+        }
+        ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
+        Ok(entries)
+    }
 
     /// Switch the active marker while the caller holds the profile lease.
     /// Callers must also check for launcher-managed children from older builds.
@@ -1531,19 +1563,20 @@ impl PreparedInstall {
         );
         ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
         crate::game_process::integrity::check_record(root)?;
+        let payload = self.stage.path().join("payload");
+        let entries = self.check_staged(&payload, cancel)?;
         if retain_only_active_and_rollback && self.selective
             && let Some(active) = selected(root)
             && active.has_hash_inventory() && active.asset_id == self.asset_id
             && active.tag == self.tag && active.executable == self.executable
             && active.archive_sha256.as_ref().is_some_and(|h| h.eq_ignore_ascii_case(&self.archive_sha256))
         {
-            return selective_repair(root, active, &self.stage.path().join("payload"), cancel, begin_commit);
+            return selective_repair(root, active, &payload, cancel, entries, self.inventory_digest, begin_commit);
         }
+        drop(entries);
         let id = next_id(root)?;
         let directory = format!("{}-{id:039}", self.asset_id);
         let destination = root.join("versions").join(&directory);
-        let payload = self.stage.path().join("payload");
-        sync_tree_dirs(&payload)?;
         ensure!(begin_commit(), "instalação cancelada");
         #[cfg(windows)]
         rename_write_through(&payload, &destination)?;
@@ -1639,7 +1672,7 @@ pub(crate) fn prepare_from_source<N: FnMut(f32, String)>(
         Archive::LinuxTarGz => extract_linux(File::open(&archive)?, &payload, cancel, &mut inventory, &mut notify)?,
     };
     ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
-    write_inventory(&payload, inventory)?;
+    let inventory_digest = write_inventory(&payload, inventory)?;
     let _ = fs::remove_file(&archive);
     notify(0.98, "Arquivos verificados e preparados.".into());
     Ok(PreparedInstall {
@@ -1651,6 +1684,7 @@ pub(crate) fn prepare_from_source<N: FnMut(f32, String)>(
         executable,
         published: c.published.clone(),
         archive_sha256: c.sha256.clone(),
+        inventory_digest,
         selective: false,
     })
 }
@@ -1969,6 +2003,41 @@ mod tests {
         fs::remove_file(note).unwrap();
         clean_staging_at(root, future);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn stage_changes_while_waiting_do_not_replace_the_selected_version_or_a_repair() {
+        for change in ["same_size", "new_inventory", "extra_file", "repair"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let launcher = lock(root).unwrap();
+            let profile = lease_profile(root).unwrap();
+            let cancel = AtomicBool::new(false);
+            let old = prepared_fixture(root, 1)
+                .activate_with_commit_and_retention(root, &cancel, || true, &launcher, &profile).unwrap();
+            let staged = if change == "repair" { prepared_fixture(root, 1).for_repair() }
+                else { prepared_fixture(root, 2) };
+            let payload = staged.stage.path().join("payload");
+            let library = payload.join(&staged.executable).with_file_name("UnityPlayer.dll");
+            if change == "extra_file" {
+                fs::write(payload.join("extra.txt"), b"data").unwrap();
+            } else {
+                let mut data = fs::read(&library).unwrap();
+                data[0] ^= 1;
+                fs::write(&library, &data).unwrap();
+                if matches!(change, "new_inventory" | "repair") {
+                    fs::remove_file(payload.join(INVENTORY)).unwrap();
+                    collect_fixture_inventory(&payload, &cancel).unwrap();
+                }
+            }
+            let mut entered = false;
+            let error = staged.activate_with_commit_and_retention(root, &cancel,
+                || { entered = true; true }, &launcher, &profile).unwrap_err();
+            assert!(!entered);
+            assert_eq!(crate::launcher_reliability::diagnose_transfer(&error), TransferDiagnosis::PackageCorrupt);
+            assert_eq!(selected(root).unwrap().directory, old.directory);
+            verify_installed_full(root, &old).unwrap();
+        }
     }
 
     #[test]
