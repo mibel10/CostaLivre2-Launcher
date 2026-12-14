@@ -138,9 +138,9 @@ fn verify_copy(mut from: impl Read, mut to: impl Write, manifest: &Update) -> Re
         hash.update(&buf[..n]);
         to.write_all(&buf[..n])?;
     }
+    ensure!(total == manifest.size, "download incompleto: confira a conexão e tente novamente");
     ensure!(
-        total == manifest.size
-            && hex::encode(hash.finalize()).eq_ignore_ascii_case(&manifest.sha256),
+        hex::encode(hash.finalize()).eq_ignore_ascii_case(&manifest.sha256),
         "o pacote baixado não corresponde ao SHA-256 publicado pelo GitHub"
     );
     Ok(())
@@ -218,12 +218,19 @@ fn check_signature(net: &reqwest::blocking::Client, update: &Update) -> Result<(
     verify_signed_manifest(&manifest, std::str::from_utf8(&signature)?, key, update, PACKAGE, target)
 }
 
+fn require_update_space(free: u64, package: u64, rollback: u64) -> Result<()> {
+    ensure!(free > package.saturating_add(rollback),
+        "espaço insuficiente para preparar o launcher e sua recuperação; libere espaço e tente novamente");
+    Ok(())
+}
+
 pub fn prepare(root: &Path, update: Update) -> Result<Prepared> {
     ensure!(
         updates_supported(),
         "instale o launcher pelo Setup ou use o executável nativo num diretório pessoal gravável"
     );
     let net = release::client()?;
+    require_update_space(fs2::available_space(root)?, update.size, 0)?;
     check_signature(&net, &update)?;
     // Install the exact asset the user saw. If the release changes, size/hash
     // verification rejects it instead of silently picking another release.
@@ -292,6 +299,7 @@ pub fn apply(mut prepared: Prepared, root: &Path) -> Result<()> {
     {
         ensure!(updates_supported(), "instalação Inno inválida");
         let _ = root;
+        require_update_space(fs2::available_space(std::env::temp_dir())?, prepared.proof.size, 0)?;
         let mut checked = tempfile::Builder::new().prefix("CostaLivre2-Launcher-Setup-")
             .suffix(".exe").tempfile_in(std::env::temp_dir())?;
         verify_copy(prepared.package.as_file_mut(), checked.as_file_mut(), &prepared.proof)?;
@@ -309,63 +317,69 @@ pub fn apply(mut prepared: Prepared, root: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         let _ = root;
-        use std::os::unix::fs::PermissionsExt;
-        use std::time::Duration;
+        apply_native(prepared, native_executable()?)?;
+    }
+    Ok(())
+}
 
-        let live = native_executable()?;
-        let parent = live.parent().context("pasta do launcher inválida")?;
-        let _guard = UpdateLock::open(parent)?;
-        let live_meta = fs::metadata(&live)?;
-        let live_size = live_meta.len();
-        ensure!(fs2::available_space(parent)? >= live_size.saturating_add(prepared.proof.size),
-            "espaço insuficiente para a nova versão e a cópia de recuperação do launcher");
-        // Reserve a private handoff directory before modifying the installed file.
-        let handoff = tempfile::Builder::new().prefix("cl2-ready-")
-            .permissions(fs::Permissions::from_mode(0o700)).tempdir()?;
-        let ready = handoff.path().join("ui");
-        let mut file = NamedTempFile::new_in(parent)?;
-        verify_copy(prepared.package.as_file_mut(), file.as_file_mut(), &prepared.proof)?;
-        validate_native_elf(file.path())?;
-        let backup = parent.join(format!(
-            ".{}.previous",
-            live.file_name()
-                .and_then(|n| n.to_str())
-                .context("nome do launcher inválido")?
-        ));
-        let mut old = NamedTempFile::new_in(parent)?;
-        io::copy(&mut File::open(&live)?, old.as_file_mut())?;
-        old.as_file().set_permissions(live_meta.permissions())?;
-        old.as_file().sync_all()?;
-        old.persist(&backup)?;
-        let parent_fd = File::open(parent)?;
+#[cfg(target_os = "linux")]
+fn apply_native(mut prepared: Prepared, live: PathBuf) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let parent = live.parent().context("pasta do launcher inválida")?;
+    let _guard = UpdateLock::open(parent)?;
+    let live_meta = fs::metadata(&live)?;
+    let live_size = live_meta.len();
+    require_update_space(fs2::available_space(parent)?, prepared.proof.size, live_size)?;
+    // Reserve a private handoff directory before modifying the installed file.
+    let handoff = tempfile::Builder::new().prefix("cl2-ready-")
+        .permissions(fs::Permissions::from_mode(0o700)).tempdir()?;
+    let ready = handoff.path().join("ui");
+    let mut file = NamedTempFile::new_in(parent)?;
+    verify_copy(prepared.package.as_file_mut(), file.as_file_mut(), &prepared.proof)?;
+    validate_native_elf(file.path())?;
+    let backup = parent.join(format!(
+        ".{}.previous",
+        live.file_name()
+            .and_then(|n| n.to_str())
+            .context("nome do launcher inválido")?
+    ));
+    let mut old = NamedTempFile::new_in(parent)?;
+    let mut original = File::open(&live)?.take(live_size.saturating_add(1));
+    ensure!(io::copy(&mut original, old.as_file_mut())? == live_size,
+        "o launcher mudou durante a cópia; reinicie antes de atualizar");
+    old.as_file().set_permissions(live_meta.permissions())?;
+    old.as_file().sync_all()?;
+    old.persist(&backup)?;
+    let parent_fd = File::open(parent)?;
+    parent_fd.sync_all()?;
+    file.as_file().set_permissions(live_meta.permissions())?;
+    file.as_file().sync_all()?;
+    file.persist(&live)?;
+    let result = (|| -> Result<()> {
         parent_fd.sync_all()?;
-        file.as_file().set_permissions(live_meta.permissions())?;
-        file.as_file().sync_all()?;
-        file.persist(&live)?;
-        let result = (|| -> Result<()> {
-            parent_fd.sync_all()?;
-            let mut child = Command::new(&live)
-                .arg("--launcher-update-handoff")
-                .env("CL2_LAUNCHER_READY", &ready)
-                .env_remove("APPIMAGE")
-                .env_remove("APPDIR")
-                .env_remove("ARGV0")
-                .spawn()?;
-            let result = wait_for_ready(&mut child, &ready, &prepared.version, Duration::from_secs(20));
-            if result.is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            result
-        })();
-        if let Err(e) = result {
-            fs::rename(&backup, &live).with_context(|| format!(
-                "falha ao restaurar o executável anterior; a cópia de recuperação está em {}",
-                backup.display()
-            ))?;
-            parent_fd.sync_all().context("O executável anterior voltou; não foi possível confirmar a gravação após reinício")?;
-            return Err(e).context("a nova versão não iniciou; o executável anterior foi restaurado");
+        let mut child = Command::new(&live)
+            .arg("--launcher-update-handoff")
+            .env("CL2_LAUNCHER_READY", &ready)
+            .env_remove("APPIMAGE")
+            .env_remove("APPDIR")
+            .env_remove("ARGV0")
+            .spawn()?;
+        let result = wait_for_ready(&mut child, &ready, &prepared.version, Duration::from_secs(20));
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
+        result
+    })();
+    if let Err(e) = result {
+        fs::rename(&backup, &live).with_context(|| format!(
+            "falha ao restaurar o executável anterior; a cópia de recuperação está em {}",
+            backup.display()
+        ))?;
+        parent_fd.sync_all().context("O executável anterior voltou; não foi possível confirmar a gravação após reinício")?;
+        return Err(e).context("a nova versão não iniciou; o executável anterior foi restaurado");
     }
     Ok(())
 }
@@ -465,6 +479,51 @@ fn acknowledge_file(ready: PathBuf) -> Result<()> {
 mod readiness_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn update_space_reserves_the_rollback_without_overflow() {
+        assert!(require_update_space(50, 31, 19).is_err());
+        assert!(require_update_space(51, 31, 19).is_ok());
+        assert!(require_update_space(u64::MAX, u64::MAX, 1).is_err());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn native_self_update_restores_original_on_early_exit_and_rejects_bad_bytes_before_swap() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("launcher-test");
+        let old = fs::read("/bin/false").unwrap();
+        let next = fs::read("/bin/true").unwrap();
+        assert_ne!(old, next);
+        fs::write(&live, &old).unwrap();
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o700)).unwrap();
+        let stage = |data: &[u8]| {
+            let mut package = NamedTempFile::new_in(dir.path()).unwrap();
+            package.write_all(data).unwrap();
+            package.rewind().unwrap();
+            let proof = Update {
+                version: "3.0.0".into(), tag: "v3.0.0".into(), url: "unused".into(),
+                size: next.len() as u64, sha256: hex::encode(Sha256::digest(&next)),
+            };
+            Prepared { version: proof.version.clone(), package, proof }
+        };
+        let mut bad = next.clone();
+        bad[0] ^= 1;
+        for (bytes, reason) in [(&next[..20], "incompleto"), (bad.as_slice(), "SHA-256")] {
+            let error = apply_native(stage(bytes), live.clone()).unwrap_err();
+            assert!(error.to_string().contains(reason));
+            assert_eq!(fs::read(&live).unwrap(), old);
+            assert!(!dir.path().join(".launcher-test.previous").exists());
+        }
+        // /bin/true starts then exits successfully without ever acknowledging a UI.
+        let error = apply_native(stage(&next), live.clone()).unwrap_err();
+        assert!(error.to_string().contains("restaurado"), "{error:#}");
+        assert!(format!("{error:#}").contains("fechou antes"));
+        assert_eq!(fs::read(&live).unwrap(), old);
+        assert_eq!(fs::metadata(&live).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(!dir.path().join(".launcher-test.previous").exists());
+    }
 
     #[test]
     fn rejects_process_that_exits_after_successful_spawn() {
