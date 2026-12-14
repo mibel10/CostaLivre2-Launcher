@@ -269,6 +269,16 @@ fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
     assert_eq!(ui.get_page(), 3);
     press(&ui, &mut nav, PreviousTab);
     assert_eq!(ui.get_page(), 6);
+    ui.set_launch_diagnostic("O processo encerrou logo depois de iniciar.".into());
+    ui.set_launch_log_available(true);
+    ui.set_launch_alternative("Wine".into());
+    select(&ui, &mut nav, "launch-log");
+    ui.set_launch_log_available(false);
+    press(&ui, &mut nav, Confirm);
+    assert!(events.borrow().is_empty());
+    assert_ne!(ui.get_pad_focus(), "launch-log");
+    ui.set_launch_diagnostic("".into());
+    ui.set_launch_alternative("".into());
     select(&ui, &mut nav, "tools-verify");
     press(&ui, &mut nav, Confirm);
     assert_eq!(&*events.borrow(), &["verify"]);

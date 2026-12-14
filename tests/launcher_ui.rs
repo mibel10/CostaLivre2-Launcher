@@ -849,6 +849,16 @@ fn exercise_santa_luz(
             "backup"
         ]
     );
+    ui.set_pad_focus("launch-log".into());
+    slint::platform::update_timers_and_animations();
+    ui.set_launch_log_available(false);
+    ui.set_launch_diagnostic(
+        "O processo encerrou logo depois de iniciar, sem retornar erro. Se a janela não apareceu, rode Verificar prontidão e tente o Perfil Leve.".into(),
+    );
+    at_size(590, 520, "37b-abertura-sem-log");
+    let before = ops.borrow().len();
+    space("launch-log");
+    assert_eq!(ops.borrow().len(), before);
     ui.set_maintenance_busy(true);
     ui.set_maintenance_cancel(true);
     at_size(590, 520, "38-manutencao-cancelavel");

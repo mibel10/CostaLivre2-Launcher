@@ -25,6 +25,12 @@ export component Maintenance inherits Rectangle {
     private property <length> margin: root.narrow ? 12px : 19px;
     private property <length> left-width: clamp(root.width * 0.42, 253px, 560px);
 
+    changed launch-diagnostic => {
+        if root.launch-diagnostic != "" && (root.pad-focus == "" || root.pad-focus == "launch-log") {
+            health.reveal-row(0px, 1px);
+        }
+    }
+
     Panel {
         x: 0px; y: 0px; width: root.left-width; height: 100%;
         health := PageScroll {

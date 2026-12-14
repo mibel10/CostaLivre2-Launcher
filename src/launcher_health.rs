@@ -15,7 +15,7 @@ pub const STARTUP_GRACE: Duration = Duration::from_secs(15);
 pub fn launch_exit_message(status: ExitStatus, early: bool) -> Option<String> {
     match (status.success(), early) {
         (true, false) => None,
-        (true, true) => Some("O jogo encerrou logo depois de iniciar, sem retornar erro. Se a janela não apareceu, abra o log desta tentativa.".into()),
+        (true, true) => Some("O processo encerrou logo depois de iniciar, sem retornar erro. Se a janela não apareceu, rode Verificar prontidão e tente o Perfil Leve.".into()),
         (false, true) => Some(format!("O jogo encerrou logo depois de iniciar ({status}).")),
         (false, false) => Some(format!("O processo do jogo terminou com erro ({status}).")),
     }
@@ -281,7 +281,7 @@ fn fresh_log(path: &Path, started: SystemTime) -> Option<File> {
     }
     let file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.modified().ok()? < started {
+    if !metadata.is_file() || metadata.len() == 0 || metadata.modified().ok()? < started {
         return None;
     }
     Some(file)
@@ -314,8 +314,31 @@ pub fn diagnose_exit(
     status: ExitStatus,
     started: SystemTime,
 ) -> Option<String> {
+    if status.success() { return None; }
+    let early = started.elapsed().is_ok_and(|elapsed| elapsed < STARTUP_GRACE);
+    inspect_exit(root, executable, status, started, early).message
+}
+
+pub struct ExitReview {
+    pub message: Option<String>,
+    pub reference: Option<(std::path::PathBuf, SystemTime)>,
+}
+
+/// Use the time-to-exit measured by the launcher, not time spent waiting
+/// for the worker. A successful wrapper exit alone is not proof of gameplay.
+pub fn inspect_exit(
+    root: &Path, executable: &Path, status: ExitStatus, started: SystemTime, early: bool,
+) -> ExitReview {
+    if status.success() && !early { return ExitReview { message: None, reference: None }; }
+    let tail = saves::profile_for_game(root, executable).ok().flatten()
+        .and_then(|profile| tail_if_fresh(&profile.join("Player.log"), started))
+        .filter(|data| !data.is_empty());
+    let reference = tail.as_ref().map(|_| (executable.to_owned(), started));
+    let from_log = tail.as_deref().and_then(inspect_log);
     if status.success() {
-        return None;
+        let message = from_log.map(|hint| hint.guidance().to_owned())
+            .or_else(|| launch_exit_message(status, early));
+        return ExitReview { message, reference };
     }
 
     let runtime = compat::uses_compat(executable);
@@ -326,14 +349,8 @@ pub fn diagnose_exit(
         Some(0x887a_0005 | 0x887a_0006) => Some(Hint::Graphics),
         _ => None,
     };
-    let hint = hint_from_status.or_else(|| {
-        let profile = saves::profile_for_game(root, executable).ok()??;
-        tail_if_fresh(&profile.join("Player.log"), started).and_then(|data| inspect_log(&data))
-    });
-    let fast = started
-        .elapsed()
-        .is_ok_and(|elapsed| elapsed < STARTUP_GRACE);
-    let title = if fast {
+    let hint = hint_from_status.or(from_log);
+    let title = if early {
         "O jogo fechou logo após abrir."
     } else {
         "O jogo fechou com erro."
@@ -364,12 +381,44 @@ pub fn diagnose_exit(
     } else {
         "Não foi possível identificar a causa. Rode Verificar prontidão e tente abrir com o Perfil Leve. Se voltar a acontecer, envie um relatório."
     };
-    Some(format!("{title} {advice} ({status})"))
+    ExitReview { message: Some(format!("{title} {advice} ({status})")), reference }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn immediate_process_exit_uses_only_the_launched_attempt_and_never_echoes_log_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let player = root.join("CostaLivre2.exe");
+        let log = root.join("wine-prefix/drive_c/users/test/AppData/LocalLow/DefaultCompany/Costa Livre 2/Player.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, b"Out of memory: local-private-identifier").unwrap();
+        let started = SystemTime::now() - Duration::from_secs(1);
+        File::open(&log).unwrap().set_modified(started - Duration::from_secs(60)).unwrap();
+        let run = |script| std::process::Command::new("sh").arg("-c").arg(script).status().unwrap();
+        let clean = run("exit 0");
+        let failed = run("exit 127");
+        let old = inspect_exit(root, &player, clean, started, true);
+        assert!(old.reference.is_none());
+        assert!(old.message.unwrap().contains("sem retornar erro"));
+        fs::write(&log, []).unwrap();
+        let empty = inspect_exit(root, &player, failed, started, true);
+        assert!(empty.reference.is_none());
+        assert!(empty.message.unwrap().contains("runtime"));
+        fs::write(&log, b"Failed to create D3D - local-private-identifier").unwrap();
+        for status in [clean, failed] {
+            let review = inspect_exit(root, &player, status, started, true);
+            assert_eq!(review.reference, Some((player.clone(), started)));
+            let message = review.message.unwrap();
+            assert!(message.contains("driver da GPU"));
+            assert!(!message.contains("local-private"));
+        }
+        assert!(inspect_exit(root, &player, clean, started, false).message.is_none());
+    }
 
     #[cfg(any(unix, windows))]
     #[test]

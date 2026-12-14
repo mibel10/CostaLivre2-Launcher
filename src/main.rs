@@ -280,7 +280,7 @@ enum Notification {
     Exported(Result<(PathBuf, String)>),
     Moved(Result<(PathBuf, Arc<install::LauncherLock>)>),
     Readiness(launcher_health::Readiness, Result<Option<String>>, Result<()>),
-    ExitDiagnosis(u64, PathBuf, Option<String>),
+    ExitDiagnosis(u64, PathBuf, launcher_health::ExitReview),
     PlayerLogOpened(u64, Result<()>),
     ObservationDone(PathBuf, Result<()>),
     Prepared(Result<install::PreparedInstall>),
@@ -1833,9 +1833,11 @@ impl Model {
                     Err(e) => self.maintenance_status = format!("Verificação completa não concluída: {e:#}. {}", self.maintenance_status),
                 }
             }
-            Notification::ExitDiagnosis(generation, folder, Some(hint))
+            Notification::ExitDiagnosis(generation, folder, review)
                 if self.folder == folder && self.launch_generation == generation && !self.game_running() =>
             {
+                self.launch_reference = review.reference;
+                let Some(hint) = review.message else { return };
                 self.launch_diagnostic = Some(hint.clone());
                 if self.busy != Busy::Downloading {
                     self.message = hint;
@@ -2334,12 +2336,12 @@ impl Model {
             if self.busy != Busy::Downloading {
                 self.message = message;
             }
-            if !status.success() && let Some((exe, started)) = self.launch_reference.clone() {
+            if let Some((exe, started)) = self.launch_reference.take() {
                 let folder = self.folder.clone();
                 let generation = self.launch_generation;
                 let tx = tx.clone();
                 std::thread::spawn(move || {
-                    let hint = launcher_health::diagnose_exit(&folder, &exe, status, started);
+                    let hint = launcher_health::inspect_exit(&folder, &exe, status, started, early);
                     let _ = tx.send(Notification::ExitDiagnosis(generation, folder, hint));
                 });
             }
