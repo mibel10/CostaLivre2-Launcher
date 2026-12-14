@@ -208,6 +208,13 @@ Para comparar a mesma cena, use uma build compatível, em sessão solo e resolu�
 
 O botão de instalação mantém o lugar enquanto baixa, verifica e instala. A confirmação mostra o download anunciado, a estimativa de espaço expandido quando disponível e a folga no disco; nunca trata uma estimativa como prova de espaço suficiente. Se os arquivos já conferem, o reparo evita o download; se algum precisa ser reposto, autentica o ZIP oficial e substitui só o que está danificado. Os releases atuais não oferecem hashes assinados de arquivos avulsos; quando há dano o ZIP ainda precisa ser baixado.
 
+### Falhas durante atualização e abertura
+
+- Se o disco estiver quase cheio, libere espaço no volume da biblioteca e tente de novo. A pré-verificação reserva espaço para a parte ainda não baixada **e** para a cópia integral usada na verificação. A extração tem orçamento separado. Desconexões podem ser retomadas; falta de espaço, permissão, pacote inválido e cancelamento não entram no ciclo automático de tentativas.
+- Depois que o jogo fecha, o launcher reconfere o inventário e o SHA-256 dos arquivos preparados antes de trocar de versão. É possível cancelar até o início da aplicação. Se a troca já ocorreu mas a conferência final falhou, o launcher informa que a versão está aplicada com verificação pendente. Use **Verificar prontidão** ou volte à versão anterior.
+- A limpeza automática evita remover arquivos não cadastrados e não descarta versões mais antigas sem conferir a cópia de retorno. Quando a versão mais recente de retorno está comprovadamente danificada, a seleção pode voltar uma geração a mais. Por segurança, uma pasta desconhecida pode continuar ocupando espaço.
+- Se o jogo encerrar imediatamente, mesmo com código zero, o diagnóstico distingue uma saída sem erro de uma falha registrada pela Unity. Só há atalho para o log do processo encerrado quando existe um arquivo local novo e não vazio. O texto do log não é copiado para a mensagem.
+
 ### Retomada segura do pacote
 
 - `downloads/package.partial` e `downloads/package.json`, dentro da biblioteca, são staging separado das versões instaladas. O cache é limitado a **um pacote**, de até 2 GiB, vinculado à tag, asset, origem exata, formato, tamanho, publicação e SHA-256 esperados. Trocar de pacote invalida somente esse staging, nunca a instalação ou os saves.
