@@ -23,11 +23,19 @@ pub enum TransferDiagnosis {
     PackageMismatch,
     PackageCorrupt,
     Storage,
+    IntegrityRecord,
+    InvalidArchive,
+    Permission,
+    MissingRelease,
     ServiceUnavailable,
     Other,
 }
 
 impl TransferDiagnosis {
+    pub fn retry_unattended(self) -> bool {
+        matches!(self, Self::Connection | Self::ServiceUnavailable)
+    }
+
     pub fn message(self) -> &'static str {
         match self {
             Self::Connection => {
@@ -41,6 +49,18 @@ impl TransferDiagnosis {
             }
             Self::PackageCorrupt => {
                 "O pacote falhou na verificação de integridade. Nada foi instalado; tente baixar novamente."
+            }
+            Self::IntegrityRecord => {
+                "Registro de integridade ilegível. Confira as permissões e restaure o registro pelo backup antes de continuar."
+            }
+            Self::InvalidArchive => {
+                "O arquivo de instalação é inválido ou não é compatível. Atualize a lista e escolha outra versão."
+            }
+            Self::Permission => {
+                "Não foi possível gravar nesta pasta. Confira as permissões ou escolha outro destino."
+            }
+            Self::MissingRelease => {
+                "Esta versão não está mais disponível. Atualize a lista e escolha outra versão."
             }
             Self::Storage => {
                 "Não há espaço suficiente para baixar ou preparar o pacote. Libere espaço e tente novamente."
@@ -71,6 +91,12 @@ pub fn diagnose_transfer(error: &anyhow::Error) -> TransferDiagnosis {
     for cause in error.chain() {
         if let Some(request) = cause.downcast_ref::<reqwest::Error>() {
             if let Some(status) = request.status() {
+                if status.as_u16() == 408 {
+                    return TransferDiagnosis::Connection;
+                }
+                if matches!(status.as_u16(), 404 | 410) {
+                    return TransferDiagnosis::MissingRelease;
+                }
                 if status.as_u16() == 429 {
                     return TransferDiagnosis::RateLimited;
                 }
@@ -82,9 +108,16 @@ pub fn diagnose_transfer(error: &anyhow::Error) -> TransferDiagnosis {
                 return TransferDiagnosis::Connection;
             }
         }
+        if matches!(cause.downcast_ref::<zip::result::ZipError>(),
+            Some(zip::result::ZipError::InvalidArchive(_) | zip::result::ZipError::UnsupportedArchive(_)))
+        {
+            return TransferDiagnosis::InvalidArchive;
+        }
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            if io.kind() == ErrorKind::StorageFull {
-                return TransferDiagnosis::Storage;
+            match io.kind() {
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => return TransferDiagnosis::Storage,
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => return TransferDiagnosis::Permission,
+                _ => {}
             }
         }
     }
@@ -385,6 +418,23 @@ fn valid_sha256(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_transient_failures_warrant_unattended_retries() {
+        use super::{diagnose_transfer, ErrorKind, TransferDiagnosis::*};
+        for (kind, expected) in [
+            (ErrorKind::PermissionDenied, Permission), (ErrorKind::ReadOnlyFilesystem, Permission),
+            (ErrorKind::QuotaExceeded, Storage), (ErrorKind::StorageFull, Storage),
+        ] {
+            let error = anyhow::Error::new(std::io::Error::from(kind)).context("local");
+            assert_eq!(diagnose_transfer(&error), expected);
+        }
+        for kind in [Storage, Permission, MissingRelease, IntegrityRecord, InvalidArchive,
+            RateLimited, PackageCorrupt, PackageMismatch, Other] {
+            assert!(!kind.retry_unattended());
+        }
+        assert!(ServiceUnavailable.retry_unattended() && Connection.retry_unattended());
+    }
+
     use super::*;
     use crate::release::{Archive, Candidate};
     use serde_json::json;
