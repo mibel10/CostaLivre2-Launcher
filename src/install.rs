@@ -1139,6 +1139,9 @@ pub(crate) async fn transfer(
 }
 
 fn retryable_transfer(error: &anyhow::Error) -> bool {
+    if let Some(diagnosis) = error.downcast_ref::<TransferDiagnosis>() {
+        return matches!(diagnosis, TransferDiagnosis::Connection);
+    }
     error.chain().filter_map(|cause| cause.downcast_ref::<reqwest::Error>()).any(|error| {
         // Response::chunk also classifies an interrupted raw body as Decode.
         error.is_timeout() || error.is_connect() || error.is_body() || error.is_decode()
@@ -1166,6 +1169,13 @@ fn copy_cancel(
     }
 }
 
+fn account_expansion(used: u64, next: u64, available: u64) -> Result<u64> {
+    let total = used.checked_add(next).filter(|&n| n <= MAX_EXPANDED)
+        .context(TransferDiagnosis::PackageMismatch)?;
+    ensure!(available > total.saturating_add(INSTALL_RESERVE), TransferDiagnosis::Storage);
+    Ok(total)
+}
+
 fn extract(
     zip: &mut ZipArchive<File>,
     target: &Path,
@@ -1177,17 +1187,10 @@ fn extract(
         zip.len() > 0 && zip.len() <= MAX_FILES,
         "quantidade de arquivos fora do limite"
     );
-    let required = (0..zip.len()).try_fold(0u64, |total, i| -> Result<_> {
-        let bytes = zip.by_index(i)?.size();
-        total
-            .checked_add(bytes)
-            .context("arquivo expandido grande demais")
+    let available = fs2::available_space(target)?;
+    (0..zip.len()).try_fold(0u64, |total, i| {
+        account_expansion(total, zip.by_index(i)?.size(), available)
     })?;
-    ensure!(required <= MAX_EXPANDED, TransferDiagnosis::PackageMismatch);
-    ensure!(
-        fs2::available_space(target)? > required + 96 * 1024 * 1024,
-        TransferDiagnosis::Storage
-    );
     let mut player = None;
     let mut exe_candidates = Vec::new();
     let total_files = zip.len();
@@ -1258,8 +1261,8 @@ fn extract_linux(
     inventory: &mut Vec<InventoryEntry>,
     notify: &mut impl FnMut(f32, String),
 ) -> Result<PathBuf> {
-    let free = fs2::available_space(target)?.saturating_sub(96 * 1024 * 1024);
-    let mut remaining = free.min(MAX_EXPANDED);
+    let free = fs2::available_space(target)?;
+    let mut expanded = 0;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
     let mut candidates = Vec::new();
     let mut buffer = vec![0u8; 128 * 1024];
@@ -1291,11 +1294,7 @@ fn extract_linux(
             continue;
         }
         let size = entry.size();
-        ensure!(
-            size <= remaining,
-            "o TAR expandido excede o limite ou o espaço disponível"
-        );
-        remaining -= size;
+        expanded = account_expansion(expanded, size, free)?;
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -2038,6 +2037,54 @@ mod tests {
             assert_eq!(selected(root).unwrap().directory, old.directory);
             verify_installed_full(root, &old).unwrap();
         }
+    }
+
+    #[test]
+    fn expansion_differentiates_low_space_from_an_oversize_archive() {
+        assert_eq!(account_expansion(7, 8, INSTALL_RESERVE + 16).unwrap(), 15);
+        for (used, next, free, expected) in [
+            (7, 8, INSTALL_RESERVE + 15, TransferDiagnosis::Storage),
+            (MAX_EXPANDED, 1, u64::MAX, TransferDiagnosis::PackageMismatch),
+            (u64::MAX, 1, u64::MAX, TransferDiagnosis::PackageMismatch),
+        ] {
+            let error = account_expansion(used, next, free).unwrap_err();
+            assert_eq!(crate::launcher_reliability::diagnose_transfer(&error), expected);
+        }
+    }
+
+    #[test]
+    fn rejected_and_cancelled_updates_leave_the_selected_version_launchable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let launcher = lock(root).unwrap();
+        let profile = lease_profile(root).unwrap();
+        let cancel = AtomicBool::new(false);
+        let old = prepared_fixture(root, 1)
+            .activate_with_commit_and_retention(root, &cancel, || true, &launcher, &profile).unwrap();
+        let client = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        for (id, data, expected) in [
+            (2, build_zip(), TransferDiagnosis::PackageCorrupt),
+            (3, b"not a zip".to_vec(), TransferDiagnosis::InvalidArchive),
+        ] {
+            let (mut c, worker) = serve_zip(data, id, "update");
+            if id == 2 { c.sha256 = "00".repeat(32); }
+            let error = prepare(root, &client, &c, &cancel, 0, |_, _| {}).err().unwrap();
+            worker.join().unwrap();
+            assert_eq!(crate::launcher_reliability::diagnose_transfer(&error), expected);
+            assert_eq!(selected(root).unwrap().directory, old.directory);
+        }
+        let (c, worker) = serve_zip(build_zip(), 4, "cancel-verify");
+        assert!(prepare(root, &client, &c, &cancel, 0, |progress, _| {
+            if progress >= 0.725 { cancel.store(true, Ordering::Relaxed); }
+        }).is_err());
+        worker.join().unwrap();
+        assert!(cancel.swap(false, Ordering::Relaxed));
+        let ready = prepare(root, &client, &c, &cancel, 0, |_, _| {}).unwrap();
+        assert!(ready.activate_with_commit_and_retention(root, &cancel, || false, &launcher, &profile).is_err());
+        assert_eq!(selected(root).unwrap().directory, old.directory);
+        assert_eq!(ordered_markers(root).len(), 1);
+        assert_eq!(fs::read_dir(root.join("versions")).unwrap().count(), 1);
+        verify_installed_full(root, &old).unwrap();
     }
 
     #[test]

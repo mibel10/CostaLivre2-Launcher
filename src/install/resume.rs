@@ -192,13 +192,6 @@ impl std::fmt::Display for RestartRange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("reiniciando intervalo recusado pelo servidor") }
 }
 impl std::error::Error for RestartRange {}
-#[derive(Debug)]
-struct TruncatedBody;
-impl std::fmt::Display for TruncatedBody {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("conexão encerrada antes de completar o pacote") }
-}
-impl std::error::Error for TruncatedBody {}
-
 pub(super) async fn transfer(
     client: &Client, c: &Candidate, directory: &Path, archive: &Path,
     cancel: &AtomicBool, limit: u64, notify: &mut impl FnMut(f32, String),
@@ -210,7 +203,18 @@ pub(super) async fn transfer(
     loop {
         ensure!(requests < MAX_RANGE_REQUESTS, TransferDiagnosis::ServiceUnavailable);
         requests += 1;
-        let result = attempt_download(client, &mut cache, c, cancel, limit, notify).await;
+        let result = attempt_download(client, &mut cache, c, cancel, limit, notify, |cached| {
+            let target = archive.parent().context("pasta do download ausente")?;
+            #[cfg(unix)]
+            let separate = {
+                use std::os::unix::fs::MetadataExt;
+                fs::metadata(directory)?.dev() != fs::metadata(target)?.dev()
+            };
+            #[cfg(not(unix))]
+            let separate = false;
+            let free_target = if separate { Some(fs2::available_space(target)?) } else { None };
+            require_staging_space(fs2::available_space(directory)?, free_target, c.size, cached)
+        }).await;
         match result {
             Ok(true) => {
                 let result = publish(&cache, c, archive, cancel, notify);
@@ -221,7 +225,10 @@ pub(super) async fn transfer(
             Err(error) => {
                 if invalid_package(&error) { cache.reset()?; }
                 if cancel.load(Ordering::Relaxed) || retries >= 2
-                    || !(retryable_transfer(&error) || error.is::<RestartRange>() || error.is::<TruncatedBody>()) {
+                    || !(retryable_transfer(&error) || error.is::<RestartRange>()) {
+                    if error.is::<RestartRange>() {
+                        return Err(error.context(TransferDiagnosis::ServiceUnavailable));
+                    }
                     return Err(error);
                 }
                 let wait = Duration::from_secs(1 << retries);
@@ -242,9 +249,22 @@ fn require_space(available: u64, bytes: u64) -> Result<()> {
     Ok(())
 }
 
+// The verified staging copy coexists with the resumable archive. Do not
+// consume the remaining disk space downloading a file we cannot publish.
+fn require_staging_space(cache_free: u64, separate_target_free: Option<u64>, size: u64, cached: u64) -> Result<()> {
+    let pending = size.checked_sub(cached).context(TransferDiagnosis::PackageMismatch)?;
+    if let Some(target_free) = separate_target_free {
+        require_space(cache_free, pending)?;
+        require_space(target_free, size)
+    } else {
+        require_space(cache_free, pending.saturating_add(size))
+    }
+}
+
 async fn attempt_download(
     client: &Client, cache: &mut Cache, c: &Candidate, cancel: &AtomicBool,
     limit: u64, notify: &mut impl FnMut(f32, String),
+    check_space: impl Fn(u64) -> Result<()>,
 ) -> Result<bool> {
     use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
     let mut offset = cache.offset()?;
@@ -252,8 +272,8 @@ async fn attempt_download(
         format!("Retomando: {}", transfer_status(offset, c.size, None))
     } else { "Conectando para baixar o pacote…".into() });
     ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
+    check_space(offset)?;
     if offset == c.size { return Ok(true); }
-    require_space(fs2::available_space(&cache.directory)?, c.size - offset)?;
     let mut request = client.get(c.url.clone()).header(header::ACCEPT_ENCODING, "identity");
     if offset > 0 {
         request = request.header(header::RANGE, format!("bytes={offset}-"));
@@ -298,6 +318,7 @@ async fn attempt_download(
             if offset > 0 {
                 cache.reset()?;
                 offset = 0;
+                check_space(offset)?;
                 notify(0.0, "O servidor reiniciou o pacote; baixando com segurança…".into());
             }
             cache.metadata.etag = etag.clone();
@@ -322,7 +343,7 @@ async fn attempt_download(
         let mut sampled_bytes = offset;
         let mut speed = None;
         let mut pacer = DownloadPacer::new(limit);
-        while let Some(chunk) = until_cancel(response.chunk(), cancel).await?? {
+        while let Some(chunk) = until_cancel(response.chunk(), cancel).await?.context(TransferDiagnosis::Connection)? {
             written = written.checked_add(chunk.len() as u64).context("download acima do limite")?;
             ensure!(written <= expected_end + 1, TransferDiagnosis::PackageMismatch);
             pacer.pace(chunk.len(), cancel).await?;
@@ -340,7 +361,7 @@ async fn attempt_download(
                 last = now;
             }
         }
-        ensure!(written == expected_end + 1, TruncatedBody);
+        ensure!(written == expected_end + 1, TransferDiagnosis::Connection);
         Ok(())
     }.await;
     // Drenar inclusive ao cancelar: nenhum worker mantém um handle no staging.
@@ -372,12 +393,12 @@ mod tests {
 
     const BYTES: &[u8] = b"pacote completo: o prefixo tambem precisa passar pelo SHA-256";
 
-    struct Reply { status: u16, headers: String, body: Vec<u8>, length: usize }
+    struct Reply { status: u16, headers: String, body: Vec<u8>, length: Option<usize> }
     impl Reply {
-        fn full() -> Self { Self { status: 200, headers: "ETag: \"v1\"\r\n".into(), body: BYTES.into(), length: BYTES.len() } }
+        fn full() -> Self { Self { status: 200, headers: "ETag: \"v1\"\r\n".into(), body: BYTES.into(), length: Some(BYTES.len()) } }
         fn range(offset: usize) -> Self {
             Self { status: 206, headers: format!("ETag: \"v1\"\r\nContent-Range: bytes {offset}-{}/{}\r\n", BYTES.len()-1, BYTES.len()),
-                body: BYTES[offset..].into(), length: BYTES.len()-offset }
+                body: BYTES[offset..].into(), length: Some(BYTES.len()-offset) }
         }
     }
     fn request(stream: &mut TcpStream) -> String {
@@ -415,7 +436,8 @@ mod tests {
                     }
                 };
                 requests.push(request(&mut stream));
-                let _ = write!(stream, "HTTP/1.1 {} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n", reply.status, reply.length, reply.headers);
+                let length = reply.length.map(|n| format!("Content-Length: {n}\r\n")).unwrap_or_default();
+                let _ = write!(stream, "HTTP/1.1 {} Fixture\r\n{length}Connection: close\r\n{}\r\n", reply.status, reply.headers);
                 let _ = stream.write_all(&reply.body);
             }
             requests
@@ -429,11 +451,61 @@ mod tests {
         fs::write(stage.partial(), bytes).unwrap();
     }
     fn run(c: &Candidate, root: &Path, cancel: &AtomicBool, notify: &mut impl FnMut(f32, String)) -> Result<()> {
-        let client = Client::builder().timeout(Duration::from_secs(5)).build()?;
+        let client = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?;
         tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(
             transfer(&client, c, &root.join("downloads"), &root.join("verified.package"), cancel, 0, notify))
     }
     fn verified(root: &Path) { assert_eq!(fs::read(root.join("verified.package")).unwrap(), BYTES); }
+
+    #[test]
+    fn repeated_disconnects_with_or_without_length_keep_the_retry_point() {
+        for announced in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut replies = vec![Reply::full(), Reply::range(8), Reply::range(16)];
+            for reply in &mut replies {
+                reply.body.truncate(8);
+                if !announced { reply.length = None; }
+            }
+            replies.push(Reply::range(24));
+            let (c, worker) = server(replies);
+            let cancel = AtomicBool::new(false);
+            let error = run(&c, root.path(), &cancel, &mut |_, _| {}).unwrap_err();
+            assert_eq!(crate::launcher_reliability::diagnose_transfer(&error), TransferDiagnosis::Connection);
+            assert_eq!(cached_bytes(&root.path().join("downloads"), &c), 24);
+            assert!(!root.path().join("verified.package").exists());
+            run(&c, root.path(), &cancel, &mut |_, _| {}).unwrap();
+            verified(root.path());
+            let requests = worker.join().unwrap();
+            assert_eq!(requests.len(), 4);
+            for (i, req) in requests.iter().enumerate().skip(1) {
+                assert!(req.contains(&format!("range: bytes={}-\r\n", i * 8)));
+            }
+        }
+    }
+
+    #[test]
+    fn preflight_includes_the_verified_copy_and_preserves_partials_on_low_space() {
+        let at = INSTALL_RESERVE;
+        assert!(require_staging_space(at + 24, None, 16, 8).is_err());
+        assert!(require_staging_space(at + 25, None, 16, 8).is_ok());
+        assert!(require_staging_space(at + 9, Some(at + 17), 16, 8).is_ok());
+        assert!(require_staging_space(at + 9, Some(at + 16), 16, 8).is_err());
+        assert!(require_staging_space(u64::MAX, None, u64::MAX, 0).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (c, worker) = server(vec![]);
+        worker.join().unwrap();
+        seed(root, &c, &BYTES[..8]);
+        let mut cache = Cache::open(root, &c).unwrap();
+        let cancel = AtomicBool::new(false);
+        let error = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(
+            attempt_download(&Client::new(), &mut cache, &c, &cancel, 0, &mut |_, _| {}, |offset| {
+                assert_eq!(offset, 8);
+                Err(TransferDiagnosis::Storage.into())
+            })).unwrap_err();
+        assert_eq!(crate::launcher_reliability::diagnose_transfer(&error), TransferDiagnosis::Storage);
+        assert_eq!(fs::read(cache.partial()).unwrap(), &BYTES[..8]);
+    }
 
     #[test]
     fn interruption_reuses_actual_offset_and_if_range_in_the_same_operation() {
@@ -483,7 +555,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (c, worker) = server(vec![
             Reply { status: 206, headers: format!("ETag: \"v1\"\r\nContent-Range: bytes 8-15/{}\r\n", BYTES.len()),
-                body: BYTES[8..16].into(), length: 8 },
+                body: BYTES[8..16].into(), length: Some(8) },
             Reply::range(16),
         ]);
         seed(&root.path().join("downloads"), &c, &BYTES[..8]);
@@ -499,7 +571,7 @@ mod tests {
     #[test]
     fn last_modified_is_used_without_a_strong_etag_and_rate_limits_preserve_partial() {
         let root = tempfile::tempdir().unwrap();
-        let (c, worker) = server(vec![Reply { status: 429, headers: "Retry-After: 60\r\n".into(), body: vec![], length: 0 }]);
+        let (c, worker) = server(vec![Reply { status: 429, headers: "Retry-After: 60\r\n".into(), body: vec![], length: Some(0) }]);
         let directory = root.path().join("downloads");
         seed(&directory, &c, &BYTES[..8]);
         {
@@ -520,7 +592,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let zip = super::super::tests::build_zip();
         let (candidate, worker) = super::super::tests::serve_zip(zip, 951, "candidate");
-        let client = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let client = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
         let cancel = AtomicBool::new(false);
         let update = prepare(root.path(), &client, &candidate, &cancel, 0, |_, _| {}).unwrap();
         worker.join().unwrap();
@@ -554,7 +626,7 @@ mod tests {
             "".into(),
         ] {
             let root = tempfile::tempdir().unwrap();
-            let reply = Reply { status: 206, headers, body: BYTES[8..].into(), length: BYTES.len()-8 };
+            let reply = Reply { status: 206, headers, body: BYTES[8..].into(), length: Some(BYTES.len()-8) };
             let (c, worker) = server(vec![reply]);
             seed(&root.path().join("downloads"), &c, &BYTES[..8]);
             assert!(run(&c, root.path(), &AtomicBool::new(false), &mut |_, _| {}).is_err());
@@ -568,7 +640,7 @@ mod tests {
     fn range_416_restarts_once_and_a_complete_partial_requires_no_http() {
         let root = tempfile::tempdir().unwrap();
         let (c, worker) = server(vec![
-            Reply { status: 416, headers: format!("Content-Range: bytes */{}\r\n", BYTES.len()), body: vec![], length: 0 },
+            Reply { status: 416, headers: format!("Content-Range: bytes */{}\r\n", BYTES.len()), body: vec![], length: Some(0) },
             Reply::full(),
         ]);
         seed(&root.path().join("downloads"), &c, &BYTES[..8]);
