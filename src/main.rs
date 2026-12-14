@@ -4604,11 +4604,10 @@ mod transfer_tests {
     #[test]
     fn a_postcommit_review_failure_keeps_the_selected_generation_in_the_error() {
         let dir = tempfile::tempdir().unwrap();
-        let version = Installed {
-            tag: "v2".into(), asset_id: 2, directory: "second".into(),
-            executable: "CostaLivre2.exe".into(), published: String::new(),
-            inventory_version: 1, archive_sha256: None,
-        };
+        let version: Installed = serde_json::from_value(serde_json::json!({
+            "tag": "v2", "asset_id": 2, "directory": "second",
+            "executable": "CostaLivre2.exe", "published": "", "inventory_version": 1
+        })).unwrap();
         assert!(review_committed(dir.path(), version.clone(), || Ok(())).is_ok());
         let lost = review_committed(dir.path(), version.clone(), || anyhow::bail!("lease")).unwrap_err();
         assert!(lost.is::<ReviewPending>());
