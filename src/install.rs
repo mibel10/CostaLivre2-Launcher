@@ -17,6 +17,7 @@ use tempfile::{Builder, NamedTempFile, TempDir};
 use zip::ZipArchive;
 
 mod resume;
+pub use resume::download_fingerprint;
 
 const MAX_EXPANDED: u64 = 18 * 1024 * 1024 * 1024;
 const MAX_FILES: usize = 60_000;

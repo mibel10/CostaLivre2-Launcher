@@ -88,6 +88,12 @@ pub(crate) fn check_runtime(root: &Path, exe: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A read-only hint for the library card. A bad prefix or a damaged game
+/// must not be mistaken for a missing runner.
+pub fn missing_runtime(root: &Path, exe: &Path) -> Option<MissingRuntime> {
+    check_runtime(root, exe).err()?.downcast::<MissingRuntime>().ok()
+}
+
 /// Detect the runtime that would be selected for the Windows build without
 /// creating a prefix or changing the player's runtime preference.
 #[cfg(target_os = "linux")]

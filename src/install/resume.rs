@@ -34,6 +34,13 @@ impl Identity {
     }
 }
 
+/// Only identifies the exact download the player paused. A preference never
+/// authenticates a package: validators, digest and extraction remain mandatory.
+pub fn download_fingerprint(c: &Candidate) -> Result<String> {
+    let bytes = serde_json::to_vec(&Identity::from_candidate(c)?)?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
@@ -488,6 +495,31 @@ mod tests {
         done.send(()).unwrap();
         worker.join().unwrap();
         assert_eq!(result.unwrap_err().to_string(), "download cancelado");
+    }
+
+    #[test]
+    fn manual_pause_only_follows_the_exact_cached_artifact() {
+        let (candidate, worker) = server(vec![]);
+        worker.join().unwrap();
+        let original = download_fingerprint(&candidate).unwrap();
+        assert_eq!(original.len(), 64);
+        let mut same = candidate.clone();
+        same.sha256.make_ascii_uppercase();
+        assert_eq!(download_fingerprint(&same).unwrap(), original);
+        let mut changed = candidate.clone();
+        for field in 0..7 {
+            changed.clone_from(&candidate);
+            match field {
+                0 => changed.asset_id += 1,
+                1 => changed.size += 1,
+                2 => changed.tag.push('2'),
+                3 => changed.published.push('Z'),
+                4 => changed.sha256 = "f".repeat(64),
+                5 => changed.url.set_path("/different.zip"),
+                _ => changed.archive = Archive::LinuxTarGz,
+            }
+            assert_ne!(download_fingerprint(&changed).unwrap(), original);
+        }
     }
 
     #[test]

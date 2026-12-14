@@ -40,6 +40,10 @@ slint::include_modules!();
 struct Preferences {
     beta: bool,
     auto: bool,
+    // A manual pause survives refresh/restart, without changing auto-update
+    // policy for any other package or persisting the release URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paused_download: Option<String>,
     #[serde(default)]
     invite_notifications: bool,
     #[serde(default)]
@@ -119,6 +123,7 @@ enum Busy {
 const TRANSFER_OPEN: u8 = 0;
 const TRANSFER_CANCELLED: u8 = 1;
 const TRANSFER_COMMITTING: u8 = 2;
+const TRANSFER_PAUSED: u8 = 3;
 
 /// Cancellation and the commit worker contend on one atomic boundary.
 fn claim_transfer(phase: &AtomicU8, next: u8) -> bool {
@@ -158,6 +163,7 @@ struct Model {
     launch_diagnostic: Option<String>,
     pending_exit: Option<(std::process::ExitStatus, bool)>,
     active_transfer: Option<(Operation, String)>,
+    transfer_key: Option<String>,
     republished_asset: Option<(u64, String)>,
     allow_older_once: Option<(String, Instant)>,
     platform: Platform,
@@ -246,6 +252,7 @@ struct DisplayDisk {
     active: Option<(u64, String, PathBuf)>,
     valid: bool,
     runner: Option<&'static str>,
+    missing_runtime: Option<compat::MissingRuntime>,
     alternate: Option<compat::Runner>,
     has_previous: bool,
 }
@@ -553,12 +560,13 @@ impl Model {
                 let runner = if action == "wine" { compat::Runner::Wine } else { compat::Runner::Proton };
                 self.maintenance_status = match compat::set_runner(&folder, runner) {
                     Ok(()) => {
-                        self.missing_runtime = None;
-                        self.allow_older_once = None;
-                        // Player.log is resolved through the selected prefix; never
-                        // expose a different profile's log after a manual switch.
-                        self.launch_reference = None;
-                        self.launch_generation = self.launch_generation.wrapping_add(1);
+                        self.clear_launch_context();
+                        self.message = format!("Perfil {} selecionado.", runner.label());
+                        if let Some(disk) = self.disk_snapshot.as_mut() {
+                            disk.runner = Some(runner.label());
+                            disk.missing_runtime = None;
+                            disk.alternate = None;
+                        }
                         self.refresh_disk_now();
                         format!("{} selecionado. Seus saves do outro runtime continuam no perfil anterior.", runner.label())
                     }
@@ -672,6 +680,38 @@ impl Model {
         })
     }
 
+    // Player.log and launch failures belong to one build and runtime prefix.
+    // Ignore old async results as well as removing the stale UI controls.
+    fn clear_launch_context(&mut self) {
+        self.launch_generation = self.launch_generation.wrapping_add(1);
+        self.launch_reference = None;
+        self.launch_diagnostic = None;
+        self.missing_runtime = None;
+        self.allow_older_once = None;
+    }
+
+    fn runtime_hint(&self) -> Option<compat::MissingRuntime> {
+        self.missing_runtime.or_else(|| self.disk_snapshot.as_ref()
+            .filter(|disk| disk.valid && !self.integrity_blocked).and_then(|disk| disk.missing_runtime))
+    }
+
+    fn beta_settings_offer(&self) -> bool {
+        !self.prefs.offline && !self.prefs.beta && self.active.is_none() && self.remote.is_none()
+            && matches!(self.release_diagnostic, Some(ReleaseDiagnostic::BetaDisabled(_, true)))
+    }
+
+    fn paused_offer(&self) -> bool {
+        self.prefs.paused_download.as_deref().is_some_and(|key| {
+            self.remote.as_ref().and_then(|c| install::download_fingerprint(c).ok()).as_deref() == Some(key)
+        })
+    }
+
+    fn can_pause(&self) -> bool {
+        self.busy == Busy::Downloading && self.progress < 0.72 && self.prepared.is_none()
+            && self.transfer_key.is_some()
+            && matches!(self.active_transfer, Some((Operation::Install | Operation::Update, _)))
+    }
+
     fn switching_to_compat(&self) -> bool {
         self.platform == Platform::Linux && self.active.as_ref().is_some_and(|v|
             install::platform_for_executable(&v.executable) == Some(Platform::Linux))
@@ -748,6 +788,7 @@ impl Model {
                     .is_some_and(|p| install::valid_local_unity_player(&p)),
                 runner: active.as_ref().filter(|v| compat::uses_compat(&v.executable))
                     .and_then(|_| compat::selected_runner(&folder).ok()).map(|r| r.label()),
+                missing_runtime: active.as_ref().and_then(|v| compat::missing_runtime(&folder, &v.executable)),
                 alternate: active.as_ref().filter(|v| compat::uses_compat(&v.executable))
                     .and_then(|_| compat::available_alternative(&folder)),
                 has_previous: install::previous(&folder).is_some(),
@@ -857,8 +898,10 @@ impl Model {
             "Sincronizando…"
         } else if self.busy == Busy::Checking {
             if has_game { "Jogar" } else { "Consultando…" }
+        } else if self.beta_settings_offer() {
+            "Opções de beta"
         } else if self.newer() {
-            if has_game { "Atualizar" } else { "Instalar" }
+            if self.paused_offer() { "Retomar" } else if has_game { "Atualizar" } else { "Instalar" }
         } else if has_game {
             "Jogar"
         } else if self.prefs.offline {
@@ -878,7 +921,8 @@ impl Model {
                 && (!running || can_background_update)
                 && !downloading
                 && !self.friends_helper
-                && (has_game || !self.prefs.offline && (self.remote.is_some() || self.repairable()) && self.busy == Busy::Idle),
+                && (has_game || !self.prefs.offline && self.busy == Busy::Idle
+                    && (self.remote.is_some() || self.repairable() || self.beta_settings_offer())),
         );
         ui.set_has_game(has_game && !running && !self.friends_helper && !self.launch_pending);
         ui.set_can_play_installed(
@@ -895,7 +939,8 @@ impl Model {
         ui.set_launch_diagnostic(self.launch_diagnostic.as_deref().unwrap_or_default().into());
         ui.set_launch_log_available(self.launch_reference.is_some());
         ui.set_launch_alternative(self.alternative_runner().map_or("", |runner| runner.label()).into());
-        ui.set_runtime_help(self.missing_runtime.map_or("", compat::MissingRuntime::button).into());
+        let runtime_hint = self.runtime_hint();
+        ui.set_runtime_help(runtime_hint.map_or("", compat::MissingRuntime::button).into());
         ui.set_launcher_update_status(self.launcher_update_message.clone().into());
         ui.set_launcher_update_available(self.launcher_available.is_some() || self.launcher_update.is_some());
         ui.set_manage_installed(self.active.is_some());
@@ -910,8 +955,12 @@ impl Model {
             && !self.launcher_update_busy && self.launcher_update.is_none());
         ui.set_launcher_can_apply(self.can_apply_launcher_update());
         ui.set_launcher_update_ready(self.launcher_update.is_some());
-        ui.set_runtime_proton(self.missing_runtime == Some(compat::MissingRuntime::Proton));
-        ui.set_runtime_hint(self.missing_runtime.map_or("", compat::MissingRuntime::next_step).into());
+        ui.set_runtime_proton(runtime_hint == Some(compat::MissingRuntime::Proton));
+        ui.set_runtime_hint(match runtime_hint {
+            Some(compat::MissingRuntime::Wine) => "Wine não encontrado",
+            Some(compat::MissingRuntime::Proton) => "umu-run não encontrado",
+            None => "",
+        }.into());
         ui.set_confirm_recovery(
             self.rollback_until
                 .is_some_and(|(_, until)| Instant::now() < until),
@@ -937,6 +986,12 @@ impl Model {
                 path
             } else { &self.folder };
             ui.set_install_folder(path.to_string_lossy().into_owned().into());
+            if let Some(info) = space {
+                let total = format!("{:.1} MiB", info.download as f64 / 1048576.0);
+                ui.set_install_size(if info.cached > 0 {
+                    format!("{} · {:.1} MiB em cache", total, info.cached as f64 / 1048576.0)
+                } else { total }.into());
+            }
             ui.set_install_can_confirm(!self.picker_busy && self.picker_notice.is_empty() && space.is_some_and(install::InstallSpace::can_confirm));
             let bytes = |n: u64| format!("{:.2} GiB", n as f64 / 1073741824.0);
             ui.set_install_space_text(space.map_or_else(|| "Calculando espaço no disco e tamanho do pacote…".into(), |space| {
@@ -965,6 +1020,8 @@ impl Model {
             ui.set_toast_text("".into());
         }
         ui.set_can_cancel_transfer(downloading && phase == TRANSFER_OPEN);
+        ui.set_can_pause_transfer(self.can_pause() && phase == TRANSFER_OPEN);
+        ui.set_pausing(downloading && phase == TRANSFER_PAUSED);
         ui.set_committing_transfer(committing);
         ui.set_can_repair(
             !self.prefs.offline && self.busy == Busy::Idle
@@ -1387,6 +1444,7 @@ impl Model {
         self.launch_generation = self.launch_generation.wrapping_add(1);
         self.launch_diagnostic = None;
         self.pending_exit = None;
+        self.toast = None;
         self.launch_pending = true;
         let override_warning = self.allow_older_once.take().is_some_and(|(dir, until)|
             dir == version.directory && Instant::now() < until);
@@ -1477,6 +1535,17 @@ impl Model {
         let Some(target) = repair_target.as_ref().map(|v| v.tag.as_str())
             .or_else(|| candidate.as_ref().map(|v| v.tag.as_str())) else { return; };
         let target = target.to_owned();
+        let key = candidate.as_ref().and_then(|c| install::download_fingerprint(c).ok());
+        if self.prefs.paused_download.is_some() && self.prefs.paused_download == key {
+            let mut next = self.prefs.clone();
+            next.paused_download = None;
+            if let Err(e) = write_preferences(&self.folder, &next) {
+                self.message = format!("Não consegui salvar a retomada. O download continua pausado: {e}");
+                return;
+            }
+            self.prefs = next;
+        }
+        self.transfer_key = key;
         if self.friends_loading {
             self.cancel_pending_friends();
             self.friends_status = "Sincronização pausada para iniciar a instalação.".into();
@@ -1689,6 +1758,18 @@ impl Model {
                 {
                     return;
                 }
+                if let Some(old) = self.missing_runtime
+                    && snapshot.valid && snapshot.missing_runtime != Some(old)
+                {
+                    let previous = old.to_string();
+                    if self.message == previous {
+                        self.message = "O ambiente mudou. Tente abrir o jogo novamente.".into();
+                    }
+                    if self.launch_diagnostic.as_deref().is_some_and(|d| d.ends_with(&previous)) {
+                        self.launch_diagnostic = None;
+                    }
+                    self.missing_runtime = None;
+                }
                 self.disk_snapshot = Some(snapshot);
                 if let Some(profile) = profile {
                     let was_running = self.game_running();
@@ -1810,9 +1891,7 @@ impl Model {
                 match result {
                     Ok((location, lock)) => {
                         self.folder = location;
-                        self.launch_generation = self.launch_generation.wrapping_add(1);
-                        self.launch_reference = None;
-                        self.launch_diagnostic = None;
+                        self.clear_launch_context();
                         self.launcher_lock = lock;
                         self.active = install::selected(&self.folder);
                         self.integrity_blocked = self.active.as_ref().is_some_and(|v|
@@ -1824,8 +1903,6 @@ impl Model {
                         self.process_verifying = false;
                         self.process_probe_notice = None;
                         self.game_external = false;
-                        self.missing_runtime = None;
-                        self.allow_older_once = None;
                         self.republished_asset = None;
                         self.advance_social_session();
                         self.log_maintenance(Operation::Move, Outcome::Succeeded, None);
@@ -1925,7 +2002,7 @@ impl Model {
                 };
                 self.message = self.maintenance_status.clone();
                 self.recovery = None;
-                self.missing_runtime = None;
+                if self.active.is_none() { self.clear_launch_context(); }
                 self.rollback_until = None;
             }
             Notification::LauncherUpdate(result) => {
@@ -2124,6 +2201,8 @@ impl Model {
                             "A release atual foi republicada com outro pacote. Confira antes de atualizar.".into()
                         } else if let Some(problem) = &self.blocked_newer {
                             format!("{problem}. O pacote estável anterior pode ser selecionado manualmente.")
+                        } else if self.newer() && self.paused_offer() {
+                            "Download pausado. Selecione Retomar para continuar.".into()
                         } else if self.newer() && self.switching_to_compat() {
                             "Atualizar troca para a edição Windows via Proton/Wine. Os saves Linux antigos ficam onde estão.".into()
                         } else if self.newer() {
@@ -2256,7 +2335,8 @@ impl Model {
                         self.integrity_blocked = self.active.as_ref().is_some_and(|v|
                             game_process::integrity::blocked(&self.folder, v).unwrap_or(true));
                         self.recovery = None;
-                        self.missing_runtime = None;
+                        self.clear_launch_context();
+                        self.toast = None;
                     }
                     Err(e) => {
                         self.report_stage = reports::Stage::Restore;
@@ -2271,8 +2351,12 @@ impl Model {
 
     fn finish_install(&mut self, result: Result<Installed>) {
         let catalog_download = matches!(&self.active_transfer, Some((Operation::Install | Operation::Update, _)));
+        let transfer_key = self.transfer_key.take();
+        let paused = catalog_download && transfer_key.is_some()
+            && self.transfer_phase.load(Ordering::Acquire) == TRANSFER_PAUSED;
         if let Some((op, tag)) = self.active_transfer.take() {
             let outcome = if result.is_ok() { Outcome::Succeeded }
+                else if paused { Outcome::Interrupted }
                 else if self.transfer_phase.load(Ordering::Acquire) == TRANSFER_CANCELLED { Outcome::Cancelled }
                 else { Outcome::Failed };
             let _ = reliability::clear_transfer(&self.folder);
@@ -2293,8 +2377,8 @@ impl Model {
                     self.message = format!("{} verificada. Nenhum arquivo precisou ser baixado.", active.tag);
                     self.toast("Arquivos íntegros. Nenhum download necessário.", false);
                 } else {
-                    self.message = format!("{} instalada. Bora jogar.", active.tag);
-                    self.toast("Instalação concluída. Pronto para jogar.", false);
+                    self.message = format!("{} instalada e verificada.", active.tag);
+                    self.toast("Instalação concluída. Arquivos verificados.", false);
                     if !self.close_pending && self.prefs.appearance.action_sounds {
                         launcher_sound::play(launcher_sound::Cue::Installed,
                             self.prefs.appearance.sound_volume, self.prefs.appearance.night_silence);
@@ -2309,6 +2393,7 @@ impl Model {
                     active: active_identity(Some(&active)),
                     valid: true, // The activation worker just verified this payload.
                     runner: self.disk_snapshot.as_ref().filter(|_| same).and_then(|disk| disk.runner),
+                    missing_runtime: self.disk_snapshot.as_ref().filter(|_| same).and_then(|disk| disk.missing_runtime),
                     alternate: self.disk_snapshot.as_ref().filter(|_| same).and_then(|disk| disk.alternate),
                     has_previous,
                 });
@@ -2317,15 +2402,15 @@ impl Model {
                     game_process::integrity::blocked(&self.folder, v).unwrap_or(true));
                 self.refresh_disk_now();
                 self.republished_asset = None;
-                self.allow_older_once = None;
+                self.clear_launch_context();
                 self.recovery = None;
-                self.missing_runtime = None;
                 self.install_retry_count = 0;
                 self.progress = 1.0;
             }
             Err(err) => {
                 if let Some(pending) = err.downcast_ref::<ReviewPending>() {
                     self.active = Some(pending.0.clone());
+                    self.clear_launch_context();
                     self.auto_declined = Some(pending.0.asset_id);
                     self.disk_snapshot = None;
                     self.refresh_disk_now();
@@ -2335,6 +2420,21 @@ impl Model {
                     self.progress = 0.0;
                     self.message = pending.to_string();
                     self.toast("Versão aplicada. Verificação pendente.", true);
+                    return;
+                }
+                if paused {
+                    // The worker has already closed the HTTP response and flushed
+                    // the partial. Never promise a byte count before that point.
+                    self.prefs.paused_download = transfer_key;
+                    let saved = write_preferences(&self.folder, &self.prefs).is_ok();
+                    let notice = if saved {
+                        "Download pausado. Selecione Retomar para continuar."
+                    } else {
+                        "Pausado nesta sessão. Não consegui salvar a pausa para a próxima abertura."
+                    };
+                    self.message = notice.into();
+                    self.toast(notice, !saved);
+                    self.progress = 0.0;
                     return;
                 }
                 let cancelled = self.transfer_phase.load(Ordering::Acquire) == TRANSFER_CANCELLED;
@@ -2556,7 +2656,7 @@ impl Model {
             && self.active.is_some()
             && !matches!(self.release_diagnostic, Some(ReleaseDiagnostic::CheckFailed(_)))
             && self.blocked_newer.is_none()
-            && self.newer()
+            && self.newer() && !self.paused_offer()
             && self.busy == Busy::Idle
             && self.profile_error.is_none()
             && (!self.game_running() || self.prefs.background_downloads)
@@ -2896,6 +2996,13 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let tx = tx.clone();
         ui.on_primary(move || {
             let mut m = m.borrow_mut();
+            if m.beta_settings_offer() && m.busy == Busy::Idle {
+                if let Some(w) = w.upgrade() {
+                    w.invoke_set_page_with_mode(4);
+                    w.set_settings_group(0);
+                }
+                return;
+            }
             if m.newer() && m.busy == Busy::Idle {
                 let Some(w) = w.upgrade() else { return; };
                 if w.get_install_open() || w.get_manage_open() { return; }
@@ -2908,7 +3015,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                 w.set_parent_input("".into());
                 m.install_offer = Some(offer.clone());
                 m.install_offer_space = None;
-                let verb = if m.active_complete() { "Atualizar" } else { "Instalar" };
+                let verb = if m.paused_offer() { "Retomar" } else if m.active_complete() { "Atualizar" } else { "Instalar" };
                 w.set_install_verb(verb.into());
                 w.set_install_tag(candidate.tag.as_str().into());
                 w.set_install_size(format!("{:.1} MiB", candidate.size as f64 / (1024.0 * 1024.0)).into());
@@ -3123,12 +3230,14 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let m = Rc::clone(state);
         ui.on_cancel_transfer(move || {
             let mut m = m.borrow_mut();
-            if m.busy != Busy::Downloading || !claim_transfer(&m.transfer_phase, TRANSFER_CANCELLED) {
+            let pause = m.can_pause();
+            let phase = if pause { TRANSFER_PAUSED } else { TRANSFER_CANCELLED };
+            if m.busy != Busy::Downloading || !claim_transfer(&m.transfer_phase, phase) {
                 if let Some(w) = w.upgrade() { m.paint(&w); }
                 return;
             }
             m.cancel.store(true, Ordering::Relaxed);
-            m.message = "Cancelando…".into();
+            m.message = if pause { "Pausando…" } else { "Cancelando…" }.into();
             if let Some(w) = w.upgrade() {
                 m.paint(&w);
             }
@@ -3363,7 +3472,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let m = Rc::clone(state);
         let tx = tx.clone();
         ui.on_runtime_docs(move || {
-            if let Some(runtime) = m.borrow().missing_runtime {
+            if let Some(runtime) = m.borrow().runtime_hint() {
                 open_browser(runtime.guide().into(), false, tx.clone());
             }
         });
@@ -3411,6 +3520,8 @@ const PIN_ACTIONS: [(UiAction, UiAction); 7] = [
 
 fn primary_action_id(ui: &Launcher) -> &'static str {
     match ui.get_action_text().as_str() {
+        "Opções de beta" => "Opções de beta",
+        "Retomar" => "Retomar",
         "Atualizar" => "Atualizar",
         "Instalar" => "Instalar",
         "Reparar" => "Reparar",
@@ -3421,16 +3532,16 @@ fn primary_action_id(ui: &Launcher) -> &'static str {
 // Localization and temporary labels do not change the actual focus target.
 fn action_focus_key(label: &str) -> &'static str {
     match label {
-        "Jogar" | "Atualizar" | "Instalar" | "Reparar" => "play",
+        "Jogar" | "Atualizar" | "Instalar" | "Reparar" | "Retomar" | "Opções de beta" => "play",
         "Jogar instalada" => "play-installed",
-        "Cancelar download" | "Recuperar instalação" | "Ver release" | "Buscar update" | "Configurar conexão" | "Instalar Wine" | "Guia do Proton" => "status",
+        "Pausar download" | "Cancelar download" | "Recuperar instalação" | "Ver release" | "Buscar update" | "Configurar conexão" | "Instalar Wine" | "Guia do Proton" => "status",
         "Trocar cidade" => "play-city",
         "Interface completa" => "mode-exit",
         "Downloads" => "mode-updates",
         "Diagnóstico de abertura" => "launch-diagnosis",
         "Abrir log desta tentativa" => "launch-log",
         "Testar outro runtime" => "launch-retry",
-        "Cancelar no sofá" => "couch-cancel",
+        "Pausar no sofá" | "Cancelar no sofá" => "couch-cancel",
         "Opções no sofá" => "couch-options",
         "Gerenciar instalação" => "manage",
         "Atualização do launcher" => "launcher-notice",
@@ -3498,7 +3609,7 @@ fn action_focus_key(label: &str) -> &'static str {
         "Buscar atualização" => "update-refresh",
         "Reparar instalação" => "update-repair",
         "Voltar de versão" | "Confirmar restauração" => "update-rollback",
-        "Cancelar instalação" => "update-cancel",
+        "Pausar instalação" | "Cancelar instalação" => "update-cancel",
         "Alternar auto-update" => "settings-auto",
         "Alternar beta" => "settings-beta",
         "Alternar alertas de convite" => "settings-invites",
@@ -3579,7 +3690,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             a.push(("Jogar instalada", Launcher::invoke_play_installed));
         }
         if ui.get_can_cancel_transfer() {
-            a.push(("Cancelar no sofá", Launcher::invoke_cancel_transfer));
+            a.push((if ui.get_can_pause_transfer() { "Pausar no sofá" } else { "Cancelar no sofá" }, Launcher::invoke_cancel_transfer));
         } else {
             if ui.get_launch_diagnostic().is_empty() {
                 a.push(("Downloads", |w| w.invoke_set_page_with_mode(3)));
@@ -3620,7 +3731,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 a.push(("Jogar instalada", Launcher::invoke_play_installed));
             }
             if ui.get_can_cancel_transfer() {
-                a.push(("Cancelar download", Launcher::invoke_cancel_transfer));
+                a.push((if ui.get_can_pause_transfer() { "Pausar download" } else { "Cancelar download" }, Launcher::invoke_cancel_transfer));
             } else if !ui.get_busy() && !ui.get_runtime_help().is_empty() {
                 let label = if ui.get_runtime_help() == "Instalar Wine" { "Instalar Wine" } else { "Guia do Proton" };
                 a.push((label, Launcher::invoke_show_runtime_guide));
@@ -3700,7 +3811,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 ));
             }
             if ui.get_can_cancel_transfer() {
-                a.push(("Cancelar instalação", Launcher::invoke_cancel_transfer));
+                a.push((if ui.get_can_pause_transfer() { "Pausar instalação" } else { "Cancelar instalação" }, Launcher::invoke_cancel_transfer));
             }
         }
         4 => settings_actions(ui, &mut a),
@@ -4297,6 +4408,7 @@ fn main() -> Result<()> {
         launch_diagnostic: None,
         pending_exit: None,
         active_transfer: None,
+        transfer_key: None,
         republished_asset: None,
         allow_older_once: None,
         platform,
@@ -4622,7 +4734,7 @@ mod transfer_tests {
         let old: Preferences = serde_json::from_str(
             r#"{"beta":false,"auto":true,"auto_launcher_update":true}"#,
         ).unwrap();
-        assert!(old.auto);
+        assert!(old.auto && old.paused_download.is_none());
         assert!(serde_json::to_value(old).unwrap().get("auto_launcher_update").is_none());
     }
 
@@ -4664,8 +4776,13 @@ mod transfer_tests {
         assert!(claim_transfer(&open, TRANSFER_CANCELLED));
         assert!(!claim_transfer(&open, TRANSFER_COMMITTING));
         let open = AtomicU8::new(TRANSFER_OPEN);
+        assert!(claim_transfer(&open, TRANSFER_PAUSED));
+        assert!(!claim_transfer(&open, TRANSFER_COMMITTING));
+        assert!(!claim_transfer(&open, TRANSFER_CANCELLED));
+        let open = AtomicU8::new(TRANSFER_OPEN);
         assert!(claim_transfer(&open, TRANSFER_COMMITTING));
         assert!(!claim_transfer(&open, TRANSFER_CANCELLED));
+        assert!(!claim_transfer(&open, TRANSFER_PAUSED));
     }
 
     #[test]

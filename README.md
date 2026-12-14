@@ -7,6 +7,8 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 - Abas **Jogo**, **Notícias**, **Amigos**, **Versões**, **Opções**, **Suporte** e **Ferramentas**.
 - Consulta o jogo e o launcher ao abrir, exceto no modo offline. Enquanto a janela está aberta, o catálogo do jogo é revisto periodicamente. O botão **Buscar atualização** faz uma consulta manual.
 - Instala, atualiza e abre o mesmo ZIP Windows do jogo nos dois sistemas. No Linux, o launcher continua nativo e abre o jogo via Proton (com `umu-run`) ou Wine. Atualização automática é opcional; a primeira instalação sempre exige clicar em **Instalar**. Uma versão mais antiga só entra por ação explícita de voltar.
+- Quando só há uma beta compatível, **Opções de beta** abre a seção certa. Você escolhe se quer ativar o canal. O launcher não aceita betas nem inicia a primeira instalação sozinho.
+- Ao baixar uma instalação ou atualização do jogo, use **Pausar**. **Retomar** reabre a confirmação com o espaço necessário e o tamanho já guardado em cache. A pausa da mesma versão e do mesmo arquivo sobrevive a uma nova consulta e à reabertura do launcher, mesmo com atualização automática. Uma release diferente segue a preferência do canal. O servidor ainda pode exigir reinício do download. Em verificação, extração, importação ou reparo a ação continua sendo **Cancelar** até o início da aplicação.
 - Mostra progresso, cancela transferências, pode reinstalar a release disponível e volta para a instalação anterior. Retoma downloads interrompidos do mesmo pacote, inclusive após reabrir o launcher; não usa atualizações diferenciais.
 - Instala em `%LOCALAPPDATA%\CostaLivre2Launcher` no Windows e `$XDG_DATA_HOME/costa-livre-2-launcher` no Linux (normalmente `~/.local/share/costa-livre-2-launcher`). Cada instalação usa uma pasta diferente e só se torna ativa depois da verificação e extração. Não move nem altera os saves do Unity, nem apaga as versões anteriores automaticamente.
 - **Amigos** mostra a lista e a presença reais do Unity Friends usando uma build compatível do jogo. Em uma sessão compatível aberta pelo launcher também permite editar presença e gerenciar convites de sala.
@@ -109,6 +111,7 @@ No Linux, com o jogo fechado e outro runtime disponível (`wine`/`wine64` ou `um
 
 ### Instalar Wine
 
+Na aba **Jogo**, a biblioteca sinaliza a ausência de Wine ou do umu-run após verificar a instalação. A conferência dos arquivos não significa que o jogo abriu ou que apresentou um quadro.
 Se você tentar **Jogar** sem um runtime compatível, o launcher mostra **Instalar Wine** e abre as instruções dentro da aba **Jogo**. O botão **Documentação** do painel abre este guia no navegador, se você quiser. Ele não instala pacotes sozinho nem altera a instalação do jogo.
 
 - No **CachyOS** ou **Arch Linux**, em um sistema atualizado, rode `sudo pacman -S wine` no terminal. Veja o [guia do CachyOS](https://wiki.cachyos.org/pt/configuration/gaming/#wine-cachyos).

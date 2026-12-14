@@ -156,7 +156,8 @@ export component Launcher inherits Window {
     in property <string> refresh-wait;
     in property <bool> importing;
     in property <bool> inspecting;
-    private property <string> cancel-label: root.importing ? "Cancelar importação" : root.inspecting ? "Cancelar verificação" : "Cancelar download";
+    private property <string> cancel-short: root.can-pause-transfer ? "Pausar" : "Cancelar";
+    private property <string> cancel-label: root.can-pause-transfer ? "Pausar download" : root.importing ? "Cancelar importação" : root.inspecting ? "Cancelar verificação" : "Cancelar download";
     private property <bool> can-refresh: !root.busy && !root.offline && root.refresh-wait == "";
     private property <int> offer-reveal: 0;
     public function view-offer() { root.offer-reveal += 1; }
@@ -304,6 +305,8 @@ export component Launcher inherits Window {
     in property <bool> restoring;
     in property <bool> download-running;
     in property <bool> can-cancel-transfer;
+    in property <bool> can-pause-transfer;
+    in property <bool> pausing;
     in property <bool> committing-transfer;
     in property <bool> can-repair;
     in property <bool> can-rollback;
@@ -390,7 +393,7 @@ export component Launcher inherits Window {
     private property <bool> alternate-play: root.can-play-installed && root.action-text != "Jogar";
     private property <bool> warning: root.launch-diagnostic != "" || root.runtime-help != "" || root.recovery-message != "";
     private property <string> status-action: root.committing-transfer ? "Consolidando" : root.download-running ?
-        (root.can-cancel-transfer ? "Cancelar" : "Cancelando") : root.runtime-help != "" ? root.runtime-help :
+        (root.can-cancel-transfer ? root.cancel-short : root.pausing ? "Pausando" : "Cancelando") : root.runtime-help != "" ? root.runtime-help :
         root.recovery-message != "" && root.can-rollback ? "Recuperar" :
         root.has-release-link ? "Notas da versão ↗" : root.offline ? "Configurar conexão" : root.refresh-wait != "" ? root.refresh-wait : "Buscar atualização";
     private property <string> channel: root.offline ? "Offline" : root.release-channel;
@@ -966,8 +969,8 @@ export component Launcher inherits Window {
                             available: root.can-rollback; active: root.confirm-recovery; activated => { root.rollback(); } }
                         if root.transferring: Action {
                             pad-focused: root.pad-focus == "update-cancel"; reveal(y, h) => { operations.reveal-row(y, h); }
-                            label: root.committing-transfer ? "Consolidando" : !root.can-cancel-transfer ? "Cancelando" : root.cancel-label;
-                            available: root.can-cancel-transfer; destructive: true; activated => { root.cancel-transfer(); }
+                            label: root.committing-transfer ? "Consolidando" : !root.can-cancel-transfer ? (root.pausing ? "Pausando" : "Cancelando") : root.cancel-label;
+                            available: root.can-cancel-transfer; destructive: !root.can-pause-transfer; activated => { root.cancel-transfer(); }
                         }
                         if root.recovery-message != "": Tag { text: "RECUPERAÇÃO"; color: Colors.sand; }
                         if root.recovery-message != "": Note {
@@ -1308,9 +1311,9 @@ export component Launcher inherits Window {
                 activated => { root.play-installed(); }
             }
             Action {
-                horizontal-stretch: 12; height: 100%; destructive: root.can-cancel-transfer;
+                horizontal-stretch: 12; height: 100%; destructive: root.can-cancel-transfer && !root.can-pause-transfer;
                 pad-focused: root.pad-focus == (root.can-cancel-transfer ? "couch-cancel" : root.launch-diagnostic != "" ? "launch-diagnosis" : "mode-updates");
-                label: root.can-cancel-transfer ? "Cancelar" : root.launch-diagnostic != "" ? "Diagnóstico" : "Atualizações";
+                label: root.can-cancel-transfer ? root.cancel-short : root.launch-diagnostic != "" ? "Diagnóstico" : "Atualizações";
                 activated => {
                     if root.can-cancel-transfer { root.cancel-transfer(); }
                     else { root.set-page-with-mode(root.launch-diagnostic != "" ? 6 : 3); }
@@ -1400,7 +1403,7 @@ export component Launcher inherits Window {
                 x: tv.side; y: parent.height - self.height - tv.side; width: parent.width - 2 * self.x;
                 height: tv.step * 3 + 18px; spacing: 9px;
                 Action {
-                    height: tv.step; size: tv.font; destructive: root.can-cancel-transfer;
+                    height: tv.step; size: tv.font; destructive: root.can-cancel-transfer && !root.can-pause-transfer;
                     label: root.can-cancel-transfer ? root.cancel-label : root.launch-diagnostic != "" ? "Diagnóstico" : "Atualizações";
                     pad-focused: root.pad-focus == (root.can-cancel-transfer ? "couch-cancel" : root.launch-diagnostic != "" ? "launch-diagnosis" : "mode-updates");
                     activated => { if root.can-cancel-transfer { root.cancel-transfer(); } else { root.set-page-with-mode(root.launch-diagnostic != "" ? 6 : 3); } }
