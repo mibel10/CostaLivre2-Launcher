@@ -56,7 +56,7 @@ impl Metadata {
 struct Cache {
     directory: PathBuf,
     // Uma segunda operação não pode truncar nem publicar o parcial em uso.
-    _lease: File,
+    _lease: TransferLease,
     metadata: Metadata,
 }
 fn ordinary_file(path: &Path) -> Result<bool> {
@@ -76,7 +76,7 @@ impl Cache {
         let lease = directory.join(".lease");
         ordinary_file(&lease)?;
         let lease = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lease)?;
-        FileExt::try_lock_exclusive(&lease).context("há outro download usando o staging")?;
+        let lease = TransferLease::acquire(lease).context("há outro download usando o staging")?;
         let partial = directory.join("package.partial");
         let record = directory.join("package.json");
         ordinary_file(&partial)?;
@@ -630,6 +630,8 @@ mod tests {
         let mut other = c.clone(); other.asset_id += 1;
         assert!(Cache::open(&directory, &other).is_err());
         assert_eq!(fs::read(cache.partial()).unwrap(), &BYTES[..8]);
+        #[cfg(unix)]
+        let _inherited = cache._lease.0.try_clone().unwrap();
         drop(cache);
         run(&c, root.path(), &AtomicBool::new(false), &mut |_, _| {}).unwrap();
         verified(root.path());

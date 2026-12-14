@@ -237,40 +237,75 @@ pub fn lock(root: &Path) -> Result<LauncherLock> {
     })
 }
 
+const STAGE_ID: &[u8] = b"CostaLivre2:install-stage:v1\n";
+const STAGE_SUFFIX: usize = 6;
+
+/// An overlapping game/runtime spawn can inherit the open file description
+/// between fork and exec. Closing *our* handle alone doesn't release flock
+/// during that interval. Unlock on every return path, including a failed scan.
+struct TransferLease(File);
+
+impl TransferLease {
+    fn acquire(file: File) -> Result<Self> {
+        FileExt::try_lock_exclusive(&file)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for TransferLease {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+fn temporary_name(name: &str, prefix: &str, suffix: &str) -> bool {
+    name.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix))
+        .is_some_and(|id| id.len() == STAGE_SUFFIX && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn abandoned_stage(path: &Path) -> Result<TransferLease> {
+    let lease_path = path.join(".lease");
+    let meta = fs::symlink_metadata(&lease_path)?;
+    ensure!(meta.is_file() && !redirected(&meta) && meta.len() == STAGE_ID.len() as u64,
+        "preparação desconhecida");
+    let lease = OpenOptions::new().read(true).write(true).open(lease_path)?;
+    let lease = TransferLease::acquire(lease)?;
+    ensure!(read_bounded(&lease.0, STAGE_ID.len() as u64)? == STAGE_ID, "preparação desconhecida");
+    for entry in fs::read_dir(path)? {
+        let item = entry?;
+        let name = item.file_name();
+        let name = name.to_str().context("arquivo desconhecido")?;
+        let metadata = fs::symlink_metadata(item.path())?;
+        let expected = (metadata.is_file() && (matches!(name, ".lease" | "game.package")
+            || temporary_name(name, ".cl2-download-", ".tmp")))
+            || (metadata.is_dir() && name == "payload");
+        ensure!(expected && !redirected(&metadata), "arquivo desconhecido");
+    }
+    Ok(lease)
+}
+
 /// Only scan our interrupted staging directories, under the process lock.
 fn clean_staging(root: &Path) {
-    let Ok(entries) = fs::read_dir(root.join("versions")) else {
-        return;
-    };
+    clean_staging_at(root, SystemTime::now());
+}
+
+fn clean_staging_at(root: &Path, now: SystemTime) {
+    let versions = root.join("versions");
+    if !matches!(repair_directory(&versions), Ok(true)) { return; }
+    let Ok(entries) = fs::read_dir(versions) else { return };
     for item in entries.flatten() {
         let path = item.path();
-        if !item.file_name().to_string_lossy().starts_with(".download-") {
+        if !item.file_name().to_str().is_some_and(|s| temporary_name(s, ".download-", "")) {
             continue;
         }
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if meta.is_dir()
-                && !meta.file_type().is_symlink()
-                && meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age > Duration::from_secs(24 * 60 * 60))
-            {
-                // If a separate worker still holds this directory, leave it alone.
-                let Ok(lease) = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(path.join(".lease"))
-                else {
-                    continue;
-                };
-                if FileExt::try_lock_exclusive(&lease).is_ok() {
-                    drop(lease); // Windows will not remove an open lock file.
-                    let _ = fs::remove_dir_all(&path);
-                }
-            }
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir() && !redirected(&meta)
+            && meta.modified().ok().and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age > Duration::from_secs(24 * 60 * 60))
+        {
+            let Ok(lease) = abandoned_stage(&path) else { continue };
+            drop(lease); // Windows won't remove an open lock file.
+            let _ = fs::remove_dir_all(&path);
         }
     }
 }
@@ -1436,7 +1471,7 @@ fn selective_repair(
 pub struct PreparedInstall {
     // Fields drop in declaration order. Close the lease before deleting the
     // staging directory so cancellation also cleans up on Windows.
-    _lease: File,
+    _lease: TransferLease,
     stage: TempDir,
     root: PathBuf,
     tag: String,
@@ -1574,11 +1609,19 @@ pub(crate) fn prepare_from_source<N: FnMut(f32, String)>(
 ) -> Result<PreparedInstall> {
     paths_for(root)?;
     crate::game_process::integrity::check_record(root)?;
-    let stage = Builder::new()
-        .prefix(".download-")
-        .tempdir_in(root.join("versions"))?;
-    let lease = File::create(stage.path().join(".lease"))?;
-    FileExt::try_lock_exclusive(&lease)?;
+    let mut staging = Builder::new();
+    staging.prefix(".download-").rand_bytes(STAGE_SUFFIX);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staging.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let stage = staging.tempdir_in(root.join("versions"))?;
+    let lease = OpenOptions::new().read(true).write(true).create_new(true)
+        .open(stage.path().join(".lease"))?;
+    let mut lease = TransferLease::acquire(lease)?;
+    lease.0.write_all(STAGE_ID)?;
+    lease.0.sync_all()?;
     let archive = stage.path().join("game.package");
     let payload = stage.path().join("payload");
     fs::create_dir(&payload)?;
@@ -1888,6 +1931,44 @@ mod tests {
         let error = pending.activate_with_commit_and_retention(root, &cancel, || true, &launcher, &profile).unwrap_err();
         assert_eq!(crate::launcher_reliability::diagnose_transfer(&error), TransferDiagnosis::IntegrityRecord);
         assert_eq!(selected(root).unwrap().directory, current.directory);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lock_never_claims_an_unowned_stale_download_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let unrelated = dir.path().join("versions/.download-abc123");
+        fs::create_dir_all(&unrelated).unwrap();
+        fs::write(unrelated.join("nota.txt"), b"keep").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(48 * 3600);
+        File::open(&unrelated).unwrap().set_modified(past).unwrap();
+        let _lock = lock(dir.path()).unwrap();
+        assert_eq!(fs::read(unrelated.join("nota.txt")).unwrap(), b"keep");
+        assert!(!unrelated.join(".lease").exists());
+    }
+
+    #[test]
+    fn stale_cleanup_requires_an_owned_released_stage_and_no_foreign_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let _lock = lock(root).unwrap();
+        let ready = prepared_fixture(root, 1);
+        let path = ready.stage.keep();
+        let future = SystemTime::now() + Duration::from_secs(48 * 3600);
+        clean_staging_at(root, future);
+        assert!(path.exists());
+        #[cfg(unix)]
+        let _inherited = ready._lease.0.try_clone().unwrap();
+        drop(ready._lease);
+        clean_staging(root);
+        assert!(path.exists());
+        let note = path.join("local.txt");
+        fs::write(&note, b"local").unwrap();
+        clean_staging_at(root, future);
+        assert!(note.exists());
+        fs::remove_file(note).unwrap();
+        clean_staging_at(root, future);
+        assert!(!path.exists());
     }
 
     #[test]
