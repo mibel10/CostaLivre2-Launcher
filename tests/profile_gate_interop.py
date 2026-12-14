@@ -7,51 +7,90 @@ The helper is the same player build and runtime/prefix as the game; no global
 port is used. No account/saves are read by its --cl2-profile-lease-v2 bootstrap.
 """
 import argparse
+from contextlib import contextmanager
+import os
+import stat
+import threading
 import pathlib
 import subprocess
 import time
 import uuid
 
-def attempt(command, folder, expected, hold=False):
+@contextmanager
+def attempt(command, folder, expected):
+    """Keep the first helper and its 4 s request lease alive during contention."""
     nonce = uuid.uuid4().hex
-    request = folder / ("lease-" + nonce + ".req")
-    response = folder / ("lease-" + nonce + ".result")
-    temporary = folder / ("lease-" + nonce + ".tmp")
+    request, response, temporary, alive = (
+        folder / f"lease-{nonce}.{suffix}" for suffix in ("req", "result", "tmp", "alive")
+    )
+    for path in (response, temporary, alive):
+        if os.path.lexists(path):
+            raise AssertionError("Nonce collision; existing files preserved")
+    stop = threading.Event()
+    errors = []
     child = None
-    owns_request = False
+    handle = request.open("xb")
+
+    def heartbeat():
+        while not stop.wait(0.25):
+            try:
+                # Update only our open inode. Never follow a replacement link.
+                os.utime(handle.fileno(), None)
+            except (ValueError, OSError) as exc:
+                errors.append(exc)
+                return
+
+    def verify():
+        if errors:
+            raise RuntimeError("Request heartbeat failed") from errors[0]
+        proof = (nonce + ":" + expected).encode("ascii")
+        meta = response.lstat()
+        if not stat.S_ISREG(meta.st_mode) or meta.st_size != len(proof) or response.read_bytes() != proof:
+            raise AssertionError("Unexpected gate ownership")
+        if expected == "held":
+            current = alive.lstat()
+            if not stat.S_ISREG(current.st_mode) or current.st_size != 1 or not -2 <= time.time() - current.st_mtime <= 4:
+                raise AssertionError("Profile helper stopped acknowledging this lease")
+        elif os.path.lexists(alive):
+            raise AssertionError("Busy helper must not publish a holder heartbeat")
+
+    pulse = threading.Thread(target=heartbeat, daemon=True)
+    pulse.start()
     try:
-        assert not response.exists() and not temporary.exists(), "Nonce collision; existing files preserved"
-        with request.open("xb"):
-            pass
-        owns_request = True
         child = subprocess.Popen(command + ["-batchmode", "-nographics", "-logFile", "-",
                                           "--cl2-profile-lease-v2", nonce],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 30
-        while not response.exists():
+        while not os.path.lexists(response):
+            if errors:
+                raise RuntimeError("Request heartbeat failed") from errors[0]
             if time.monotonic() >= deadline:
                 raise AssertionError("No nonce proof from the player; old build/wrong bridge/runtime failure")
             time.sleep(0.025)
-        with response.open("rb") as proof:
-            assert proof.read(65) == (nonce + ":" + expected).encode("ascii"), "Unexpected gate ownership"
-        if hold:
-            owns_request = False  # ownership of nonce files transfers to caller
-            return nonce, request, response, child
-        request.unlink()
-        child.wait(timeout=30)
-        # Exit code/PID of wine/umu is intentionally NOT the ownership proof.
+        verify()
+        yield
+        verify()
     finally:
-        if owns_request:
-            request.unlink(missing_ok=True)
-        if child is not None and child.poll() is None:
-            child.terminate()
-            try:
-                child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait(timeout=5)
-        if owns_request:
+        stop.set()
+        pulse.join()
+        handle.close()
+        request.unlink(missing_ok=True)
+        try:
+            if child is not None:
+                # Exit code/PID of wine/umu is not the ownership proof.
+                try:
+                    child.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+                    raise
+            deadline = time.monotonic() + 5
+            while os.path.lexists(alive):
+                if time.monotonic() >= deadline:
+                    raise AssertionError("Helper did not release its profile lease")
+                time.sleep(0.025)
+        finally:
             response.unlink(missing_ok=True)
             temporary.unlink(missing_ok=True)
 
@@ -67,17 +106,14 @@ def main():
     folder = args.bridge_root / "social"
     folder.mkdir(exist_ok=True)
     assert not folder.is_symlink(), "Refuse redirected IPC"
-    # Reverse directions exercise the same kernel namespace with two different
-    # runtimes; neither a mock nor the lifetime of the wrapper substitutes it.
-    first = attempt(command, folder, "held", hold=True)
-    try:
-        attempt(command, folder, "busy")
-    finally:
-        first[1].unlink(missing_ok=True)
-        first[3].wait(timeout=30)
-        first[2].unlink(missing_ok=True)
-    attempt(command, folder, "held")
-    print("PASS: same Wine/Proton player lock rejects a second profile lease")
+    # The first context must outlive both the second launch and its proof.
+    # A separate fresh holder then demonstrates release, not just contention.
+    with attempt(command, folder, "held"):
+        with attempt(command, folder, "busy"):
+            pass
+    with attempt(command, folder, "held"):
+        pass
+    print("PASS: profile lock held -> busy -> held; first helper stayed alive")
 
 
 if __name__ == "__main__":
