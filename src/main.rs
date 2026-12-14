@@ -258,6 +258,31 @@ fn probe_game_profile(folder: &Path) -> Result<bool> {
     Ok(game_process::profile::probe(folder)? || game_process::running(folder)?)
 }
 
+/// The selector has already been committed. Never tell the player that
+/// nothing changed if verification of the newly selected files failed.
+#[derive(Debug)]
+struct ReviewPending(Installed);
+
+impl std::fmt::Display for ReviewPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A versão foi aplicada, mas a verificação final não terminou. Rode Verificar prontidão ou volte à versão anterior.")
+    }
+}
+
+fn review_committed(folder: &Path, version: Installed, check: impl Fn() -> Result<()>) -> Result<Installed> {
+    let verify = || -> Result<()> {
+        check()?;
+        if game_process::integrity::blocked(folder, &version)? {
+            game_process::integrity::verify_and_clear_checked(folder, &version, &check)?;
+        }
+        Ok(())
+    };
+    match verify() {
+        Ok(()) => Ok(version),
+        Err(error) => Err(error.context(ReviewPending(version))),
+    }
+}
+
 enum Notification {
     DesktopDone(Result<&'static str>),
     PcCheckDone(PathBuf, bool, String),
@@ -2245,6 +2270,7 @@ impl Model {
     }
 
     fn finish_install(&mut self, result: Result<Installed>) {
+        let catalog_download = matches!(&self.active_transfer, Some((Operation::Install | Operation::Update, _)));
         if let Some((op, tag)) = self.active_transfer.take() {
             let outcome = if result.is_ok() { Outcome::Succeeded }
                 else if self.transfer_phase.load(Ordering::Acquire) == TRANSFER_CANCELLED { Outcome::Cancelled }
@@ -2254,6 +2280,7 @@ impl Model {
             if op == Operation::Import {
                 self.maintenance_status = match &result {
                     Ok(v) => format!("A versão {} foi importada e verificada.", v.tag),
+                    Err(e) if e.is::<ReviewPending>() => e.to_string(),
                     Err(e) => format!("Importação não realizada: {e:#}"),
                 };
             }
@@ -2297,6 +2324,19 @@ impl Model {
                 self.progress = 1.0;
             }
             Err(err) => {
+                if let Some(pending) = err.downcast_ref::<ReviewPending>() {
+                    self.active = Some(pending.0.clone());
+                    self.auto_declined = Some(pending.0.asset_id);
+                    self.disk_snapshot = None;
+                    self.refresh_disk_now();
+                    self.integrity_blocked = true;
+                    self.install_checked_intact = false;
+                    self.report_stage = reports::Stage::Install;
+                    self.progress = 0.0;
+                    self.message = pending.to_string();
+                    self.toast("Versão aplicada. Verificação pendente.", true);
+                    return;
+                }
                 let cancelled = self.transfer_phase.load(Ordering::Acquire) == TRANSFER_CANCELLED;
                 if !cancelled {
                     self.report_stage = reports::Stage::Install;
@@ -2316,7 +2356,8 @@ impl Model {
                 }
                 self.toast(if cancelled { "Download cancelado." } else { "Não foi possível concluir a instalação." }, !cancelled);
                 self.progress = 0.0;
-                if cancelled {
+                if !catalog_download { return; }
+                if cancelled || !reliability::diagnose_transfer(&err).retry_unattended() {
                     self.auto_declined = self.remote.as_ref().map(|r| r.asset_id);
                 } else {
                     self.install_retry_count = self.install_retry_count.saturating_add(1);
@@ -2479,12 +2520,7 @@ impl Model {
                                 let _ = tx.send(Notification::InstallCommitting);
                                 true
                             }, &launcher_lock, profile.library());
-                            activated.and_then(|version| {
-                                if game_process::integrity::blocked(&folder, &version)? {
-                                    game_process::integrity::verify_and_clear(&folder, &version)?;
-                                }
-                                Ok(version)
-                            })
+                            activated.and_then(|version| review_committed(&folder, version, || profile.check()))
                         },
                         Err(e) => {
                             drop(prepared);
@@ -4564,6 +4600,23 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod transfer_tests {
     use super::*;
+
+    #[test]
+    fn a_postcommit_review_failure_keeps_the_selected_generation_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let version = Installed {
+            tag: "v2".into(), asset_id: 2, directory: "second".into(),
+            executable: "CostaLivre2.exe".into(), published: String::new(),
+            inventory_version: 1, archive_sha256: None,
+        };
+        assert!(review_committed(dir.path(), version.clone(), || Ok(())).is_ok());
+        let lost = review_committed(dir.path(), version.clone(), || anyhow::bail!("lease")).unwrap_err();
+        assert!(lost.is::<ReviewPending>());
+        fs::write(dir.path().join("confirmed-damage-v1.json"), b"{").unwrap();
+        let err = review_committed(dir.path(), version, || Ok(())).unwrap_err();
+        assert_eq!(err.downcast_ref::<ReviewPending>().unwrap().0.asset_id, 2);
+        assert!(err.to_string().contains("foi aplicada"));
+    }
 
     #[test]
     fn removes_unused_launcher_update_preference_but_keeps_game_auto_update() {
