@@ -72,6 +72,23 @@ A marca e uma linha de luz destacam a abertura da tela inicial. A abertura não 
 
 Em **Opções → Som**, controle o volume só da interface, escute os três sinais antes de escolher e use **Modo noturno** para silenciar todos. Os sinais de início do jogo e instalação concluída são distintos; no Linux, precisam de pelo menos um player suportado pelo launcher.
 
+### Testar instalação e rollback pela interface
+
+Com Python 3.10+ e a cadeia de compilação de desktop, rode na raiz do repositório:
+
+```sh
+python3 tests/launcher_journey.py
+```
+
+No Windows, use `py -3` em vez de `python3`. O teste compila o binário de testes com `--locked` e abre quatro processos do launcher em uma biblioteca temporária. A interface Slint é desenhada em memória. O teste usa cliques e ações do controle para conferir adesão à beta, duas pausas, retomadas com `Range` e `If-Range`, verificação completa, atualização automática e restauração confirmada. Acrescente `--captures pasta-nova` para guardar as telas em PPM.
+
+Por padrão o servidor HTTP local oferece ZIPs pequenos, sem código executável. Para repetir com os dois pacotes Windows históricos, guarde os seguintes downloads como indicado e use `python3 tests/launcher_journey.py --packages pasta-dos-zips`. O script confere tamanho e SHA-256 fixados antes do teste. Reserve 1 GiB livre no volume temporário, além dos ZIPs e da compilação.
+
+- [v0.3.6](https://github.com/mibel10/CostaLivre2-Downloads/releases/download/v0.3.6/CostaLivre2Windows.zip) → `v0.3.6-CostaLivre2Windows.zip`
+- [build-2026-12-13](https://github.com/mibel10/CostaLivre2-Downloads/releases/download/build-2026-12-13/CostaLivre2Windows.zip) → `build-2026-12-13-CostaLivre2Windows.zip`
+
+A substituição do catálogo existe apenas em `cfg(test)`. O ensaio não consulta o GitHub em tempo real, não testa o Setup nem a atualização do próprio launcher e **não executa o jogo**. No Linux confere as mensagens de Wine e umu-run ausentes em um PATH isolado. A abertura do jogo e o primeiro quadro da Unity ainda exigem um ambiente com o runtime e o vídeo funcionando.
+
 ## Jogar no Linux
 
 Instale **Proton via [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher)** (com `umu-run` no PATH) ou **Wine** (com `wine` ou `wine64` no PATH). Clique em **Instalar** e depois **Jogar**. Na primeira abertura, o launcher prefere Proton se detectar `umu-run`; caso contrário, usa Wine. O Proton pode baixar o próprio runtime na primeira abertura. O launcher não instala Wine nem altera o prefixo global. Por padrão, mantém o prefixo existente; em Ferramentas, você pode selecionar outro runtime explicitamente.

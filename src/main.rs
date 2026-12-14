@@ -32,6 +32,8 @@ mod low_profile;
 mod game_quality;
 mod launcher_sound;
 mod launcher_distribution;
+#[cfg(test)]
+mod desktop_journey_tests;
 use launcher_distribution as distribution;
 
 slint::include_modules!();
@@ -1497,6 +1499,11 @@ impl Model {
         self.next_check = Instant::now() + Duration::from_secs(600);
         self.message = "Consultando releases oficiais…".into();
         let beta = self.prefs.beta;
+        #[cfg(test)]
+        if let Some(notification) = desktop_journey_tests::catalog(beta) {
+            let _ = events.send(notification);
+            return;
+        }
         std::thread::spawn(move || {
             let result = release::client().and_then(|c| release::check_availability(&c, beta));
             let _ = events.send(Notification::Checked { beta, result });
@@ -4496,6 +4503,8 @@ fn main() -> Result<()> {
         report_browser_message: None,
     }));
     bind(&ui, &state, &tx);
+    #[cfg(test)]
+    desktop_journey_tests::observe(&ui, &state, &tx);
     if uri.is_some() { ui.set_page(2); }
     let weak = ui.as_weak();
     let close_state = Rc::clone(&state);
