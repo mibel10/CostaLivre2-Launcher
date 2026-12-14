@@ -55,6 +55,11 @@ pub fn mark(root: &Path, version: &Installed) -> Result<()> {
 
 pub fn blocked(root: &Path, version: &Installed) -> Result<bool> { Ok(read(root)?.contains(&key(version))) }
 
+pub(crate) fn check_record(root: &Path) -> Result<()> {
+    use anyhow::Context;
+    read(root).map(|_| ()).context(crate::launcher_reliability::TransferDiagnosis::IntegrityRecord)
+}
+
 pub fn ensure_launchable(root: &Path, version: &Installed) -> Result<()> {
     ensure!(!blocked(root, version)?, "esta instalação falhou na verificação completa; use Reparar ou Verificar prontidão antes de jogar");
     Ok(())

@@ -391,13 +391,20 @@ pub fn complete(root: &Path, v: &Installed) -> bool {
 }
 
 pub fn previous(root: &Path) -> Option<Installed> {
-    let active = selected(root)?;
-    ordered_markers(root)
-        .into_iter()
-        .filter_map(|p| read_marker(root, &p))
-        .find(|v| v.asset_id != active.asset_id
+    previous_checked(root, &selected(root)?).ok().flatten()
+}
+
+fn previous_checked(root: &Path, active: &Installed) -> Result<Option<Installed>> {
+    for v in ordered_markers(root).into_iter().filter_map(|p| read_marker(root, &p)) {
+        if v.asset_id != active.asset_id
             && (v.tag != active.tag || platform_for_executable(&v.executable) != platform_for_executable(&active.executable))
-            && complete(root, v))
+            && complete(root, &v)
+            && !crate::game_process::integrity::blocked(root, &v)?
+        {
+            return Ok(Some(v));
+        }
+    }
+    Ok(None)
 }
 
 fn read_marker(root: &Path, p: &Path) -> Option<Installed> {
@@ -633,44 +640,59 @@ fn activate(root: &Path, v: &Installed, id: u128) -> Result<bool> {
 /// Retain the active installation and one usable rollback. Only collected paths
 /// in the launcher's generated namespace are eligible for deletion.
 fn prune_completed(root: &Path) {
-    if !matches!(crate::game_process::running(root), Ok(false)) {
+    let versions = root.join("versions");
+    let records = root.join("active");
+    if !matches!(crate::game_process::running(root), Ok(false))
+        || !matches!(repair_directory(&versions), Ok(true))
+        || !matches!(repair_directory(&records), Ok(true))
+    {
         return;
     }
     let Some(active) = selected(root) else { return };
-    let rollback = previous(root);
+    let Ok(rollback) = previous_checked(root, &active) else { return };
     let keep = |directory: &str| {
         directory == active.directory || rollback.as_ref().is_some_and(|v| v.directory == directory)
     };
-    let mut represented = std::collections::HashSet::new();
-    for marker in ordered_markers(root) {
-        let Some(version) = read_marker(root, &marker) else {
-            continue;
-        };
-        if !generated_version_name(&version.directory) {
-            continue;
-        }
-        if keep(&version.directory) && represented.insert(version.directory.clone()) {
-            continue;
-        }
-        // If marker removal fails, preserve the payload too.
-        if fs::remove_file(&marker).is_err() {
-            represented.insert(version.directory);
+    let mut retained = std::collections::HashSet::new();
+    let mut obsolete = std::collections::BTreeMap::<String, Vec<PathBuf>>::new();
+    let mut duplicate = Vec::new();
+    let markers = ordered_markers(root);
+    let Ok(all) = fs::read_dir(&records) else { return };
+    if all.count() != markers.len() { return; }
+    for marker in markers {
+        let Some(v) = read_marker(root, &marker) else { return };
+        if !generated_version_name(&v.directory) { continue; }
+        if keep(&v.directory) {
+            if !retained.insert(v.directory) { duplicate.push(marker); }
+        } else if !v.has_hash_inventory() {
+            retained.insert(v.directory);
+        } else {
+            obsolete.entry(v.directory).or_default().push(marker);
         }
     }
-    let Ok(entries) = fs::read_dir(root.join("versions")) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if generated_version_name(name)
-            && !keep(name)
-            && !represented.contains(name)
-            && entry
-                .file_type()
-                .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+    // Never trade a working rollback for a newer damaged installation. A
+    // failed check marks the bad copy; the next lookup can skip past it.
+    if !obsolete.is_empty() {
+        let Some(old) = rollback.as_ref() else { return };
+        if !matches!(crate::game_process::integrity::blocked(root, &active), Ok(false))
+            || !old.has_hash_inventory()
+            || crate::game_process::integrity::verify_and_clear(root, old).is_err()
         {
-            let _ = fs::remove_dir_all(entry.path());
+            return;
+        }
+    }
+    for record in duplicate { let _ = fs::remove_file(record); }
+    // A generated-looking name is not proof of ownership. Never sweep
+    // unregistered payloads or directories containing files we didn't manage.
+    for (name, records_to_remove) in obsolete {
+        let payload = versions.join(&name);
+        if !retained.contains(&name)
+            && matches!(repair_directory(&payload), Ok(true))
+            && check_uninstall_inventory(&payload).is_ok()
+            && records_to_remove.into_iter().all(|p| fs::remove_file(p).is_ok())
+            && sync_dir(&records).is_ok()
+        {
+            let _ = fs::remove_dir_all(payload);
         }
     }
 }
@@ -685,9 +707,10 @@ fn generated_version_name(name: &str) -> bool {
 }
 
 pub fn validate_previous(root: &Path) -> Result<Installed> {
-    let old = previous(root).context("não há versão anterior disponível")?;
+    let active = selected(root).context("não há versão ativa")?;
+    let old = previous_checked(root, &active)?.context("não há versão anterior disponível")?;
     if old.inventory_version != 0 {
-        verify_installed_full(root, &old)?;
+        crate::game_process::integrity::verify_and_clear(root, &old)?;
     }
     Ok(old)
 }
@@ -1472,6 +1495,7 @@ impl PreparedInstall {
             "a atualização pertence a outra instalação"
         );
         ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
+        crate::game_process::integrity::check_record(root)?;
         if retain_only_active_and_rollback && self.selective
             && let Some(active) = selected(root)
             && active.has_hash_inventory() && active.asset_id == self.asset_id
@@ -1549,6 +1573,7 @@ pub(crate) fn prepare_from_source<N: FnMut(f32, String)>(
     source: impl FnOnce(&Path, &mut N) -> Result<()>,
 ) -> Result<PreparedInstall> {
     paths_for(root)?;
+    crate::game_process::integrity::check_record(root)?;
     let stage = Builder::new()
         .prefix(".download-")
         .tempdir_in(root.join("versions"))?;
@@ -1777,6 +1802,7 @@ mod tests {
             fs::write(base.join("Costa Livre 2.exe"), b"data").unwrap();
             fs::write(base.join("UnityPlayer.dll"), b"data").unwrap();
             fs::write(base.join("Costa Livre 2_Data/globalgamemanagers"), b"data").unwrap();
+            collect_fixture_inventory(&base, &AtomicBool::new(false)).unwrap();
             activate(
                 root,
                 &Installed {
@@ -1785,7 +1811,7 @@ mod tests {
                     tag: id.to_string(),
                     executable: "Costa Livre 2.exe".into(),
                     published: String::new(),
-                    inventory_version: 0,
+                    inventory_version: 1,
                     archive_sha256: None,
                 },
                 id,
@@ -1800,6 +1826,68 @@ mod tests {
         assert_eq!(ordered_markers(root).len(), 2);
         assert_eq!(fs::read_dir(&versions).unwrap().count(), 3);
         assert!(versions.join("manually-installed").is_dir());
+    }
+
+    fn prepared_fixture(root: &Path, id: u64) -> PreparedInstall {
+        let bytes = build_zip();
+        let candidate = Candidate {
+            tag: format!("v{id}"), archive: Archive::WindowsZip,
+            asset_id: id, size: bytes.len() as u64, sha256: hex::encode(Sha256::digest(&bytes)),
+            url: "https://example.invalid/fixture.zip".parse().unwrap(), published: "2026-12-13".into(),
+        };
+        prepare_from_source(root, &candidate, &AtomicBool::new(false), |_, _| {}, |path, _| {
+            fs::write(path, &bytes)?;
+            Ok(())
+        }).unwrap()
+    }
+
+    #[test]
+    fn retention_preserves_a_verified_rollback_past_a_damaged_generation() {
+        for known in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let launcher = lock(root).unwrap();
+            let profile = lease_profile(root).unwrap();
+            let cancel = AtomicBool::new(false);
+            let apply = |id| prepared_fixture(root, id)
+                .activate_with_commit_and_retention(root, &cancel, || true, &launcher, &profile).unwrap();
+            let good = apply(1);
+            let bad = apply(2);
+            let library = executable_path(root, &bad).unwrap().with_file_name("UnityPlayer.dll");
+            fs::write(&library, vec![0; fs::metadata(&library).unwrap().len() as usize]).unwrap();
+            assert!(complete(root, &bad));
+            if known { assert!(crate::game_process::integrity::verify_and_clear(root, &bad).is_err()); }
+            let current = apply(3);
+            assert_eq!(selected(root).unwrap().directory, current.directory);
+            assert_eq!(previous(root).unwrap().directory, good.directory);
+            assert_eq!(activate_previous(root).unwrap().directory, good.directory);
+            verify_installed_full(root, &good).unwrap();
+        }
+    }
+
+    #[test]
+    fn unreadable_evidence_and_foreign_files_cannot_destroy_a_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let launcher = lock(root).unwrap();
+        let profile = lease_profile(root).unwrap();
+        let cancel = AtomicBool::new(false);
+        let apply = |id| prepared_fixture(root, id)
+            .activate_with_commit_and_retention(root, &cancel, || true, &launcher, &profile).unwrap();
+        let old = apply(1);
+        let note = root.join("versions").join(old.directory).join("local.txt");
+        fs::write(&note, "owned by the player").unwrap();
+        let manual = root.join("versions").join(format!("88-{:039}", 77));
+        fs::create_dir(&manual).unwrap();
+        apply(2);
+        let current = apply(3);
+        assert!(manual.is_dir());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "owned by the player");
+        let pending = prepared_fixture(root, 4);
+        fs::write(root.join("confirmed-damage-v1.json"), b"{").unwrap();
+        let error = pending.activate_with_commit_and_retention(root, &cancel, || true, &launcher, &profile).unwrap_err();
+        assert_eq!(crate::launcher_reliability::diagnose_transfer(&error), TransferDiagnosis::IntegrityRecord);
+        assert_eq!(selected(root).unwrap().directory, current.directory);
     }
 
     #[test]
