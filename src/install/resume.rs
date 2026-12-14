@@ -458,6 +458,39 @@ mod tests {
     fn verified(root: &Path) { assert_eq!(fs::read(root.join("verified.package")).unwrap(), BYTES); }
 
     #[test]
+    fn pause_interrupts_a_stalled_proxy_handshake() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = reqwest::Proxy::https(format!("http://{}", server.local_addr().unwrap())).unwrap();
+        let client = Client::builder().proxy(proxy).connect_timeout(Duration::from_secs(30)).build().unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let signal = cancel.clone();
+        let (done, held) = std::sync::mpsc::channel();
+        server.set_nonblocking(true).unwrap();
+        let worker = std::thread::spawn(move || {
+            let start = Instant::now();
+            let mut connection = loop {
+                match server.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < Duration::from_secs(5) =>
+                        std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => panic!("proxy fixture did not receive the connection"),
+                }
+            };
+            connection.set_nonblocking(false).unwrap();
+            assert!(request(&mut connection).starts_with("connect "));
+            signal.store(true, Ordering::Relaxed);
+            // Do not reply. Cancellation must win while CONNECT is outstanding.
+            held.recv_timeout(Duration::from_secs(3)).expect("pause blocked on proxy");
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let result = runtime.block_on(until_cancel(
+            client.get("https://fixture.invalid/").send(), &cancel));
+        done.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "download cancelado");
+    }
+
+    #[test]
     fn repeated_disconnects_with_or_without_length_keep_the_retry_point() {
         for announced in [true, false] {
             let root = tempfile::tempdir().unwrap();

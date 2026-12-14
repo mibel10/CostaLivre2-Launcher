@@ -311,11 +311,24 @@ struct Manifest {
     sha256: String,
 }
 
+// An HTTPS proxy can take longer than the direct connection budget to
+// establish its tunnel. Let reqwest handle routing, NO_PROXY, TLS and auth;
+// only change the deadline, never read values into diagnostics.
+fn connection_budget(configured: impl Fn(&str) -> bool) -> Duration {
+    let proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .into_iter().any(configured);
+    Duration::from_secs(if proxy { 30 } else { 8 })
+}
+
+fn connect_timeout() -> Duration {
+    connection_budget(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+}
+
 pub fn client() -> Result<Client> {
     static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
     cached_client(&CLIENT, || Ok(Client::builder()
         .user_agent(concat!("CostaLivre2-Launcher/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(8))
+        .connect_timeout(connect_timeout())
         .timeout(Duration::from_secs(45))
         .redirect(redirect_policy())
         .build()?))
@@ -357,7 +370,7 @@ pub fn download_client() -> Result<reqwest::Client> {
     static CLIENT: Mutex<Option<reqwest::Client>> = Mutex::new(None);
     cached_client(&CLIENT, || Ok(reqwest::Client::builder()
         .user_agent(concat!("CostaLivre2-Launcher/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(8))
+        .connect_timeout(connect_timeout())
         .read_timeout(Duration::from_secs(30))
         .redirect(redirect_policy())
         .build()?))
@@ -797,6 +810,16 @@ fn select(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn only_an_explicit_https_or_all_proxy_extends_the_connection_budget() {
+        for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            assert_eq!(connection_budget(|k| k == key), Duration::from_secs(30));
+        }
+        for key in ["", "HTTP_PROXY", "http_proxy", "NO_PROXY"] {
+            assert_eq!(connection_budget(|k| k == key), Duration::from_secs(8));
+        }
+    }
 
     #[test]
     fn client_cache_reuses_success_and_does_not_cache_initialization_errors() {
