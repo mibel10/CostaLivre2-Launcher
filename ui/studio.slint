@@ -21,6 +21,20 @@ export component Studio inherits Window {
     in-out property <string> surface;
     in-out property <string> path;
     in-out property <int> city;
+    in-out property <bool> auto-shaders;
+    in property <string> shader-result;
+    in property <[string]> vehicles;
+    in property <[int]> vehicle-ids;
+    in property <[string]> builds;
+    in property <string> vehicle-detail;
+    in property <string> garage-label;
+    in property <string> map-label;
+    in property <bool> has-position;
+    in property <float> position-x;
+    in property <float> position-z;
+    in-out property <int> landmark;
+    in property <[string]> landmarks;
+    changed landmark => { root.refresh(); }
     in-out property <int> car;
     in-out property <int> paint;
     in-out property <float> yaw: 35;
@@ -112,10 +126,10 @@ export component Studio inherits Window {
                 CheckBox { text: "Guardar estatísticas locais para a retrospectiva e comparação de regiões"; checked <=> root.record; }
                 HorizontalLayout {
                     spacing: 12px; height: 38px;
-                    Label { text: "Trecho medido na próxima sessão"; }
+                    Label { text: "Nome da sessão completa"; }
                     LineEdit { text <=> root.region; placeholder-text: "Ex. Centro de Santa Luz"; }
                 }
-                Label { text: "Para comparar regiões, faça uma sessão por percurso. O launcher não recebe coordenadas do jogo."; }
+                Label { text: "Regiões automáticas usam apenas quadros próximos de novos pontos salvos no modo solo."; }
             }
             if root.page == 2: VerticalLayout {
                 padding: 16px; spacing: 12px;
@@ -131,12 +145,15 @@ export component Studio inherits Window {
                 padding: 14px; spacing: 9px;
                 HorizontalLayout {
                     height: 35px; spacing: 12px;
-                    if root.page == 3: ComboBox { model: ["Santa Luz","Calado","Antutu City"]; current-index <=> root.city; }
-                    if root.page == 4: ComboBox { model: ["Cupê","SUV","Picape"]; current-index <=> root.car; }
-                    if root.page == 4: ComboBox { model: ["Coral","Menta","Ouro"]; current-index <=> root.paint; }
-                    Label { text: "Estudo conceitual  /  ou carregue um modelo OBJ local"; }
-                    Button { text: "Voltar ao conceito"; clicked => { root.action("clear"); } }
+                    if root.page == 3: ComboBox { model: ["Santa Luz","Calado City","Antutu City","Vice City","Ilha das Garças","Rodovia Costeira"]; current-index <=> root.city; }
+                    if root.page == 4: ComboBox { model: root.vehicles; current-index <=> root.car; }
+                    if root.page == 4: ComboBox { model: ["Do save","Coral","Menta","Ouro","De fábrica"]; current-index <=> root.paint; }
+                    if root.page == 3: ComboBox { model: root.landmarks; current-index <=> root.landmark; }
+                    Button { text: "Reler save"; clicked => { root.action("reload"); } }
+                    Button { text: "Fechar OBJ"; clicked => { root.action("clear"); } }
                 }
+                Label { height: 30px; text: root.page == 3 ? root.map-label : root.garage-label; }
+                if root.page == 4: Label {height: 24px; text: root.vehicle-detail; }
                 Rectangle {
                     vertical-stretch: 1; clip: true; background: #0b1c28;
                     Image { source: root.view; width: 100%; height: 100%; image-fit: contain; }
@@ -187,8 +204,9 @@ export component Studio inherits Window {
                 CheckBox { text: "Atualização diferencial por blocos de 1 MiB"; checked <=> root.delta; }
                 Label { text: "Usa o último pacote em cache se houver um índice .blocks na release. O pacote completo continua sendo verificado."; }
                 CheckBox { text: "Deduplicar arquivos idênticos entre versões em discos com suporte a reflink"; checked <=> root.dedup; }
-                Label { text: "Pré-compilar pipelines Vulkan com fossilize-replay"; color: #89eacb; font-size: 18px; }
-                Label { text: "Use uma captura .foz local confiável do jogo e o mesmo driver. A ferramenta externa deve estar no PATH. Não se aplica ao DirectX nativo."; }
+                CheckBox { text: "Capturar e preparar pipelines Vulkan ao fechar o jogo"; checked <=> root.auto-shaders; }
+                Label { text: root.shader-result; color: #89eacb; }
+                Label { text: "Requer camada Vulkan Fossilize e fossilize-replay no PATH. Para replay manual, informe uma captura .foz confiável. DirectX nativo não é compatível."; }
                 LineEdit { height: 40px; text <=> root.path; placeholder-text: "Caminho absoluto da captura .foz"; }
                 Button { height: 40px; text: root.working ? "Compilando pipelines…" : "Pré-compilar agora"; enabled: !root.working; clicked => { root.action("shaders"); } }
             }

@@ -267,8 +267,14 @@ deduplicação começam desativados. Tudo roda no PC, sem modificar o projeto Un
   disponíveis. O 1% low do painel usa até os 600 quadros mais recentes.
 - Selecione métricas, canto e tamanho da fonte. Para registrar sessões, marque
   a opção de estatísticas, dê um nome ao percurso e abra o jogo pelo launcher.
-  Mantenha o launcher aberto até o encerramento. O nome é manual e vale para
-  a sessão inteira, incluindo menus. Para comparar Wine e Proton, repita o
+  Mantenha o launcher aberto até o encerramento. O nome identifica a sessão
+  inteira. Ao registrar estatísticas, o launcher acompanha as mudanças nos
+  pontos salvos do slot solo e agrupa os quadros até três segundos antes ou
+  depois de cada nova posição. O alinhamento é estimado pelo fim do registro
+  e requer CSV com elapsed do MangoHud ou TimeInSeconds do PresentMon. Menus,
+  gravações atrasadas e encerramento do runtime podem deslocar a estimativa.
+  Sem novos pontos válidos, só aparece a medição geral. Use **Sessões** para
+  conferir os recortes por região. Para comparar Wine e Proton, repita o
   mesmo percurso em cada runtime, lembrando que os perfis de saves são separados.
 - **Sessões** agrupa por região, versão e runtime. O resumo usa até 3 milhões
   de quadros por sessão, FPS calculado pela duração média e 1% low calculado
@@ -277,23 +283,56 @@ deduplicação começam desativados. Tudo roda no PC, sem modificar o projeto Un
   Sem captura, apenas duração e resultado ficam disponíveis. O histórico local
   guarda até mil sessões em `studio-runs.json`. O botão de exportação grava
   `retrospectiva.txt` na biblioteca. Logs brutos temporários podem ocupar espaço
-  durante sessões longas. O launcher não coleta coordenadas nem dados da conta.
+  durante sessões longas. O histórico grava regiões e estatísticas, sem armazenar coordenadas ou credenciais.
 
 ### Mapa, garagem e personalização
 
-Os bairros, o trânsito e os veículos 3D são ilustrações procedurais. Para
-visualizar outra geometria, importe um OBJ local com índices positivos e
-até 60 mil triângulos, 8 MB, sem texturas ou materiais. Gire com o mouse e
-ajuste a câmera pelos controles. O simulador usa potência constante, eficiência
+O mapa esquemático usa os limites, vias e pontos de interesse do jogo.
+Escolha uma região e um destino. Laranja marca o destino e verde marca
+a última posição solo quando estiver na região visível. A distância é em
+linha reta. A capa animada continua ilustrativa.
+
+A garagem mostra os veículos próprios e indica o ativo no slot solo selecionado.
+Sem veículos ou sem um save válido, exibe o catálogo identificado como prévia.
+O Estúdio lê as cópias transacionais locais .0/.1 e confere revisão e SHA-256
+sem escrever no perfil. **Reler save** atualiza as duas telas. A integração
+usa o formato de CostaSlots e CostaLedger e os dados de CostaCity e CostaDealership
+da revisão 4305e91 de CostaLivre2. **Do save** aplica a pintura RGB salva
+ao modelo e mostra acessórios registrados. A prévia simplificada representa
+o aerofólio e o neon. A troca de cor no Estúdio só afeta a visualização.
+
+Para carregar geometria exportada, coloque os arquivos ao lado do executável
+do jogo, na pasta `Estudio3D`. Sem jogo instalado, use `Estudio3D` dentro da
+biblioteca do launcher. **Reler save** também recarrega os modelos.
+
+- Mapa em `map/santa-luz.obj`, `calado.obj`, `antutu.obj`, `vice-city.obj`,
+  `ilha-das-garcas.obj` ou `rodovia.obj`. Exporte em metros, com X, Y e Z
+  nas coordenadas do Unity e Y para cima. O launcher mantém os marcadores
+  alinhados e a distância usa as coordenadas originais.
+- Garagem em `garage/<ID>.obj`, com os IDs de 0 a 19 do catálogo do jogo.
+  Para incluir os acessórios de uma configuração específica, exporte a
+  variante completa em `garage/<ID>-<build em 16 dígitos hexadecimais>.obj`.
+  O Estúdio escolhe a variante com base nos 64 bits de personalização do save.
+  Use `usemtl body` nas faces pintáveis. O MTL com o mesmo nome fornece
+  cores difusas `Kd`. Texturas e materiais do Unity não são carregados.
+- Cada OBJ aceita até 60 mil triângulos e 8 MB. Modelos ausentes ou inválidos
+  deixam a visualização esquemática disponível. Para examinar um modelo avulso,
+  use **Importar OBJ**. Gire com o mouse e ajuste a câmera pelos controles.
+
+O simulador usa potência constante, eficiência
 de 85%, resistência ao rolamento de 0,013 e arrasto aerodinâmico em pista plana.
 Não lê a garagem ou a física do jogo.
 
 No painel, arraste cartões para mover e use o triângulo para redimensionar.
 Em **Visual**, use cores #RRGGBB e um caminho absoluto para exportar ou importar
 o tema JSON com as posições dos cartões. A capa 3D respeita as opções de redução
-de movimento e modo leve. Em **Sistema**, a pré-compilação chama
-`fossilize-replay` do PATH com uma captura Vulkan .foz compatível fornecida
-pelo usuário. A reutilização do cache depende da GPU, driver e runtime.
+de movimento e modo leve. Em **Sistema**, ative a captura Vulkan e salve antes de jogar. Um loader
+compatível com VK_LOADER_LAYERS_ENABLE e a camada VK_LAYER_fossilize geram
+capturas temporárias da sessão. Após sair normalmente, mantenha o launcher
+aberto para executar fossilize-replay do PATH. Reabra o Estúdio para ver o
+resultado. Também é possível processar um .foz local manualmente. O cache
+depende da GPU e do driver. A primeira partida ainda precisa gerar pipelines,
+e DirectX nativo não é coberto. O aquecimento interno do Unity é independente.
 
 ### Distribuição por blocos
 

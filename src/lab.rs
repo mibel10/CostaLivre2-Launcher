@@ -3,7 +3,7 @@ use super::{Launcher, Model, Notification, Studio, Tile, utc_day};
 use anyhow::{Context, Result, ensure};
 use costa_livre_launcher::{
     compat,
-    studio::{self, Run, Settings, Widget},
+    studio::{self, Run, Settings, Widget, world},
 };
 use scene::Scene;
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,6 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::Command,
     rc::Rc,
     sync::mpsc,
     time::{Duration, Instant},
@@ -57,6 +56,7 @@ fn settings(ui: &Studio) -> Result<Settings> {
         "Informe a região da sessão"
     );
     let mut settings = Settings {
+        shaders: ui.get_auto_shaders(),
         delta: ui.get_delta(),
         dedup: ui.get_dedup(),
         live: ui.get_live(),
@@ -154,7 +154,38 @@ fn summary(runs: &[Run]) -> String {
         }
         text.push('\n');
     }
-    text.push_str("\nMédia por sessão. 1% low usa a média dos tempos do 1% de quadros mais lentos. Regiões informadas manualmente.\n");
+    text.push_str("\nMédia por sessão. 1% low usa a média dos tempos do 1% de quadros mais lentos. Percursos nomeados manualmente.\n");
+    text.push_str("\nREGIÕES AUTOMÁTICAS    /    até 3 s dos pontos salvos • últimas 20 sessões\n");
+    let mut count = 0;
+    for run in runs.iter().rev().take(20) {
+        for (id, s) in &run.zones {
+            let Some(name) = world::REGIONS.get(*id) else {
+                continue;
+            };
+            count += 1;
+            let hint = if s.gpu >= 95. {
+                "possível limite de GPU"
+            } else if s.cpu >= 90. {
+                "possível limite de CPU"
+            } else if s.low < s.avg * 0.55 {
+                "quedas acentuadas"
+            } else {
+                "sem indicação conclusiva"
+            };
+            let _ = writeln!(
+                text,
+                "{} • {name} • {} • {} quadros • {:.1} FPS • 1% low {:.1} • {hint}",
+                utc_day(run.date),
+                run.runner,
+                s.frames,
+                s.avg,
+                s.low
+            );
+        }
+    }
+    if count == 0 {
+        text.push_str("Nenhuma posição nova com quadros sincronizados.");
+    }
     text
 }
 
@@ -213,6 +244,12 @@ fn populate(ui: &Studio, root: &Path, s: &Settings) {
     ui.set_overlay(s.overlay);
     ui.set_record(s.log);
     ui.set_live(s.live);
+    ui.set_auto_shaders(s.shaders);
+    ui.set_shader_result(
+        studio::read_json::<String>(&root.join("studio-vulkan.json"))
+            .unwrap_or_else(|_| "Sem compilação automática registrada.".into())
+            .into(),
+    );
     ui.set_delta(s.delta);
     ui.set_dedup(s.dedup);
     ui.set_accent(s.accent.clone().into());
@@ -265,28 +302,258 @@ fn simulate(power: f32, mass: f32, drag: f32, grip: f32) -> String {
         v * 3.6
     )
 }
-fn render(ui: &Studio, custom: &[Option<Scene>; 2]) {
-    let garage = ui.get_page() == 4;
-    let default;
-    let scene = if let Some(s) = &custom[garage as usize] {
-        s
+fn load_save(ui: &Studio, model: &Model) {
+    let save = model
+        .active
+        .as_ref()
+        .and_then(|v| {
+            costa_livre_launcher::saves::profile_for_game(&model.folder, &v.executable)
+                .ok()
+                .flatten()
+        })
+        .and_then(|dir| world::read(&dir));
+    let pos = save.as_ref().and_then(|s| s.position);
+    ui.set_has_position(pos.is_some());
+    if let Some(p) = pos {
+        ui.set_position_x(p.x);
+        ui.set_position_z(p.z);
+        ui.set_city(p.region() as i32);
+    }
+    let owned = save.as_ref().filter(|s| !s.vehicles.is_empty());
+    let ids: Vec<i32> = if let Some(s) = owned {
+        s.vehicles.iter().map(|v| *v as i32).collect()
     } else {
-        default = if garage {
-            Scene::car(
-                ui.get_car(),
-                [[246, 106, 75], [117, 222, 197], [232, 189, 77]]
-                    [ui.get_paint().clamp(0, 2) as usize],
+        (0..20).filter(|i| *i != 3).collect()
+    };
+    let active = owned.and_then(|s| s.active);
+    let names: Vec<slint::SharedString> = ids
+        .iter()
+        .map(|i| {
+            format!(
+                "{}{}",
+                world::CARS[*i as usize],
+                if Some(*i as usize) == active {
+                    " • ativo"
+                } else {
+                    ""
+                }
             )
+            .into()
+        })
+        .collect();
+    let builds: Vec<slint::SharedString> = ids
+        .iter()
+        .map(|&id| {
+            save.as_ref()
+                .and_then(|s| s.builds.get(id as usize))
+                .copied()
+                .unwrap_or_default()
+                .to_string()
+                .into()
+        })
+        .collect();
+    ui.set_builds(builds.as_slice().into());
+    ui.set_vehicle_ids(ids.as_slice().into());
+    ui.set_vehicles(names.as_slice().into());
+    ui.set_car(
+        ids.iter()
+            .position(|i| Some(*i as usize) == active)
+            .unwrap_or(0) as i32,
+    );
+    ui.set_garage_label(
+        match &save {
+            Some(s) if owned.is_some() => format!(
+                "Solo {}  •  {} veículos próprios  /  pintura salva ou prévia local",
+                s.slot,
+                ids.len()
+            ),
+            Some(s) => format!("Solo {}  •  garagem vazia  /  catálogo de prévia", s.slot),
+            None => {
+                "Sem save solo válido  /  catálogo de prévia, modelos simplificados".to_string()
+            }
+        }
+        .into(),
+    );
+}
+struct Models {
+    custom: [Option<Scene>; 2],
+    root: PathBuf,
+    cache: Option<(PathBuf, Option<[u8; 3]>, Option<Scene>)>,
+}
+
+fn render(ui: &Studio, models: &mut Models) {
+    let custom = &models.custom;
+    let garage = ui.get_page() == 4;
+    let region = ui.get_city().clamp(0, 5) as usize;
+    let pos = ui.get_has_position().then(|| world::Position {
+        x: ui.get_position_x(),
+        z: ui.get_position_z(),
+    });
+    let places = scene::landmarks(region);
+    if !garage {
+        let names: Vec<slint::SharedString> = places.iter().map(|p| p.0.into()).collect();
+        if ui.get_landmarks().row_data(0) != names.first().cloned() {
+            ui.set_landmarks(names.as_slice().into());
+            ui.set_landmark(0);
+        }
+    }
+    let poi = (ui.get_landmark().max(0) as usize).min(places.len() - 1);
+    let (_, x, z) = places[poi];
+    const MAPS: [&str; 6] = [
+        "santa-luz",
+        "calado",
+        "antutu",
+        "vice-city",
+        "ilha-das-garcas",
+        "rodovia",
+    ];
+    let row = ui.get_car().max(0) as usize;
+    let id = ui.get_vehicle_ids().row_data(row).unwrap_or(0) as usize;
+    let build = ui
+        .get_builds()
+        .row_data(row)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or_default();
+    let path = if garage {
+        let folder = models.root.join("garage");
+        let variant = folder.join(format!("{id}-{:016x}.obj", build as u64));
+        if ui.get_paint() != 4
+            && build != 0
+            && variant.symlink_metadata().is_ok_and(|meta| meta.is_file())
+        {
+            variant
         } else {
-            Scene::city(ui.get_city(), 0.)
+            folder.join(format!("{id}.obj"))
+        }
+    } else {
+        models
+            .root
+            .join("map")
+            .join(format!("{}.obj", MAPS[region]))
+    };
+    let paint = if garage {
+        match ui.get_paint() {
+            1 => Some([246, 106, 75]),
+            2 => Some([117, 222, 197]),
+            3 => Some([232, 189, 77]),
+            4 => None,
+            _ => world::saved_paint(build),
+        }
+    } else {
+        None
+    };
+    if models
+        .cache
+        .as_ref()
+        .is_none_or(|(prev, color, _)| prev != &path || color != &paint)
+    {
+        let scene = if path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            match Scene::read_obj(&path, (!garage).then_some(region), paint) {
+                Ok(scene) => Some(scene),
+                Err(error) => {
+                    ui.set_status(format!("Falha no modelo {} • {error:#}", path.display()).into());
+                    None
+                }
+            }
+        } else {
+            None
         };
-        &default
+        models.cache = Some((path, paint, scene));
+    }
+    let exported = models
+        .cache
+        .as_ref()
+        .and_then(|(_, _, scene)| scene.as_ref());
+    if garage {
+        let finish = if build == 0 {
+            "Configuração de fábrica".to_string()
+        } else {
+            let extras = [
+                (world::part(build, 0) > 0, "rodas"),
+                (world::part(build, 6) > 0, "aerofólio"),
+                (world::part(build, 58) > 0, "neon"),
+                (((build as u64 >> 60) & 1) == 1, "vidros escuros"),
+            ];
+            let extras: Vec<_> = extras
+                .into_iter()
+                .filter_map(|(on, name)| on.then_some(name))
+                .collect();
+            let color = world::saved_paint(build)
+                .map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"))
+                .unwrap_or_else(|| "de fábrica".into());
+            format!(
+                "Save • pintura {color}  |  {}",
+                if extras.is_empty() {
+                    "sem acessórios destacados".into()
+                } else {
+                    extras.join(", ")
+                }
+            )
+        };
+        ui.set_vehicle_detail(
+            format!(
+                "{finish}  /  {}",
+                if custom[1].is_some() {
+                    "OBJ avulso"
+                } else if exported.is_some() {
+                    "modelo exportado"
+                } else {
+                    "geometria simplificada"
+                }
+            )
+            .into(),
+        );
+    }
+    if !garage {
+        let location = match pos {
+            Some(p) => format!(
+                "Save em {}  •  {:.0} m em linha reta",
+                world::REGIONS[p.region()],
+                (x - p.x).hypot(z - p.z)
+            ),
+            None => "Sem posição salva".to_string(),
+        };
+        ui.set_map_label(if custom[0].is_some() {
+            "OBJ local  /  sem georreferenciamento".into()
+        } else {
+            format!(
+                "Laranja  X {x:.1}  Z {z:.1}     •     Verde  {location}     /     {} ",
+                if exported.is_some() {
+                    "geometria exportada"
+                } else {
+                    "mapa esquemático"
+                }
+            )
+            .into()
+        });
+    }
+    let default;
+    let scene = match (custom[garage as usize].as_ref(), exported, garage) {
+        (Some(scene), _, _) | (None, Some(scene), true) => scene,
+        (None, export, false) => {
+            default = if let Some(scene) = export {
+                let mut scene = scene.clone();
+                scene.add_markers(region, poi, pos);
+                scene
+            } else {
+                Scene::map(region, poi, pos)
+            };
+            &default
+        }
+        (None, None, true) => {
+            default = Scene::vehicle(
+                id,
+                ui.get_paint(),
+                if ui.get_paint() == 4 { 0 } else { build },
+            );
+            &default
+        }
     };
     let model = garage || custom[0].is_some();
     ui.set_view(scene.render(
         ui.get_yaw().to_radians(),
         ui.get_pitch().to_radians(),
-        ui.get_zoom() * if model { 84. } else { 7.8 },
+        ui.get_zoom() * if model { 80. } else { 7.8 },
         if model { 0.8 } else { 1. },
         760,
         310,
@@ -309,7 +576,7 @@ fn command(
     main: &Launcher,
     model: &mut Model,
     tx: &mpsc::Sender<Notification>,
-    custom: &mut [Option<Scene>; 2],
+    models: &mut Models,
 ) -> Result<String> {
     let root = model.folder.clone();
     let path = PathBuf::from(ui.get_path().trim());
@@ -343,18 +610,25 @@ fn command(
             ui.set_runtime(runtime(model).into());
             Ok(model.maintenance_status.clone())
         }
+        "reload" => {
+            load_save(ui, model);
+            models.cache = None;
+            render(ui, models);
+            Ok("Leitura local atualizada.".into())
+        }
         "obj" | "clear" => {
             let index = (ui.get_page() == 4) as usize;
-            custom[index] = if action == "obj" {
+            models.custom[index] = if action == "obj" {
                 Some(Scene::obj(&path)?)
             } else {
                 None
             };
-            render(ui, custom);
+            models.cache = None;
+            render(ui, models);
             Ok(if action == "obj" {
                 "Modelo local • geometria OBJ sem texturas"
             } else {
-                "Visualização conceitual"
+                "Visualização do Estúdio"
             }
             .into())
         }
@@ -407,12 +681,12 @@ fn command(
             let weak = ui.as_weak();
             ui.set_working(true);
             std::thread::spawn(move || {
-                let result = Command::new("fossilize-replay").arg(path).status();
+                let result = studio::shaders::replay(&path);
                 let msg = match result {
-                    Ok(status) if status.success() => {
+                    Ok(()) => {
                         "Replay Vulkan concluído. O reaproveitamento depende do driver.".to_string()
                     }
-                    Ok(status) => format!("O replay terminou com {status}"),
+
                     Err(e) => format!("Falha ao executar fossilize-replay: {e}"),
                 };
                 let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -451,17 +725,33 @@ pub fn bind(
         populate(&ui, &folder, &Settings::load(&folder));
         ui.set_runtime(runtime(&model.borrow()).into());
         ui.set_city(main.get_city());
+        load_save(&ui, &model.borrow());
         ui.set_status(
             "Arraste os cartões. Use o canto inferior direito para redimensionar.".into(),
         );
-        let custom = Rc::new(RefCell::new([None, None]));
+        let root = model
+            .borrow()
+            .active
+            .as_ref()
+            .and_then(|version| super::install::executable_path(&folder, version).ok())
+            .and_then(|exe| exe.parent().map(|dir| dir.join("Estudio3D")))
+            .unwrap_or_else(|| folder.join("Estudio3D"));
+        let custom = Rc::new(RefCell::new(Models {
+            custom: [None, None],
+            root,
+            cache: None,
+        }));
         let scenes = custom.clone();
         let weak = ui.as_weak();
         ui.on_refresh(move || {
             let Some(ui) = weak.upgrade() else { return };
             match ui.get_page() {
                 2 => ui.set_report(summary(&studio::history(&folder)).into()),
-                3 | 4 => render(&ui, &scenes.borrow()),
+                3 | 4 => {
+                    if let Ok(mut models) = scenes.try_borrow_mut() {
+                        render(&ui, &mut models);
+                    }
+                }
                 5 => ui.set_simulation(
                     simulate(ui.get_power(), ui.get_mass(), ui.get_drag(), ui.get_grip()).into(),
                 ),
@@ -522,7 +812,8 @@ pub fn bind(
             *current.borrow_mut() = model.folder.clone();
             apply(&ui, &Settings::load(&model.folder));
         }
-        if !ui.get_live_enabled()
+        if studio.borrow().is_some()
+            || !ui.get_live_enabled()
             || ui.get_page() != 0
             || ui.get_launcher_mode() != 0
             || ui.get_host_minimized()

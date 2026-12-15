@@ -176,7 +176,7 @@ fn backup_parent(root: &Path) -> Result<PathBuf> {
     Ok(parent)
 }
 
-fn checked_open(entry: &fs::DirEntry, expected: u64) -> Result<fs::File> {
+pub(crate) fn checked_open(entry: &fs::DirEntry, expected: u64) -> Result<fs::File> {
     let current = fs::symlink_metadata(entry.path())?;
     ensure!(
         current.is_file() && !redirected(&current) && current.len() == expected,

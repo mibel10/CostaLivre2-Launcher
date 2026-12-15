@@ -1,4 +1,6 @@
-//! Opt-in launch instrumentation. No Unity data or account credentials.
+//! Optional launcher instrumentation and local, read-only save integration.
+pub mod shaders;
+pub mod world;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,6 +21,7 @@ pub struct Settings {
     pub overlay: bool,
     pub log: bool,
     pub live: bool,
+    pub shaders: bool,
     pub corner: usize,
     pub size: u8,
     pub metrics: [bool; 9],
@@ -43,6 +46,7 @@ impl Default for Settings {
             overlay: false,
             log: false,
             live: false,
+            shaders: false,
             corner: 0,
             size: 18,
             metrics: [true; 9],
@@ -154,12 +158,23 @@ pub struct Run {
     pub version: String,
     pub ok: bool,
     pub stats: Option<Stats>,
+    #[serde(default)]
+    pub zones: Vec<(usize, Stats)>,
 }
 pub fn history(root: &Path) -> Vec<Run> {
     read_json(&root.join("studio-runs.json")).unwrap_or_default()
 }
 
+#[cfg(test)]
 fn parse(reader: impl BufRead) -> Option<Stats> {
+    analyze(reader, &[], 0.).map(|v| v.0)
+}
+fn analyze(
+    reader: impl BufRead,
+    marks: &[(f64, usize)],
+    end: f64,
+) -> Option<(Stats, Vec<(usize, Stats)>)> {
+    let mut times = Vec::new();
     let mut cols = None;
     let mut frames = Vec::new();
     let mut cpu = 0.;
@@ -169,10 +184,16 @@ fn parse(reader: impl BufRead) -> Option<Stats> {
             .split(',')
             .map(|v| v.trim().trim_matches('"'))
             .collect();
-        let Some((ms, c, g)) = cols else {
+        let Some((ms, c, g, elapsed, seconds)) = cols else {
             let index = |key: &str| row.iter().position(|s| s.eq_ignore_ascii_case(key));
             if let Some(t) = index("frametime").or_else(|| index("MsBetweenPresents")) {
-                cols = Some((t, index("cpu_load"), index("gpu_load")));
+                cols = Some((
+                    t,
+                    index("cpu_load"),
+                    index("gpu_load"),
+                    index("elapsed"),
+                    index("TimeInSeconds"),
+                ));
             }
             continue;
         };
@@ -181,12 +202,48 @@ fn parse(reader: impl BufRead) -> Option<Stats> {
             continue;
         };
         frames.push(t);
-        cpu += c.and_then(number).unwrap_or(0.);
-        gpu += g.and_then(number).unwrap_or(0.);
+        let a = c.and_then(number).unwrap_or(0.);
+        let b = g.and_then(number).unwrap_or(0.);
+        cpu += a;
+        gpu += b;
+        if !marks.is_empty() {
+            let time = elapsed
+                .and_then(number)
+                .map(|v| v / 1e9)
+                .or_else(|| seconds.and_then(number));
+            times.push((time, a as f32, b as f32));
+        }
         if frames.len() >= 3_000_000 {
             break;
         }
     }
+    let mut groups = std::collections::BTreeMap::new();
+    // Align the last recorded frame with shutdown. Only use frames within
+    // 3 seconds of a fresh save, never extrapolate over gaps or loading.
+    if let Some((Some(last), _, _)) = times.last() {
+        for (&ms, (time, a, b)) in frames.iter().zip(&times) {
+            let Some(t) = time else { continue };
+            let wall = end - (last - t);
+            let i = marks.partition_point(|(s, _)| *s < wall);
+            if let Some((_, id)) = marks[i.saturating_sub(1)..(i + 1).min(marks.len())]
+                .iter()
+                .filter(|(s, _)| (s - wall).abs() <= 3.)
+                .min_by(|a, b| (a.0 - wall).abs().total_cmp(&(b.0 - wall).abs()))
+            {
+                let (list, c, g) = groups.entry(*id).or_insert_with(|| (Vec::new(), 0., 0.));
+                list.push(ms);
+                *c += f64::from(*a);
+                *g += f64::from(*b);
+            }
+        }
+    }
+    let zones = groups
+        .into_iter()
+        .filter_map(|(id, (list, c, g))| summarize(list, c, g).map(|s| (id, s)))
+        .collect();
+    Some((summarize(frames, cpu, gpu)?, zones))
+}
+fn summarize(mut frames: Vec<f64>, cpu: f64, gpu: f64) -> Option<Stats> {
     let n = frames.len();
     if n == 0 {
         return None;
@@ -209,6 +266,8 @@ pub struct Session {
     run: Run,
     start: Instant,
     log: bool,
+    watch: Option<world::Watch>,
+    capture: Option<tempfile::TempDir>,
 }
 impl Session {
     pub fn prepare(root: &Path, exe: &Path, tag: &str, command: &mut Command) -> Self {
@@ -241,10 +300,17 @@ impl Session {
                     .env_remove("MANGOHUD_CONFIG");
             }
         }
+        let start = Instant::now();
         Self {
+            watch: s.log.then(|| world::Watch::start(root, exe, start)),
+            capture: if s.shaders {
+                shaders::capture(root, command).ok()
+            } else {
+                None
+            },
             root: root.into(),
             dir,
-            start: Instant::now(),
+            start,
             log: s.log,
             run: Run {
                 date: SystemTime::now()
@@ -257,6 +323,7 @@ impl Session {
                 version: tag.into(),
                 ok: false,
                 stats: None,
+                zones: Vec::new(),
             },
         }
     }
@@ -287,16 +354,22 @@ impl Session {
             .spawn();
     }
     pub fn finish(mut self, ok: bool) {
+        if ok && let Some(temp) = self.capture.take() {
+            let root = self.root.clone();
+            std::thread::spawn(move || shaders::warm(&root, temp));
+        }
         if !self.log {
             return;
         }
-        self.run.seconds = self.start.elapsed().as_secs();
+        let end = self.start.elapsed().as_secs_f64();
+        self.run.seconds = end as u64;
         self.run.ok = ok;
         std::thread::spawn(move || {
             static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let Ok(_guard) = LOCK.lock() else { return };
+            let marks = self.watch.map(world::Watch::finish).unwrap_or_default();
             if let Some(tmp) = self.dir {
-                self.run.stats = fs::read_dir(tmp.path())
+                let result = fs::read_dir(tmp.path())
                     .into_iter()
                     .flatten()
                     .flatten()
@@ -306,11 +379,17 @@ impl Session {
                             && p.symlink_metadata().is_ok_and(|m| m.is_file())
                     })
                     .filter_map(|p| {
-                        parse(BufReader::new(
-                            fs::File::open(p).ok()?.take(512 * 1024 * 1024),
-                        ))
+                        analyze(
+                            BufReader::new(fs::File::open(p).ok()?.take(512 * 1024 * 1024)),
+                            &marks,
+                            end,
+                        )
                     })
-                    .max_by_key(|s| s.frames);
+                    .max_by_key(|s| s.0.frames);
+                if let Some((all, zones)) = result {
+                    self.run.stats = Some(all);
+                    self.run.zones = zones;
+                }
             }
             let mut runs = history(&self.root);
             runs.push(self.run);
@@ -323,6 +402,15 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_matches_frames_near_recent_checkpoints() {
+        let csv=b"frametime,elapsed,cpu_load,gpu_load\n10,1000000000,15,99\n20,12000000000,50,10\n40,20000000000,99,20\n";
+        let (all, zones) = analyze(csv.as_slice(), &[(11., 1), (30., 4)], 30.).unwrap();
+        assert_eq!(all.frames, 3);
+        assert_eq!(zones.len(), 2);
+        assert_eq!(zones[0].1.avg, 100.);
+        assert_eq!(zones[1].1.avg, 25.);
+    }
     #[test]
     fn slowest_one_percent() {
         let csv = format!(
