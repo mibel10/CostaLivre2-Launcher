@@ -1038,3 +1038,26 @@ fn exercise_recovery(window: &MinimalSoftwareWindow) {
     assert_eq!(attempts.get(), 11, "both recovery actions stay connected");
     recovery.hide().unwrap();
 }
+
+#[test]
+fn studio_pages_render_with_configurable_metrics() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+    let ui = Studio::new().unwrap();
+    window.set_size(PhysicalSize::new(900, 600));
+    ui.set_metrics([true; 9].into());
+    ui.set_tiles([Tile {
+        label: "Atividade".into(), value: "3 sessões".into(), visible: true,
+        left: 12, top: 12, wide: 315, tall: 134,
+    }].into());
+    ui.set_provider("Linux  /  Requer MangoHud recente instalado para Vulkan, incluindo DXVK e VKD3D. CPU, GPU e memória são do sistema.".into());
+    ui.set_report("Retrospectiva".into());
+    ui.set_simulation("0–100 km/h   7,25 s".into());
+    ui.show().unwrap();
+    for page in 0..8 {
+        ui.set_page(page);
+        slint::platform::update_timers_and_animations();
+        render(&window, 900, 600, &format!("studio-{page}"));
+    }
+    ui.hide().unwrap();
+}

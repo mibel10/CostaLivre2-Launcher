@@ -9,7 +9,7 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 - Instala, atualiza e abre o mesmo ZIP Windows do jogo nos dois sistemas. No Linux, o launcher continua nativo e abre o jogo via Proton (com `umu-run`) ou Wine. Atualização automática é opcional; a primeira instalação sempre exige clicar em **Instalar**. Uma versão mais antiga só entra por ação explícita de voltar.
 - Quando só há uma beta compatível, **Opções de beta** abre a seção certa. Você escolhe se quer ativar o canal. O launcher não aceita betas nem inicia a primeira instalação sozinho.
 - Ao baixar uma instalação ou atualização do jogo, use **Pausar**. **Retomar** reabre a confirmação com o espaço necessário e o tamanho já guardado em cache. A pausa da mesma versão e do mesmo arquivo sobrevive a uma nova consulta e à reabertura do launcher, mesmo com atualização automática. Uma release diferente segue a preferência do canal. O servidor ainda pode exigir reinício do download. Em verificação, extração, importação ou reparo a ação continua sendo **Cancelar** até o início da aplicação.
-- Mostra progresso, cancela transferências, pode reinstalar a release disponível e volta para a instalação anterior. Retoma downloads interrompidos do mesmo pacote, inclusive após reabrir o launcher; não usa atualizações diferenciais.
+- Mostra progresso, cancela transferências, pode reinstalar a release disponível e volta para a instalação anterior. Retoma downloads interrompidos do mesmo pacote, inclusive após reabrir o launcher; o Estúdio permite ativar atualizações diferenciais quando há índice de blocos.
 - Instala em `%LOCALAPPDATA%\CostaLivre2Launcher` no Windows e `$XDG_DATA_HOME/costa-livre-2-launcher` no Linux (normalmente `~/.local/share/costa-livre-2-launcher`). Cada instalação usa uma pasta diferente e só se torna ativa depois da verificação e extração. Não move nem altera os saves do Unity, nem apaga as versões anteriores automaticamente.
 - **Amigos** mostra a lista e a presença reais do Unity Friends usando uma build compatível do jogo. Em uma sessão compatível aberta pelo launcher também permite editar presença e gerenciar convites de sala.
 
@@ -243,3 +243,70 @@ O botão de instalação mantém o lugar enquanto baixa, verifica e instala. A c
 - Antes de extrair, o launcher verifica o **SHA-256 de todos os bytes**, inclusive os recuperados do disco, em uma cópia publicada sem sobrescrever arquivos. Assinatura configurada e restrições de origem/redirecionamento continuam obrigatórias. Metadados locais não substituem a autenticação da release.
 - Velocidade e ETA contam apenas os bytes transferidos nesta tentativa; o progresso inclui o prefixo retomado. O orçamento considera os bytes ainda ausentes, uma cópia verificada do pacote, expansão e reserva de disco. Falta de espaço ou permissão mantém a versão ativa e o parcial recuperável.
 - Windows x64 e Linux x64 continuam usando o ZIP Windows, com Proton/umu ou Wine no Linux; reparo/rollback de TAR.GZ Linux legado continuam disponíveis.
+
+## Estúdio do launcher
+
+Na aba **Jogo**, abra **Estúdio** no canto superior direito da capa. Clique em
+**Salvar ajustes** antes de fechar. As opções ficam em `studio.json` na biblioteca.
+O overlay, a coleta de métricas, o fundo animado, a atualização diferencial e a
+deduplicação começam desativados. Tudo roda no PC, sem modificar o projeto Unity.
+
+### Overlay e sessões
+
+- **Linux x64** usa uma instalação recente de [MangoHud](https://github.com/flightlessmango/MangoHud)
+  com a camada Vulkan disponível no ambiente do jogo, inclusive Wine/DXVK ou
+  Proton/VKD3D. O launcher configura apenas o processo iniciado. Não cobre OpenGL
+  nativo sem a camada apropriada. A API exibida é a do runtime de renderização.
+- **Windows x64** usa Windows PowerShell 5.1, WPF e os contadores CIM. Jogue em
+  janela ou janela sem borda. Para FPS, tempos de quadro e runtime de apresentação
+  (como DXGI), instale o [PresentMon de console](https://github.com/GameTechDev/PresentMon)
+  com suporte a `--v1_metrics`, nome `PresentMon.exe` no PATH e permissão para
+  captura ETW. O painel procura a versão da API no início do Player.log da sessão.
+  DXGI sozinho não distingue D3D11 de D3D12. A janela acompanha o
+  jogo em primeiro plano. CPU é global, GPU 3D, RAM e VRAM são do processo quando
+  disponíveis. O 1% low do painel usa até os 600 quadros mais recentes.
+- Selecione métricas, canto e tamanho da fonte. Para registrar sessões, marque
+  a opção de estatísticas, dê um nome ao percurso e abra o jogo pelo launcher.
+  Mantenha o launcher aberto até o encerramento. O nome é manual e vale para
+  a sessão inteira, incluindo menus. Para comparar Wine e Proton, repita o
+  mesmo percurso em cada runtime, lembrando que os perfis de saves são separados.
+- **Sessões** agrupa por região, versão e runtime. O resumo usa até 3 milhões
+  de quadros por sessão, FPS calculado pela duração média e 1% low calculado
+  pela duração média do 1% mais lento. A análise de carga por região depende
+  das colunas de uso do MangoHud. Contadores ausentes não provam um gargalo.
+  Sem captura, apenas duração e resultado ficam disponíveis. O histórico local
+  guarda até mil sessões em `studio-runs.json`. O botão de exportação grava
+  `retrospectiva.txt` na biblioteca. Logs brutos temporários podem ocupar espaço
+  durante sessões longas. O launcher não coleta coordenadas nem dados da conta.
+
+### Mapa, garagem e personalização
+
+Os bairros, o trânsito e os veículos 3D são ilustrações procedurais. Para
+visualizar outra geometria, importe um OBJ local com índices positivos e
+até 60 mil triângulos, 8 MB, sem texturas ou materiais. Gire com o mouse e
+ajuste a câmera pelos controles. O simulador usa potência constante, eficiência
+de 85%, resistência ao rolamento de 0,013 e arrasto aerodinâmico em pista plana.
+Não lê a garagem ou a física do jogo.
+
+No painel, arraste cartões para mover e use o triângulo para redimensionar.
+Em **Visual**, use cores #RRGGBB e um caminho absoluto para exportar ou importar
+o tema JSON com as posições dos cartões. A capa 3D respeita as opções de redução
+de movimento e modo leve. Em **Sistema**, a pré-compilação chama
+`fossilize-replay` do PATH com uma captura Vulkan .foz compatível fornecida
+pelo usuário. A reutilização do cache depende da GPU, driver e runtime.
+
+### Distribuição por blocos
+
+Para uma release, execute `costa-livre-launcher --block-index jogo.zip` e
+publique o arquivo gerado `jogo.zip.blocks` ao lado do ZIP, com o mesmo nome
+base. O índice contém os SHA-256 binários concatenados de blocos alinhados de
+1 MiB, inclusive o bloco final menor. O launcher compara com o pacote anterior
+em cache e solicita os intervalos restantes por HTTP Range. Sem índice, espaço
+suficiente, suporte a intervalos ou com hash divergente, usa a transferência
+normal. O índice não substitui o SHA-256 autenticado do pacote. Mudanças no
+alinhamento ou na compressão podem reduzir a economia.
+
+A deduplicação usa reflink entre a versão ativa e a nova instalação, para arquivos
+idênticos de pelo menos 64 KiB. Exige suporte do volume, por exemplo Btrfs,
+XFS com reflinks ou ReFS compatível. Em NTFS comum, mantém as cópias separadas.
+O instalador ainda precisa de espaço para extrair e conferir o pacote inteiro.

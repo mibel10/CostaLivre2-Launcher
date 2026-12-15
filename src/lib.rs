@@ -13,3 +13,4 @@ pub mod social;
 pub mod storage_tools;
 pub mod invite_link;
 pub mod pc_check;
+pub mod studio;

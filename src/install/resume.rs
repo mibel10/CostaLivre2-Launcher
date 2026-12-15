@@ -65,6 +65,7 @@ struct Cache {
     // Uma segunda operação não pode truncar nem publicar o parcial em uso.
     _lease: TransferLease,
     metadata: Metadata,
+    base: Option<tempfile::TempPath>,
 }
 fn ordinary_file(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
@@ -93,7 +94,13 @@ impl Cache {
                 .filter(|m| m.valid(&identity))
         } else { None };
         let compatible = metadata.is_some();
-        let mut cache = Self { directory: directory.to_owned(), _lease: lease,
+        let mut base = None;
+        if !compatible && partial.is_file() && directory.parent().is_some_and(|p| crate::studio::Settings::load(p).delta)
+            && fs::metadata(&partial)?.len() >= 1024 * 1024 {
+            let path = NamedTempFile::new_in(directory)?.into_temp_path();
+            if fs::rename(&partial, &path).is_ok() { base = Some(path); }
+        }
+        let mut cache = Self { base, directory: directory.to_owned(), _lease: lease,
             metadata: metadata.unwrap_or_else(|| Metadata::new(identity)) };
         if !compatible || !partial.exists() || fs::metadata(&partial)?.len() > c.size {
             cache.reset()?;
@@ -205,6 +212,19 @@ pub(super) async fn transfer(
 ) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
     let mut cache = Cache::open(directory, c)?;
+    if let Some(base) = cache.base.take() {
+        if fs2::available_space(directory)? > c.size * 2 + u64::from(INSTALL_RESERVE)
+            && delta::reconstruct(client, c, &base, &cache.partial(), cancel, limit, notify).await.is_ok() {
+            match publish(&cache, c, archive, cancel, notify) {
+                Ok(()) => return Ok(()),
+                Err(err) if !invalid_package(&err) => return Err(err),
+                _ => {}
+            }
+        }
+        ensure!(!cancel.load(Ordering::Relaxed), "download cancelado");
+        cache.reset()?;
+        notify(0.0, "Delta indisponível. Baixando pacote completo…".into());
+    }
     let mut retries = 0usize;
     let mut requests = 0usize;
     loop {
@@ -463,6 +483,44 @@ mod tests {
             transfer(&client, c, &root.join("downloads"), &root.join("verified.package"), cancel, 0, notify))
     }
     fn verified(root: &Path) { assert_eq!(fs::read(root.join("verified.package")).unwrap(), BYTES); }
+
+    #[test]
+    fn delta_reuses_cache_and_rejects_false_block_hints() {
+        const MB: usize = 1024 * 1024;
+        for bad_hint in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            crate::studio::Settings { delta: true, ..Default::default() }.save(root).unwrap();
+            let base = vec![1u8; MB];
+            let mut next = base.clone();
+            next.extend(vec![2; MB]);
+            let path = root.join("game.zip");
+            fs::write(&path, &next).unwrap();
+            write_block_index(&path).unwrap();
+            let mut index = fs::read(root.join("game.zip.blocks")).unwrap();
+            if bad_hint { index.copy_within(0..32, 32); }
+            let reply = if bad_hint {
+                Reply { status: 200, headers: String::new(), body: next.clone(), length: Some(next.len()) }
+            } else {
+                Reply { status: 206, headers: format!("Content-Range: bytes {MB}-{}/{}\r\n", next.len()-1, next.len()),
+                    body: next[MB..].to_vec(), length: Some(MB) }
+            };
+            let (mut c, worker) = server(vec![Reply { status: 200, headers: String::new(),
+                length: Some(index.len()), body: index }, reply]);
+            c.size = next.len() as u64;
+            c.sha256 = hex::encode(Sha256::digest(&next));
+            let mut old = c.clone();
+            old.asset_id -= 1;
+            old.size = MB as u64;
+            old.sha256 = hex::encode(Sha256::digest(&base));
+            seed(&root.join("downloads"), &old, &base);
+            run(&c, root, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+            let requests = worker.join().unwrap();
+            assert!(requests[0].starts_with("get /package.zip.blocks "));
+            assert_eq!(requests[1].contains("range: bytes=1048576-2097151"), !bad_hint);
+            assert_eq!(fs::read(root.join("verified.package")).unwrap(), next);
+        }
+    }
 
     #[test]
     fn pause_interrupts_a_stalled_proxy_handshake() {

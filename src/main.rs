@@ -28,6 +28,7 @@ use std::{
 };
 
 mod initial_folder;
+mod lab;
 mod low_profile;
 mod game_quality;
 mod launcher_sound;
@@ -204,6 +205,7 @@ struct Model {
     install_checked_intact: bool,
     progress: f32,
     child: Option<Child>,
+    measurement: Option<costa_livre_launcher::studio::Session>,
     launched_at: Option<Instant>,
     startup_noted: bool,
     shortcut_after_install: bool,
@@ -304,7 +306,7 @@ enum Notification {
     ActivationDeferred(install::PreparedInstall),
     Checked { beta: bool, result: Result<ReleaseAvailability> },
     Progress(f32, String),
-    Launched(Result<(Child, Option<saves::Observation>, Option<Arc<costa_livre_launcher::social::Channel>>)>),
+    Launched(Result<((Child, costa_livre_launcher::studio::Session), Option<saves::Observation>, Option<Arc<costa_livre_launcher::social::Channel>>)>),
     SocialAction(u64, Result<&'static str>),
     Interrupted(Result<Option<reliability::InterruptedTransfer>>),
     HistoryDone(PathBuf, String),
@@ -1477,10 +1479,7 @@ impl Model {
                 }
                 // Failure to establish an ephemeral key must not break offline play.
                 let channel = costa_livre_launcher::social::Channel::generate().ok().map(Arc::new);
-                let launch = || match channel.as_ref() {
-                    Some(ch) => install::launch_with_social(&folder, &version, &command_args, ch),
-                    None => install::launch_with_args(&folder, &version, &command_args),
-                };
+                let launch = || install::launch_measured(&folder, &version, &command_args, channel.as_deref());
                 let child = if let Some(pending) = room.as_ref() {
                     link::consume_for_launch(&invite_mailbox, pending, launch)?
                 } else { launch()? };
@@ -1785,6 +1784,10 @@ impl Model {
                             self.process_verifying = false;
                             self.game_external = running;
                             self.profile_error = None;
+                            // A compatibility wrapper can exit before the actual player.
+                            if !running && self.child.is_none() && let Some(session) = self.measurement.take() {
+                                session.finish(self.pending_exit.as_ref().is_none_or(|(status, _)| status.success()));
+                            }
                             if let Some((status, early)) = self.pending_exit.take() {
                                 if running {
                                     // The child can be a runtime wrapper; its exit is not a crash
@@ -2104,7 +2107,8 @@ impl Model {
             Notification::Launched(result) => {
                 self.launch_pending = false;
                 match result {
-                    Ok((child, observation, channel)) => {
+                    Ok(((child, measurement), observation, channel)) => {
+                        self.measurement = Some(measurement);
                         self.social_channel = channel;
                         if !self.close_pending && self.prefs.appearance.action_sounds {
                             launcher_sound::play(launcher_sound::Cue::Game,
@@ -4277,6 +4281,9 @@ fn minimized_tick_keeps_background_tasks_alive_without_foreground_cadence() {
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--block-index")) {
+        return install::write_block_index(Path::new(&std::env::args_os().nth(2).context("informe o pacote")?));
+    }
     #[cfg(windows)]
     if let Some(result) = costa_livre_launcher::pc_check::probe_child() {
         return Ok(result?);
@@ -4457,6 +4464,7 @@ fn main() -> Result<()> {
         install_checked_intact: false,
         progress: 0.0,
         child: None,
+        measurement: None,
         launched_at: None,
         startup_noted: false,
         shortcut_after_install: false,
@@ -4503,6 +4511,7 @@ fn main() -> Result<()> {
         report_browser_message: None,
     }));
     bind(&ui, &state, &tx);
+    let _studio_timer = lab::bind(&ui, &state, &tx);
     #[cfg(test)]
     desktop_journey_tests::observe(&ui, &state, &tx);
     if uri.is_some() { ui.set_page(2); }

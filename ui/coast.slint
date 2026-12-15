@@ -12,7 +12,8 @@ export global Colors {
     in-out property <bool> high-contrast: false;
     in-out property <float> panel-opacity: 1;
     out property <color> background: high-contrast ? #020a0f : #07161e;
-    out property <color> surface: high-contrast ? #081720 : #0d222d;
+    in-out property <color> custom-surface: transparent;
+    out property <color> surface: high-contrast ? #081720 : custom-surface != #00000000 ? custom-surface : #0d222d;
     out property <color> inset: high-contrast ? #142d39 : #14313d;
     out property <color> border: high-contrast ? #91abb2 : #254451;
     out property <color> hover: high-contrast ? #204555 : #1c4350;

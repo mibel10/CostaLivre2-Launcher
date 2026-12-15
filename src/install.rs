@@ -17,6 +17,8 @@ use tempfile::{Builder, NamedTempFile, TempDir};
 use zip::ZipArchive;
 
 mod resume;
+mod delta;
+pub use delta::write_block_index;
 pub use resume::download_fingerprint;
 
 const MAX_EXPANDED: u64 = 18 * 1024 * 1024 * 1024;
@@ -1049,6 +1051,24 @@ pub fn launch_with_social(
     })
 }
 
+pub fn launch_measured(
+    root: &Path,
+    version: &Installed,
+    args: &[&str],
+    channel: Option<&crate::social::Channel>,
+) -> Result<(Child, crate::studio::Session)> {
+    verify_installed(root, version)?;
+    let exe = executable_path(root, version)?;
+    let mut cmd = crate::compat::game_command(root, &exe)?;
+    if let Some(ch) = channel { ch.bind(&mut cmd); }
+    let session = crate::studio::Session::prepare(root, &exe, &version.tag, &mut cmd);
+    let child = cmd.args(args).spawn()
+        .context("não consegui iniciar o executável ou runtime de compatibilidade")?;
+    #[cfg(windows)]
+    session.attach(child.id(), &exe);
+    Ok((child, session))
+}
+
 fn launch_using(
     root: &Path,
     version: &Installed,
@@ -1672,6 +1692,10 @@ pub(crate) fn prepare_from_source<N: FnMut(f32, String)>(
         Archive::LinuxTarGz => extract_linux(File::open(&archive)?, &payload, cancel, &mut inventory, &mut notify)?,
     };
     ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
+    if crate::studio::Settings::load(root).dedup {
+        let shared = delta::dedup(root, &payload, &inventory, cancel)?;
+        notify(0.98, format!("Blocos compartilhados por cópia sob escrita: {} MiB", shared / 1048576));
+    }
     let inventory_digest = write_inventory(&payload, inventory)?;
     let _ = fs::remove_file(&archive);
     notify(0.98, "Arquivos verificados e preparados.".into());
@@ -1916,6 +1940,31 @@ mod tests {
             fs::write(path, &bytes)?;
             Ok(())
         }).unwrap()
+    }
+
+    #[test]
+    fn shared_blocks_preserve_rollback_and_reject_corrupt_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cancel = AtomicBool::new(false);
+        let version = prepared_fixture(root, 1).activate(root, &cancel).unwrap();
+        let old = root.join("versions").join(version.directory);
+        let payload = tempfile::tempdir_in(root).unwrap();
+        let bytes = vec![77; 131072];
+        let source = old.join("old.data");
+        let target = payload.path().join("new.data");
+        fs::write(&source, &bytes).unwrap();
+        fs::remove_file(old.join(INVENTORY)).unwrap();
+        collect_fixture_inventory(&old, &cancel).unwrap();
+        fs::write(&target, &bytes).unwrap();
+        collect_fixture_inventory(payload.path(), &cancel).unwrap();
+        let entries = read_inventory(payload.path()).unwrap();
+        let shared = delta::dedup(root, payload.path(), &entries, &cancel).unwrap();
+        assert!(shared == 0 || shared == bytes.len() as u64);
+        fs::write(&source, vec![14; bytes.len()]).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert_eq!(delta::dedup(root, payload.path(), &entries, &cancel).unwrap(), 0);
+        assert_eq!(fs::read(target).unwrap(), bytes);
     }
 
     #[test]

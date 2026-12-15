@@ -1,3 +1,4 @@
+export { Studio, Tile } from "studio.slint";
 import { AboutSlint, Palette, TextEdit, LineEdit } from "std-widgets.slint";
 import { Maintenance } from "maintenance.slint";
 import { Colors, Tag, Name, Note, Panel, Chapter, Rule, Badge, Marque, Wordmark, Action, PadCheck, Nav, Etapas, Backdrop, Heading, Postcard, PageScroll } from "coast.slint";
@@ -15,6 +16,13 @@ export component Launcher inherits Window {
     default-font-size: 14px;
     init => { Palette.color-scheme = ColorScheme.dark; root.update-colors(); }
 
+    callback open-studio();
+    in property <image> live-cover;
+    in property <bool> live-enabled;
+    in property <color> studio-accent: transparent;
+    in property <color> studio-surface: transparent;
+    changed studio-accent => { root.update-colors(); }
+    changed studio-surface => { root.update-colors(); }
     in property <bool> linux-host;
     in property <string> platform-label: "Desktop";
     in-out property <int> page: 0;
@@ -57,7 +65,8 @@ export component Launcher inherits Window {
         root.page = page;
     }
     function update-colors() {
-        Colors.accent = root.theme-accent == 1 ? #83ccff : root.theme-accent == 2 ? #94eed4
+        Colors.custom-surface = root.studio-surface;
+        Colors.accent = root.studio-accent != #00000000 && !root.theme-contrast ? root.studio-accent : root.theme-accent == 1 ? #83ccff : root.theme-accent == 2 ? #94eed4
             : root.theme-accent == 3 ? #d9c7ff : root.city == 1 ? #85e2d8 : root.city == 2 ? #c8bcff : #89eacb;
         Colors.high-contrast = root.theme-contrast;
         Colors.panel-opacity = root.theme-contrast || root.theme-opacity == 0 ? 1 : clamp(root.theme-opacity, 80, 100) / 100;
@@ -443,10 +452,16 @@ export component Launcher inherits Window {
             private property <bool> stack: root.alternate-play && self.width < 410px;
             border-radius: 16px; clip: true;
             Backdrop { city: root.art-city; width: 100%; height: 100%; revealing: root.revealing; }
+            if root.live-enabled && Colors.animate-ui: Image { source: root.live-cover; width: 100%; height: 100%; image-fit: cover; }
+            Action {
+                x: parent.width - parent.edge - self.width; y: parent.edge;
+                width: 100px; height: 32px; size: 13px; label: "Estúdio";
+                activated => { root.open-studio(); }
+            }
             // A dark strip carries the caption; no game/server status is inferred from the artwork.
             Rectangle {
                 x: parent.edge; y: parent.edge; height: 28px;
-                width: min(parent.width - 2 * parent.edge, 207px);
+                width: min(parent.width - 2 * parent.edge - 108px, 207px);
                 border-radius: 7px; background: #05161fdd;
                 Rectangle { x: 12px; y: 10px; width: 8px; height: 8px; border-radius: 4px; background: Colors.sunset; }
                 Text { x: 29px; y: 0px; width: parent.width - self.x - 4px; height: 100%;
