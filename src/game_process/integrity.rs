@@ -124,6 +124,36 @@ mod tests {
         assert!(ensure_launchable(root.path(), &version).is_ok());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inaccessible_essential_file_is_not_recorded_as_damage() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let payload = root.path().join("versions/fixture");
+        let data = payload.join("CostaLivre2_Data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(payload.join("CostaLivre2.exe"), b"launcher fixture").unwrap();
+        fs::write(payload.join("UnityPlayer.dll"), b"runtime fixture").unwrap();
+        let essentials = data.join("globalgamemanagers");
+        fs::write(&essentials, b"data fixture").unwrap();
+        let version: Installed = serde_json::from_value(json!({
+            "tag":"v1","asset_id":1,"directory":"fixture","executable":"CostaLivre2.exe","published":""
+        })).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = fs::metadata(&essentials).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+        let result = verify_and_clear(root.path(), &version);
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        if denied {
+            let err = result.unwrap_err();
+            assert!(err.chain().any(|cause| cause.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied)));
+            assert!(!blocked(root.path(), &version).unwrap());
+        }
+        fs::remove_file(essentials).unwrap();
+        assert!(verify_and_clear(root.path(), &version).is_err());
+        assert!(blocked(root.path(), &version).unwrap());
+    }
+
     #[test]
     fn failure_to_obtain_profile_evidence_never_records_corruption() {
         let root = tempfile::tempdir().unwrap();

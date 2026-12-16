@@ -177,6 +177,7 @@ struct Model {
     disk_probe_after: Instant,
     process_probe_revision: u64,
     process_verifying: bool,
+    compat_exit_first_idle: bool,
     process_probe_notice: Option<String>,
     remote: Option<Candidate>,
     radar: Option<release::PatchRadar>,
@@ -783,9 +784,15 @@ impl Model {
         // Don't mistake the activation worker's own save-profile lease for a game.
         let check_profile = self.busy != Busy::Downloading || self.prepared.is_some()
             || self.child.is_some() || self.process_verifying;
+        let confirm_compat = self.child.is_none() && (self.process_verifying || self.game_external)
+            && active.as_ref().is_some_and(|v| compat::uses_compat(&v.executable));
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let result = check_profile.then(|| probe_game_profile(&folder));
+            let result = check_profile.then(|| {
+                let running = probe_game_profile(&folder)?;
+                if running || !confirm_compat { return Ok(running); }
+                game_process::profile::probe_for_launch(&folder)
+            });
             let disk = DisplayDisk {
                 active: active_identity(active.as_ref()),
                 valid: active.as_ref().and_then(|v| install::executable_path(&folder, v).ok())
@@ -1646,8 +1653,6 @@ impl Model {
         std::thread::spawn(move || {
             let result = (|| {
                 storage_tools::library::ensure_identity(&root)?;
-                let _guard = game_process::profile::guard(&root)?;
-                _guard.check()?;
                 install::uninstall_registered(&root, &expected, &lock)
             })();
             let _ = tx.send(Notification::Uninstalled(result));
@@ -1781,6 +1786,16 @@ impl Model {
                     let was_running = self.game_running();
                     match profile {
                         Ok(running) => {
+                            let compat_exit = self.child.is_none()
+                                && (self.process_verifying || self.game_external)
+                                && self.active.as_ref().is_some_and(|v| compat::uses_compat(&v.executable));
+                            if compat_exit && !running && !self.compat_exit_first_idle {
+                                // A detached runtime may still be starting the player.
+                                self.compat_exit_first_idle = true;
+                                self.process_verifying = true;
+                                return;
+                            }
+                            self.compat_exit_first_idle = false;
                             self.process_verifying = false;
                             self.game_external = running;
                             self.profile_error = None;
@@ -2545,6 +2560,7 @@ impl Model {
         };
         let game_closed = exit_status.is_some();
         if let Some(status) = exit_status {
+            self.compat_exit_first_idle = false;
             let early = self.launched_at.take().is_some_and(|t| t.elapsed() < launcher_health::STARTUP_GRACE);
             if let Some(child) = self.child.take() {
                 game_process::clear(&self.folder, child.id());
@@ -4327,22 +4343,38 @@ fn main() -> Result<()> {
     let anchor = install::default_root();
     use costa_livre_launcher::invite_link as room_link;
     let uri = std::env::args().skip(1).find(|a| a.starts_with("costalivre2:"));
-    if let Some(value) = &uri {
-        let invite = room_link::Pending::parse(value, room_link::utc())?;
-        room_link::store(&anchor, &invite)?;
-    }
+    let invite_error = uri.as_deref().and_then(|value| {
+        room_link::Pending::parse(value, room_link::utc())
+            .and_then(|invite| room_link::store(&anchor, &invite))
+            .err()
+            .map(|error| format!("Não consegui abrir o convite. {error}"))
+    });
     let pending_room_link = room_link::load(&anchor);
     let restarting = std::env::args_os().skip(1).eq([std::ffi::OsString::from("--launcher-update-handoff")]);
+    let native_trial = restarting && distribution::native_trial_pending();
     let anchor_lock = Arc::new(match open_launcher_lock(&anchor, restarting) {
         Ok(lock) => lock,
         // The first instance reads the same atomically replaced pending file.
-        Err(_) if uri.is_some() => return Ok(()),
+        Err(_) if uri.is_some() => {
+            if let Some(message) = &invite_error {
+                let dialog = InviteError::new()?;
+                dialog.set_detail(message.as_str().into());
+                let close = dialog.as_weak();
+                dialog.on_dismiss(move || {
+                    if let Some(dialog) = close.upgrade() { let _ = dialog.hide(); }
+                });
+                dialog.run()?;
+            }
+            return Ok(());
+        }
         Err(e) => return Err(e),
     });
     let Some(root) = select_library_with_recovery(&anchor)? else { return Ok(()); };
     let launcher_lock = if root == anchor { Arc::clone(&anchor_lock) } else { Arc::new(install::lock(&root)?) };
     #[cfg(target_os = "windows")]
     let _ = invites::set_desktop_identity();
+    #[cfg(windows)]
+    distribution::clean_setup_cache(restarting);
     let ui = Launcher::new().context("abrir interface Slint")?;
     ui.set_linux_host(platform == Platform::Linux);
     ui.set_platform_label(if platform == Platform::Linux {
@@ -4400,6 +4432,7 @@ fn main() -> Result<()> {
         disk_probe_after: Instant::now(),
         process_probe_revision: 0,
         process_verifying: false,
+        compat_exit_first_idle: false,
         process_probe_notice: None,
         maintenance_history: history_text(&root),
         history_tasks,
@@ -4448,7 +4481,7 @@ fn main() -> Result<()> {
         desktop_status: String::new(),
         desktop_working: false,
         apply_launcher_on_exit: false,
-        busy: Busy::Idle,
+        busy: if native_trial { Busy::Restoring } else { Busy::Idle },
         close_pending: false,
         launch_pending: false,
         report_baseline: String::new(),
@@ -4488,8 +4521,8 @@ fn main() -> Result<()> {
         install_retry_count: 0,
         install_retry_asset: None,
         rollback_until: None,
+        room_link_notice: if pending_room_link.is_none() { invite_error.clone().unwrap_or_default() } else { String::new() },
         pending_room_link,
-        room_link_notice: String::new(),
         social_channel: None,
         friends_loading: false,
         friends_helper: false,
@@ -4510,6 +4543,9 @@ fn main() -> Result<()> {
         invite_test_status: String::new(),
         report_browser_message: None,
     }));
+    if let Some(message) = invite_error {
+        state.borrow_mut().toast(message, true);
+    }
     bind(&ui, &state, &tx);
     let _studio_timer = lab::bind(&ui, &state, &tx);
     #[cfg(test)]
@@ -4575,6 +4611,8 @@ fn main() -> Result<()> {
     let mut prior_minimized = false;
     let mut next_visibility_probe = Instant::now();
     let mut awaiting_update_ack = restarting;
+    let mut waiting_for_publication = native_trial;
+    let update_trial_deadline = Instant::now() + Duration::from_secs(25);
     timer.start(TimerMode::Repeated, launcher_tick_interval(false), move || {
         if let Some(ui) = weak.upgrade() {
             // X11 may need a round trip. Wayland may not expose minimization at all.
@@ -4596,6 +4634,17 @@ fn main() -> Result<()> {
                     let _ = ui.hide();
                     return;
                 }
+            }
+            if waiting_for_publication {
+                if distribution::native_trial_pending() {
+                    if Instant::now() >= update_trial_deadline { let _ = ui.hide(); }
+                    return;
+                }
+                waiting_for_publication = false;
+                let mut model = state_timer.borrow_mut();
+                model.busy = Busy::Idle;
+                model.desktop_action = distribution::desktop_mode();
+                model.paint(&ui);
             }
             if std::mem::take(&mut fit_desktop) && ui.get_launcher_mode() == 0 {
                 let _ = ui.window().with_winit_window(|window| {

@@ -1748,3 +1748,21 @@ export component LibraryRecovery inherits Window {
         Action { horizontal-stretch: 1; label: "Tentar de novo"; primary: true; activated => { root.retry(); } }
     }
 }
+
+export component InviteError inherits Window {
+    title: "Convite do Costa Livre 2";
+    preferred-width: 440px;
+    min-width: 350px;
+    preferred-height: 175px;
+    background: Colors.background;
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    in property <string> detail;
+    callback dismiss();
+    VerticalLayout {
+        padding: 20px;
+        spacing: 12px;
+        Name { text: "Convite indisponível"; }
+        Note { text: root.detail; wrap: word-wrap; color: Colors.text; }
+        Action { height: 40px; label: "Fechar"; primary: true; activated => { root.dismiss(); } }
+    }
+}

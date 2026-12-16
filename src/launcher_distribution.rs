@@ -293,19 +293,71 @@ pub fn updates_supported() -> bool {
     }
 }
 
+#[cfg(windows)]
+const SETUP_PREFIX: &str = "CostaLivre2-Launcher-Setup-";
+
+#[cfg(windows)]
+fn setup_cache() -> Result<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    let folder = costa_livre_launcher::install::default_root().join("launcher-setup-cache");
+    match fs::create_dir(&folder) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    let meta = fs::symlink_metadata(&folder)?;
+    ensure!(meta.is_dir() && meta.file_attributes() & 0x400 == 0,
+        "pasta temporária do instalador redirecionada");
+    Ok(folder)
+}
+
+#[cfg(windows)]
+pub fn clean_setup_cache(handoff: bool) {
+    use std::{os::windows::fs::MetadataExt, time::Duration};
+    std::thread::spawn(move || {
+        let Ok(folder) = setup_cache() else { return };
+        let Ok(entries) = fs::read_dir(folder) else { return };
+        let paths: Vec<_> = entries.flatten().filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?.strip_prefix(SETUP_PREFIX)?.strip_suffix(".exe")?;
+            if name.len() != 6 || !name.bytes().all(|c| c.is_ascii_alphanumeric()) { return None; }
+            let meta = fs::symlink_metadata(entry.path()).ok()?;
+            if !meta.is_file() || meta.file_attributes() & 0x400 != 0 { return None; }
+            let modified = meta.modified().ok()?;
+            (handoff || modified.elapsed().is_ok_and(|age| age > Duration::from_secs(900)))
+                .then_some((entry.path(), modified, meta.len()))
+        }).collect();
+        // During handoff Inno may still have its source mapped. Retry while
+        // the new UI is open, without blocking the acknowledgement.
+        if handoff && !paths.is_empty() { std::thread::sleep(Duration::from_secs(5)); }
+        let mut remaining = paths;
+        for _ in 0..(if handoff { 60 } else { 1 }) {
+            remaining.retain(|(path, modified, len)| {
+                let Ok(meta) = fs::symlink_metadata(path) else { return false };
+                meta.is_file() && meta.file_attributes() & 0x400 == 0
+                    && meta.modified().ok().as_ref() == Some(modified)
+                    && meta.len() == *len && fs::remove_file(path).is_err()
+            });
+            if remaining.is_empty() { break; }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
 pub fn apply(mut prepared: Prepared, root: &Path) -> Result<()> {
     prepared.package.as_file_mut().rewind()?;
     #[cfg(windows)]
     {
         ensure!(updates_supported(), "instalação Inno inválida");
         let _ = root;
-        require_update_space(fs2::available_space(std::env::temp_dir())?, prepared.proof.size, 0)?;
-        let mut checked = tempfile::Builder::new().prefix("CostaLivre2-Launcher-Setup-")
-            .suffix(".exe").tempfile_in(std::env::temp_dir())?;
+        let folder = setup_cache()?;
+        require_update_space(fs2::available_space(&folder)?, prepared.proof.size, 0)?;
+        let mut checked = tempfile::Builder::new().prefix(SETUP_PREFIX)
+            .rand_bytes(6).suffix(".part").tempfile_in(&folder)?;
         verify_copy(prepared.package.as_file_mut(), checked.as_file_mut(), &prepared.proof)?;
         checked.as_file_mut().sync_all()?;
-        let (file, exe) = checked.keep()?;
-        drop(file);
+        let exe = checked.path().with_extension("exe");
+        checked.into_temp_path().persist_noclobber(&exe)?;
         if let Err(err) = Command::new(&exe)
             .args(["/SILENT", "/NORESTART", "/NOCLOSEAPPLICATIONS"])
             .arg(format!("/CL2PARENT={}", std::process::id()))
@@ -345,43 +397,42 @@ fn apply_native(mut prepared: Prepared, live: PathBuf) -> Result<()> {
             .and_then(|n| n.to_str())
             .context("nome do launcher inválido")?
     ));
-    let mut old = NamedTempFile::new_in(parent)?;
-    let mut original = File::open(&live)?.take(live_size.saturating_add(1));
-    ensure!(io::copy(&mut original, old.as_file_mut())? == live_size,
-        "o launcher mudou durante a cópia; reinicie antes de atualizar");
-    old.as_file().set_permissions(live_meta.permissions())?;
-    old.as_file().sync_all()?;
-    old.persist(&backup)?;
-    let parent_fd = File::open(parent)?;
-    parent_fd.sync_all()?;
     file.as_file().set_permissions(live_meta.permissions())?;
     file.as_file().sync_all()?;
-    file.persist(&live)?;
-    let result = (|| -> Result<()> {
+    // Start the verified candidate from staging. If either process or the
+    // machine stops during the trial, the installed path still launches the
+    // previous build. Publish only after the candidate reaches its UI.
+    let candidate = file.into_temp_path();
+    let mut child = Command::new(&candidate)
+        .arg("--launcher-update-handoff")
+        .env("CL2_LAUNCHER_READY", &ready)
+        .env("CL2_LAUNCHER_TRIAL_LIVE", &live)
+        .env_remove("APPIMAGE")
+        .env_remove("APPDIR")
+        .env_remove("ARGV0")
+        .spawn()?;
+    let result = (|| -> Result<File> {
+        wait_for_ready(&mut child, &ready, &prepared.version, Duration::from_secs(20))?;
+        let mut old = NamedTempFile::new_in(parent)?;
+        let mut original = File::open(&live)?.take(live_size.saturating_add(1));
+        ensure!(io::copy(&mut original, old.as_file_mut())? == live_size,
+            "o launcher mudou durante a cópia; reinicie antes de atualizar");
+        old.as_file().set_permissions(live_meta.permissions())?;
+        old.as_file().sync_all()?;
+        old.persist(&backup)?;
+        let parent_fd = File::open(parent)?;
         parent_fd.sync_all()?;
-        let mut child = Command::new(&live)
-            .arg("--launcher-update-handoff")
-            .env("CL2_LAUNCHER_READY", &ready)
-            .env_remove("APPIMAGE")
-            .env_remove("APPDIR")
-            .env_remove("ARGV0")
-            .spawn()?;
-        let result = wait_for_ready(&mut child, &ready, &prepared.version, Duration::from_secs(20));
-        if result.is_err() {
+        candidate.persist(&live)?;
+        Ok(parent_fd)
+    })();
+    match result {
+        Ok(parent) => parent.sync_all().context("a versão iniciou; não consegui confirmar a publicação no disco"),
+        Err(error) => {
             let _ = child.kill();
             let _ = child.wait();
+            Err(error)
         }
-        result
-    })();
-    if let Err(e) = result {
-        fs::rename(&backup, &live).with_context(|| format!(
-            "falha ao restaurar o executável anterior; a cópia de recuperação está em {}",
-            backup.display()
-        ))?;
-        parent_fd.sync_all().context("O executável anterior voltou; não foi possível confirmar a gravação após reinício")?;
-        return Err(e).context("a nova versão não iniciou; o executável anterior foi restaurado");
     }
-    Ok(())
 }
 
 // Both launch paths must observe the installed build reaching the Slint timer.
@@ -442,6 +493,14 @@ fn wait_for_ready(
     }
 }
 
+pub fn native_trial_pending() -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(live) = std::env::var_os("CL2_LAUNCHER_TRIAL_LIVE") {
+        return std::env::current_exe().ok().as_deref() != Some(Path::new(&live));
+    }
+    false
+}
+
 pub fn acknowledge_start() -> Result<()> {
     let Some(ready) = std::env::var_os("CL2_LAUNCHER_READY") else {
         // Backward compatible with versions that passed only the CLI flag.
@@ -489,7 +548,7 @@ mod readiness_tests {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    fn native_self_update_restores_original_on_early_exit_and_rejects_bad_bytes_before_swap() {
+    fn native_self_update_preserves_original_on_early_exit_and_rejects_bad_bytes_before_swap() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("launcher-test");
@@ -518,7 +577,6 @@ mod readiness_tests {
         }
         // /bin/true starts then exits successfully without ever acknowledging a UI.
         let error = apply_native(stage(&next), live.clone()).unwrap_err();
-        assert!(error.to_string().contains("restaurado"), "{error:#}");
         assert!(format!("{error:#}").contains("fechou antes"));
         assert_eq!(fs::read(&live).unwrap(), old);
         assert_eq!(fs::metadata(&live).unwrap().permissions().mode() & 0o777, 0o700);

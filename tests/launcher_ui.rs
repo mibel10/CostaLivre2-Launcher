@@ -1061,3 +1061,21 @@ fn studio_pages_render_with_configurable_metrics() {
     }
     ui.hide().unwrap();
 }
+
+#[test]
+fn invalid_invite_dialog_renders_without_an_active_library() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+    let dialog = InviteError::new().unwrap();
+    dialog.set_detail("O convite expirou. Peça um link novo.".into());
+    let dismissed = Rc::new(Cell::new(false));
+    let observed = dismissed.clone();
+    dialog.on_dismiss(move || observed.set(true));
+    dialog.show().unwrap();
+    window.set_size(PhysicalSize::new(440, 175));
+    slint::platform::update_timers_and_animations();
+    render(&window, 440, 175, "convite-invalido");
+    dialog.invoke_dismiss();
+    assert!(dismissed.get());
+    dialog.hide().unwrap();
+}

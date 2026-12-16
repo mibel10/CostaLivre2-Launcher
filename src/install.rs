@@ -233,6 +233,7 @@ pub fn lock(root: &Path) -> Result<LauncherLock> {
         .truncate(false)
         .open(root.join("launcher.lock"))?;
     FileExt::try_lock_exclusive(&f).context("já existe outro launcher usando essa instalação")?;
+    recover_uninstall(root)?;
     clean_staging(root);
     Ok(LauncherLock {
         root: root.to_owned(),
@@ -488,37 +489,32 @@ pub fn platform_for_executable(exe: &Path) -> Option<Platform> {
 }
 
 pub(crate) fn valid_unity_player(exe: &Path) -> bool {
-    let Some(dir) = exe.parent() else {
-        return false;
-    };
-    let Some(stem) = exe.file_stem().and_then(|p| p.to_str()) else {
-        return false;
-    };
-    let Some(platform) = platform_for_executable(exe) else {
-        return false;
-    };
-    let canonical: String = stem
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect();
+    check_unity_player_files(exe).is_ok()
+}
+
+fn check_unity_player_files(exe: &Path) -> Result<()> {
+    let dir = exe.parent().context("pasta do executável inválida")?;
+    let stem = exe.file_stem().and_then(|p| p.to_str()).context("nome do executável inválido")?;
+    let platform = platform_for_executable(exe).context("formato do executável inválido")?;
+    let canonical: String = stem.chars().filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase).collect();
+    ensure!(canonical == "costalivre2", "executável inválido");
     let player = match platform {
         Platform::Windows => "UnityPlayer.dll",
         Platform::Linux => "UnityPlayer.so",
     };
-    // Fast health check: reject missing, empty or nonregular core files.
-    // Full file verification remains a separate repair operation.
-    let non_empty_file = |path: &Path| fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0);
-    let shape = canonical == "costalivre2"
-        && non_empty_file(exe)
-        && non_empty_file(&dir.join(player))
-        && non_empty_file(&dir.join(format!("{stem}_Data")).join("globalgamemanagers"));
-    #[cfg(unix)]
-    if shape && platform == Platform::Linux {
-        use std::os::unix::fs::PermissionsExt;
-        return fs::metadata(exe).is_ok_and(|m| m.permissions().mode() & 0o100 != 0);
+    let executable = fs::metadata(exe)?;
+    ensure!(executable.is_file() && executable.len() > 0, "executável ausente ou vazio");
+    for path in [dir.join(player), dir.join(format!("{stem}_Data")).join("globalgamemanagers")] {
+        let meta = fs::metadata(&path).with_context(|| format!("não consegui consultar {}", path.display()))?;
+        ensure!(meta.is_file() && meta.len() > 0, "arquivo essencial inválido: {}", path.display());
     }
-    shape
+    #[cfg(unix)]
+    if platform == Platform::Linux {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(executable.permissions().mode() & 0o100 != 0, "executável sem permissão de execução");
+    }
+    Ok(())
 }
 
 pub fn valid_local_unity_player(exe: &Path) -> bool {
@@ -776,7 +772,7 @@ pub fn activate_previous(root: &Path) -> Result<Installed> {
 /// files are outside the transaction; untracked files prevent an unsafe removal.
 pub fn uninstall_registered(root: &Path, expected: &Installed, lock: &LauncherLock) -> Result<Option<PathBuf>> {
     ensure!(lock.covers(root), "a trava pertence a outra biblioteca");
-    let _profile = lease_profile(root)?;
+    let profile = crate::game_process::profile::lease_all_library(root)?;
     ensure!(!crate::game_process::running(root)?, "feche o jogo primeiro");
     let active = root.join("active");
     let versions = root.join("versions");
@@ -815,20 +811,130 @@ pub fn uninstall_registered(root: &Path, expected: &Installed, lock: &LauncherLo
         }
     }
 
-    let stage = Builder::new().prefix(".cl2-remocao-").tempdir_in(root)?.keep();
-    let mut moved = Vec::new();
-    for payload in payloads {
-        let target = stage.join(payload.file_name().context("pasta inválida")?);
-        if let Err(e) = fs::rename(&payload, &target) {
-            return undo_uninstall(&stage, moved, e);
+    let names: Vec<_> = payloads.iter()
+        .map(|p| p.file_name().context("pasta inválida").map(|n| n.to_string_lossy().into_owned()))
+        .collect::<Result<_>>()?;
+    let stage = Builder::new().prefix(".cl2-remocao-").tempdir_in(root)?;
+    write_uninstall_journal(stage.path(), &names)?;
+    sync_dir(stage.path())?;
+    sync_dir(root)?;
+    let stage = stage.keep();
+    let result = (|| -> Result<()> {
+        for (payload, name) in payloads.iter().zip(&names) {
+            profile.check()?;
+            uninstall_rename(payload, &stage.join(name))?;
         }
-        moved.push((payload, target));
+        profile.check()?;
+        uninstall_rename(&active, &stage.join("active"))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if repair_directory(&stage.join("active"))? {
+            // The records moved but their durability could not be confirmed.
+            // Keep the recovery files for the next startup.
+            return Ok(Some(stage));
+        }
+        recover_uninstall_stage(root, &stage)
+            .with_context(|| format!("remoção interrompida; confira {}", stage.display()))?;
+        return Err(error);
     }
-    if let Err(e) = fs::rename(&active, stage.join("active")) {
-        return undo_uninstall(&stage, moved, e);
+    Ok(recover_uninstall_stage(root, &stage).err().map(|_| stage))
+}
+
+const UNINSTALL_JOURNAL: &str = "uninstall-v1.json";
+
+fn write_uninstall_journal(stage: &Path, names: &[String]) -> Result<()> {
+    let mut journal = NamedTempFile::new_in(stage)?;
+    serde_json::to_writer(&mut journal, names)?;
+    journal.as_file().sync_all()?;
+    publish_marker(journal, &stage.join(UNINSTALL_JOURNAL))
+}
+
+fn uninstall_rename(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(windows)]
+    rename_write_through(from, to)?;
+    #[cfg(not(windows))]
+    fs::rename(from, to)?;
+    sync_dir(to.parent().context("destino inválido")?)?;
+    sync_dir(from.parent().context("origem inválida")?)
+}
+
+fn recover_uninstall(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with(".cl2-remocao-")
+            || !entry.file_type()?.is_dir() || redirected(&fs::symlink_metadata(entry.path())?)
+        {
+            continue;
+        }
+        let stage = entry.path();
+        match fs::symlink_metadata(stage.join(UNINSTALL_JOURNAL)) {
+            Ok(_) => {
+                let committed = repair_directory(&stage.join("active"))?;
+                if let Err(error) = recover_uninstall_stage(root, &stage) {
+                    // A committed removal has already cleared the active
+                    // records. Residual files must not block a new install.
+                    if !committed {
+                        return Err(error).with_context(|| format!("recuperar a desinstalação em {}", stage.display()));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
-    // At this point no marker points to the removed payloads, even after restart.
-    Ok(fs::remove_dir_all(&stage).err().map(|_| stage))
+    Ok(())
+}
+
+fn recover_uninstall_stage(root: &Path, stage: &Path) -> Result<()> {
+    let journal = stage.join(UNINSTALL_JOURNAL);
+    let meta = fs::symlink_metadata(&journal)?;
+    ensure!(meta.is_file() && !redirected(&meta), "registro de remoção inválido");
+    let names: Vec<String> = serde_json::from_slice(&read_bounded(File::open(&journal)?, MAX_INVENTORY_BYTES)?)?;
+    ensure!(names.iter().all(|name| generated_version_name(name)), "registro de remoção inválido");
+    let unique: std::collections::HashSet<_> = names.iter().collect();
+    ensure!(unique.len() == names.len(), "registro de remoção repetido");
+
+    // Moving the active records is the commit point. They stay in staging
+    // until cleanup completes, so another interruption cannot undo a commit.
+    let committed = repair_directory(&stage.join("active"))?;
+    let versions = root.join("versions");
+    ensure!(repair_directory(&versions)?, "pasta de versões inválida");
+    for name in &names {
+        let staged = stage.join(name);
+        if !repair_directory(&staged)? { continue; }
+        if committed {
+            // Moves came from inventory-checked directories in this transaction.
+            // Preserve anything inserted while the previous launcher was closed.
+            if fs::read_dir(&staged)?.next().is_some() {
+                check_uninstall_inventory(&staged)?;
+                // Leave the inventory until the other files are gone, so
+                // recovery can validate an interrupted cleanup again.
+                for entry in fs::read_dir(&staged)? {
+                    let entry = entry?;
+                    if entry.file_name() == INVENTORY { continue; }
+                    if entry.file_type()?.is_dir() { fs::remove_dir_all(entry.path())?; }
+                    else { fs::remove_file(entry.path())?; }
+                }
+                fs::remove_file(staged.join(INVENTORY))?;
+            }
+            fs::remove_dir(&staged)?;
+        } else {
+            let original = versions.join(name);
+            match fs::symlink_metadata(&original) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                Err(e) => return Err(e.into()),
+                Ok(_) => bail!("a versão de destino já existe: {}", original.display()),
+            }
+            uninstall_rename(&staged, &original)?;
+        }
+    }
+    sync_dir(stage)?;
+    fs::remove_file(journal)?;
+    sync_dir(stage)?;
+    if committed { fs::remove_dir_all(stage.join("active"))?; }
+    fs::remove_dir(stage)?;
+    sync_dir(root)
 }
 
 fn redirected(meta: &fs::Metadata) -> bool {
@@ -840,18 +946,6 @@ fn redirected(meta: &fs::Metadata) -> bool {
     }
     #[cfg(not(windows))]
     false
-}
-
-fn undo_uninstall(stage: &Path, moved: Vec<(PathBuf, PathBuf)>, original: std::io::Error) -> Result<Option<PathBuf>> {
-    let mut restored = true;
-    for (source, staged) in moved.into_iter().rev() {
-        restored &= fs::rename(staged, source).is_ok();
-    }
-    if restored {
-        let _ = fs::remove_dir(stage);
-        return Err(original).context("não consegui mover os arquivos do jogo; a instalação foi preservada");
-    }
-    bail!("não consegui restaurar todos os arquivos; os que restam estão em {}", stage.display())
 }
 
 fn check_uninstall_inventory(payload: &Path) -> Result<()> {
@@ -983,10 +1077,9 @@ pub fn verify_installed_full(root: &Path, version: &Installed) -> Result<()> {
 
 fn verify_inventory(root: &Path, version: &Installed, full: bool) -> Result<()> {
     let exe = executable_path(root, version)?;
-    ensure!(
-        valid_local_unity_player(&exe),
-        "a instalação não corresponde a este sistema ou perdeu arquivos; use Reparar"
-    );
+    ensure!(platform_for_executable(&exe) == Some(Platform::current()?)
+        || crate::compat::uses_compat(&exe), "a instalação não corresponde a este sistema");
+    check_unity_player_files(&exe).context("não consegui validar os arquivos essenciais; use Reparar se houver dano")?;
     if version.inventory_version == 0 {
         return Ok(());
     }
@@ -1013,10 +1106,10 @@ fn verify_inventory(root: &Path, version: &Installed, full: bool) -> Result<()> 
     for entry in inventory {
         safe_path(&entry.path)?;
         let path = payload.join(&entry.path);
-        let valid = fs::symlink_metadata(&path)
-            .is_ok_and(|meta| meta.is_file() && meta.len() == entry.size);
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("não consegui consultar {}", entry.path.display()))?;
         ensure!(
-            valid,
+            meta.is_file() && !redirected(&meta) && meta.len() == entry.size,
             "arquivo ausente ou incompleto: {}; use Reparar",
             entry.path.display()
         );
@@ -2774,6 +2867,7 @@ printf '%s\n' "$WINEPREFIX" "$PWD" "$@" > compat-proof.txt
 
     #[test]
     fn uninstall_preserves_saves_and_refuses_untracked_files_and_open_game() {
+        let _serial = crate::game_process::profile::test_serial();
         let root = tempfile::tempdir().unwrap();
         let (candidate, server) = serve_zip(build_zip(), 185, "safe-remove");
         let client = Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
@@ -2797,11 +2891,56 @@ printf '%s\n' "$WINEPREFIX" "$PWD" "$@" > compat-proof.txt
             fs::create_dir_all(&path).unwrap();
             fs::write(path.join("dados"), b"guardar").unwrap();
         }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(uninstall_registered(root.path(), &active, &lock).is_err());
+            assert!(selected(root.path()).is_some());
+            for runner in ["wine", "proton"] {
+                fs::rename(root.path().join(format!("{runner}-prefix")),
+                    root.path().join(format!("{runner}-prefix-preservado"))).unwrap();
+            }
+        }
         assert!(uninstall_registered(root.path(), &active, &lock).unwrap().is_none());
+        #[cfg(target_os = "linux")]
+        for runner in ["wine", "proton"] {
+            fs::rename(root.path().join(format!("{runner}-prefix-preservado")),
+                root.path().join(format!("{runner}-prefix"))).unwrap();
+        }
         assert!(selected(root.path()).is_none());
         assert!(!payload.exists());
         for folder in ["save-backups", "wine-prefix", "proton-prefix", "versions/arquivos-de-outro-jogo"] {
             assert_eq!(fs::read(root.path().join(folder).join("dados")).unwrap(), b"guardar");
+        }
+    }
+
+    #[test]
+    fn reopen_recovers_each_interruption_point_of_uninstall() {
+        for (moved, committed) in [(0, false), (1, false), (2, false), (2, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            let launcher = lock(root).unwrap();
+            let cancel = AtomicBool::new(false);
+            let old = prepared_fixture(root, 185).activate(root, &cancel).unwrap();
+            let current = prepared_fixture(root, 186).activate(root, &cancel).unwrap();
+            let names = [old.directory, current.directory.clone()];
+            let stage = root.join(".cl2-remocao-fixture");
+            fs::create_dir(&stage).unwrap();
+            write_uninstall_journal(&stage, &names).unwrap();
+            fs::write(root.join("save-do-usuario"), "guardar").unwrap();
+            for name in &names[..moved] {
+                fs::rename(root.join("versions").join(name), stage.join(name)).unwrap();
+            }
+            if committed {
+                fs::rename(root.join("active"), stage.join("active")).unwrap();
+                // Simulate having already removed one of the staged versions.
+                fs::remove_dir_all(stage.join(&names[0])).unwrap();
+            }
+            drop(launcher);
+            let _reopened = lock(root).unwrap();
+            assert_eq!(selected(root).map(|v| v.directory), (!committed).then_some(current.directory));
+            assert!(names.iter().all(|name| root.join("versions").join(name).exists() != committed));
+            assert_eq!(fs::read_to_string(root.join("save-do-usuario")).unwrap(), "guardar");
+            assert!(!stage.exists());
         }
     }
 
