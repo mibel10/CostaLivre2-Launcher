@@ -97,8 +97,14 @@ O perfil fica em `proton-prefix` ou `wine-prefix` dentro da pasta do launcher e 
 
 ### Meu PC roda?
 
-Na aba **Jogo**, abra **Meu PC roda?** antes de baixar o jogo. A verificação
-consulta espaço na biblioteca e, no Linux, lista a GPU/driver pelo DRM,
+Na aba **Jogo**, abra **Meu PC roda?** antes de baixar o jogo. A tela começa
+a verificar o PC sem travar a interface e mostra primeiro o que testar ou
+o que impede o teste. Para PC fraco, **Usar perfil Leve** grava apenas a
+preferência de abertura do jogo; a mudança vale na próxima abertura e pode
+ser revertida em **Opções → Jogo**. Nenhum teste altera automaticamente
+o perfil escolhido.
+
+A verificação consulta espaço na biblioteca e, no Linux, lista a GPU/driver pelo DRM,
 adaptadores Vulkan quando `vulkaninfo` estiver instalado e o runtime que seria
 usado (Wine ou Proton/umu). Se a consulta Vulkan não estiver disponível, isso
 não é tratado como incompatibilidade.

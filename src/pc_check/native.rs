@@ -96,7 +96,7 @@ pub(super) fn basics() -> String {
         .map(|n| format!("{n:.1} GiB visíveis ao sistema"))
         .unwrap_or_else(|| "não verificada".into());
     let preset = if ram.is_some_and(|n| n < 5.) {
-        "\nPouca RAM: comece no perfil Baixo, 720p e texturas baixas. Não é previsão de FPS."
+        "\nPouca RAM: comece no perfil Leve do launcher, 720p e texturas baixas. Não é previsão de FPS."
     } else {
         ""
     };

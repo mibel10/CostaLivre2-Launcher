@@ -181,6 +181,17 @@ export component Launcher inherits Window {
     in-out property <bool> pc-check-open: false;
     in property <bool> pc-check-busy: false;
     in property <string> pc-check-summary;
+    in property <string> pc-check-title;
+    in property <string> pc-check-advice;
+    in property <string> pc-check-video-block;
+    in property <bool> pc-test-available: false;
+    public function apply-pc-low() {
+        if root.pc-report-ready && (root.game-quality != 1 || root.low-profile) {
+            root.game-quality = 1;
+            root.low-profile = false;
+            root.preferences-changed();
+        }
+    }
     in property <string> pc-check-video;
     callback run-pc-check(bool);
     in property <bool> pc-report-ready: false;
@@ -398,6 +409,7 @@ export component Launcher inherits Window {
     private property <length> gap: root.compact || root.short ? 11px : 18px;
     private property <length> header-h: root.short ? 70px : 97px;
     private property <length> pad: root.compact ? 14px : 22px;
+    private property <bool> installed-here: root.manage-installed || root.has-game;
     private property <bool> transferring: root.download-running || root.committing-transfer;
     private property <bool> alternate-play: root.can-play-installed && root.action-text != "Jogar";
     private property <bool> warning: root.launch-diagnostic != "" || root.runtime-help != "" || root.recovery-message != "";
@@ -453,28 +465,39 @@ export component Launcher inherits Window {
             border-radius: 16px; clip: true;
             Backdrop { city: root.art-city; width: 100%; height: 100%; revealing: root.revealing; }
             if root.live-enabled && Colors.animate-ui: Image { source: root.live-cover; width: 100%; height: 100%; image-fit: cover; }
+            Rectangle {
+                x: 0px; y: parent.height * 0.27; width: 100%; height: parent.height - self.y;
+                background: @linear-gradient(0deg, #06141d 3%, #071722e3 40%, #07172200 100%);
+            }
             Action {
                 x: parent.width - parent.edge - self.width; y: parent.edge;
                 width: 100px; height: 32px; size: 13px; label: "Estúdio";
                 activated => { root.open-studio(); }
             }
-            // A dark strip carries the caption; no game/server status is inferred from the artwork.
+            // This chip names the artwork, never an inferred game/server status.
             Rectangle {
-                x: parent.edge; y: parent.edge; height: 28px;
-                width: min(parent.width - 2 * parent.edge - 108px, 207px);
-                border-radius: 7px; background: #05161fdd;
-                Rectangle { x: 12px; y: 10px; width: 8px; height: 8px; border-radius: 4px; background: Colors.sunset; }
-                Text { x: 29px; y: 0px; width: parent.width - self.x - 4px; height: 100%;
+                x: parent.edge; y: parent.edge; height: 33px;
+                width: min(parent.width - 2 * parent.edge - 107px, 219px);
+                border-radius: 8px; background: #061720ee;
+                Image { source: @image-url("../assets/costa-livre-2.png"); width: 23px; height: 23px;
+                    x: 6px; y: 5px; image-fit: contain; }
+                Text { x: 36px; y: 0px; width: parent.width - self.x - 6px; height: 100%;
                     text: root.city-label; color: Colors.text; font-size: 12px; font-weight: 650;
                     vertical-alignment: center; overflow: elide; }
             }
             title-art := Wordmark {
-                x: parent.edge - 3px; y: cta.y - self.height - (root.short ? 18px : 28px)
+                x: parent.edge - 3px; y: cta.y - self.height - (root.short ? 36px : 47px)
                     + (root.revealing && Colors.animate-ui ? 9px : 0px);
                 width: min(parent.width - 2 * parent.edge, parent.height * 0.75, clamp(parent.width * 0.53, 255px, 520px));
                 height: self.width * 0.4375;
                 opacity: root.revealing && Colors.animate-ui ? 0.3 : 1;
                 animate opacity, y { duration: !Colors.animate-ui || root.revealing ? 0ms : 360ms; easing: ease-out; }
+            }
+            Tag {
+                x: parent.edge; y: cta.y - 25px; width: parent.width - 2 * parent.edge;
+                text: root.installed-here ? "NA SUA BIBLIOTECA  /  " + root.version-text :
+                    root.offline ? "BIBLIOTECA OFFLINE" : "JOGO PRINCIPAL  /  " + root.platform-label;
+                color: Colors.text;
             }
             cta := Action {
                 x: parent.edge; y: places.y - self.height - (parent.stack ? 56px : root.short ? 22px : 35px);
@@ -520,7 +543,7 @@ export component Launcher inherits Window {
             Tag {
                 x: parent.edge; y: parent.dense ? 15px : 22px;
                 width: parent.sub - (root.channel == "" ? 0px : 68px);
-                text: root.transferring ? "TRANSFERÊNCIA" : "BIBLIOTECA";
+                text: root.transferring ? "ATIVIDADE ATUAL" : "INSTALAÇÃO";
                 letter-spacing: self.width < 135px ? 0px : 1px;
             }
             if root.channel != "": Badge {
@@ -529,7 +552,7 @@ export component Launcher inherits Window {
             }
             version := Name {
                 x: parent.edge; y: parent.dense ? 42px : 61px; width: parent.sub;
-                text: root.transferring ? root.pct : root.offline || root.manage-installed || root.has-game ? root.version-text : root.available-text;
+                text: root.transferring ? root.pct : root.installed-here ? "Na biblioteca" : "Não instalado";
                 font-size: parent.width < 260px ? 18px : 22px;
             }
             Text {
@@ -545,11 +568,15 @@ export component Launcher inherits Window {
                 x: parent.edge; y: context-action.y - (parent.dense ? 32px : 48px);
                 width: parent.sub; height: parent.dense ? 29px : 44px;
                 if root.transferring: Etapas { x: 0px; y: 0px; width: parent.width; stage: root.transfer-stage; amount: root.progress; }
-                Tag { x: 0px; y: root.transferring ? 11px : 4px; width: parent.width;
+                Tag { x: 0px; y: root.transferring ? 11px : 0px; width: parent.width;
                     text: root.transfer-stage > 0 ? root.phase-title :
                         root.runtime-help != "" ? root.runtime-hint :
-                        root.offline ? "Downloads pausados" : root.manage-installed || root.has-game ? "Disponível: " + root.available-text : root.radar-size;
-                    color: root.transferring ? Colors.accent : Colors.muted; letter-spacing: 0px; }
+                        root.offline ? "Downloads pausados" : root.installed-here ? "Instalada: " + root.version-text : root.radar-size;
+                    color: root.transferring ? Colors.accent : Colors.text; letter-spacing: 0px; }
+                if !root.transferring && root.runtime-help == "" && !root.offline: Tag {
+                    x: 0px; y: 15px; width: parent.width; height: 14px;
+                    text: "No canal: " + root.available-text; color: Colors.muted; letter-spacing: 0px;
+                }
             }
             context-action := Action {
                 x: parent.edge; y: quicks.y - (parent.dense ? 50px : 75px);
@@ -625,16 +652,28 @@ export component Launcher inherits Window {
                         alignment: start; spacing: 10px; padding-right: 12px;
                         if root.pc-check-open: VerticalLayout {
                             alignment: start; spacing: 10px;
-                            Chapter { text: "01   /   EQUIPAMENTO E ESPAÇO"; }
-                            Note { text: root.pc-check-summary; color: Colors.text; font-size: 15px; }
+                            Tag { text: root.pc-check-busy && !root.pc-report-ready ? "EM ANDAMENTO" : "DIAGNÓSTICO DO COMPUTADOR"; }
+                            Name { text: root.pc-check-title; }
+                            Note { text: root.pc-check-advice; color: Colors.text; }
+                            if root.pc-report-ready: Note {
+                                text: root.game-quality == 1 && !root.low-profile ?
+                                    "Perfil Leve selecionado. Ele entra em vigor na próxima abertura do jogo; você pode reverter em Opções → Jogo." :
+                                    "Pra começar em PC fraco: use o perfil Leve e, no jogo, selecione Muito Baixo e 720p ou menos. Não é promessa de FPS.";
+                            }
+                            if root.pc-check-video-block != "" && root.pc-check-video-block != root.pc-check-advice: Note {
+                                text: root.pc-check-video-block; color: Colors.warning;
+                            }
                             if root.pc-export-status != "": Note { text: root.pc-export-status; color: Colors.sand; }
+                            if root.preferences-status != "": Note { text: root.preferences-status; color: Colors.warning; }
                             Rule {}
-                            Chapter { text: "02   /   TESTE DE VÍDEO"; }
+                            Chapter { text: "01   /   TESTE DE VÍDEO"; }
                             if root.pc-check-video != "": Note { text: root.pc-check-video; color: Colors.text; font-size: 15px; }
                             Note { text: "Abre uma janela de teste sem baixar o jogo ou acessar seus saves. Um quadro exibido não garante desempenho no jogo."; }
                             if root.linux-host: Note {
-                                color: Colors.sand; text: "Se o Proton ainda não estiver instalado, o umu poderá baixá-lo.";
+                                color: Colors.sand; text: "No umu, só o teste de vídeo pode baixar componentes do Proton.";
                             }
+                            if root.pc-check-summary != "": Chapter { text: "02   /   EQUIPAMENTO E ESPAÇO"; }
+                            if root.pc-check-summary != "": Note { text: root.pc-check-summary; color: Colors.text; font-size: 14px; }
                         }
                         if !root.pc-check-open: VerticalLayout {
                             alignment: start; spacing: 10px;
@@ -659,14 +698,19 @@ export component Launcher inherits Window {
                 }
                 Rule { x: root.pad; width: parent.width - 2 * self.x; y: parent.height - 73px; }
                 if root.pc-check-open: HorizontalLayout {
-                    x: root.pad; y: parent.height - 58px; width: min(600px, parent.width - 2 * self.x); height: 42px; spacing: 8px;
-                    Action { label: root.pc-check-busy ? "Verificando…" : "Verificar este PC"; pad-focused: root.pad-focus == "pc-summary";
-                        available: !root.pc-check-busy; activated => { root.run-pc-check(false); } }
-                    Action { label: "Testar vídeo"; icon: @image-url("../assets/coast-screen.svg");
-                        pad-focused: root.pad-focus == "pc-video"; primary: true;
-                        available: !root.pc-check-busy; activated => { root.run-pc-check(true); } }
+                    x: root.pad; y: parent.height - 58px; width: min(720px, parent.width - 2 * self.x); height: 42px; spacing: 8px;
+                    Action { label: root.pc-check-busy ? "Aguarde…" : "Verificar PC"; pad-focused: root.pad-focus == "pc-summary";
+                        inset: 6px; available: !root.pc-check-busy; activated => { root.run-pc-check(false); } }
+                    Action { label: "Testar vídeo"; pad-focused: root.pad-focus == "pc-video"; primary: true; inset: 6px;
+                        available: root.pc-test-available; activated => { root.run-pc-check(true); } }
+                    Action {
+                        label: root.game-quality == 1 && !root.low-profile ? "Leve ativo" : "Usar perfil Leve";
+                        pad-focused: root.pad-focus == "pc-low"; inset: 6px; active: root.game-quality == 1 && !root.low-profile;
+                        available: root.pc-report-ready && (root.game-quality != 1 || root.low-profile);
+                        activated => { root.apply-pc-low(); }
+                    }
                     Action { label: "Exportar .txt"; pad-focused: root.pad-focus == "pc-export"; available: root.pc-report-ready;
-                        activated => { root.export-pc-report(); } }
+                        inset: 6px; activated => { root.export-pc-report(); } }
                 }
                 if !root.pc-check-open: Action {
                     x: root.pad; y: parent.height - 58px; width: 240px;
@@ -940,10 +984,10 @@ export component Launcher inherits Window {
                     scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
                     VerticalLayout {
                         padding-right: 12px; spacing: 11px; alignment: start;
-                        Chapter { text: "BIBLIOTECA"; }
+                        Chapter { text: "INSTALAÇÃO LOCAL"; }
                         Rectangle {
                             height: 68px; border-radius: 8px; background: Colors.inset;
-                            Image { source: @image-url("../assets/coast-folder.svg"); x: 12px; y: 23px; width: 23px; height: 23px; colorize: Colors.accent; }
+                            Image { source: @image-url("../assets/costa-livre-2.png"); x: 11px; y: 18px; width: 31px; height: 31px; image-fit: contain; }
                             Text { x: 45px; y: 10px; width: parent.width - 55px; text: "Costa Livre 2";
                                 color: Colors.text; font-size: 17px; font-weight: 700; overflow: elide; }
                             Text { x: 45px; y: 37px; width: parent.width - 55px; text: root.version-text;
@@ -954,7 +998,9 @@ export component Launcher inherits Window {
                             root.inspecting ? "REPARO" : root.transferring ? "DOWNLOADS   /   " + root.pct : "DOWNLOADS"; }
                         if root.transferring: Name { text: root.phase-title; font-size: root.compact ? 16px : 19px; }
                         if root.transferring: Etapas { amount: root.progress; stage: root.transfer-stage; }
-                        if !root.transferring: Note { text: root.offline ? "Downloads pausados no modo offline." : "Nenhuma transferência ativa."; }
+                        if !root.transferring: Note { text: root.offline ? "Downloads pausados no modo offline." :
+                            root.action-text == "Retomar" ? "Transferência pausada. Escolha Retomar na página do jogo." :
+                            "Nenhuma transferência ativa."; }
                         Note { text: root.status-text; color: Colors.text; }
                         if root.release-diagnostic != "": Note { text: root.release-diagnostic; color: Colors.warning; }
                         Tag { text: "VERSÃO NO CANAL"; }

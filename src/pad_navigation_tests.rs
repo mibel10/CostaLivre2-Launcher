@@ -107,6 +107,13 @@ fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
     select(&ui, &mut nav, "pc-open");
     press(&ui, &mut nav, Confirm);
     assert!(ui.get_pc_check_open());
+    assert!(!page_actions(&ui).iter().any(|a| action_focus_key(a.0) == "pc-video"));
+    ui.set_pc_test_available(true);
+    ui.set_pc_report_ready(true);
+    select(&ui, &mut nav, "pc-low");
+    press(&ui, &mut nav, Confirm);
+    assert_eq!(ui.get_game_quality(), 1);
+    assert!(!page_actions(&ui).iter().any(|a| action_focus_key(a.0) == "pc-low"));
     select(&ui, &mut nav, "pc-video");
     ui.set_pc_check_busy(true);
     sync(&ui, &mut nav);

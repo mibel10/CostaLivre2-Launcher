@@ -148,6 +148,9 @@ struct Model {
     desktop_working: bool,
     pc_check_job: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
     pc_check_summary: String,
+    pc_check_title: String,
+    pc_check_advice: String,
+    pc_check_video_block: String,
     pc_check_video: String,
     pc_check_ready: bool,
     pc_export_busy: bool,
@@ -297,7 +300,8 @@ fn review_committed(folder: &Path, version: Installed, check: impl Fn() -> Resul
 
 enum Notification {
     DesktopDone(Result<&'static str>),
-    PcCheckDone(PathBuf, bool, String),
+    PcInventoryDone(PathBuf, costa_livre_launcher::pc_check::Inventory),
+    PcVideoDone(PathBuf, String),
     PcReportExported(Result<PathBuf>),
     DiskProbe(PathBuf, u64, DisplayDisk, Option<Result<bool>>),
     InstallSpace((u64, String, PathBuf), install::InstallSpace),
@@ -817,18 +821,39 @@ impl Model {
         self.toast = Some((label.into(), warning, Instant::now() + Duration::from_secs(6)));
     }
 
+    fn invalidate_pc_inventory(&mut self) {
+        self.pc_check_ready = false;
+        self.pc_check_summary.clear();
+        self.pc_check_video_block.clear();
+        self.pc_check_video.clear();
+        self.pc_check_title = "Verificação desatualizada".into();
+        self.pc_check_advice = "A pasta mudou. Rode a verificação novamente.".into();
+    }
+
+    fn pc_video_block(&self) -> &str {
+        if self.game_running() || self.launch_pending || self.busy == Busy::Downloading || self.busy == Busy::Restoring {
+            "Feche o jogo e aguarde a instalação ou manutenção antes do teste de vídeo."
+        } else {
+            self.pc_check_video_block.as_str()
+        }
+    }
+
     fn start_pc_check(&mut self, video: bool, tx: mpsc::Sender<Notification>) {
         if self.pc_check_job.is_some() || self.pc_export_busy || self.close_pending { return; }
         self.pc_export_status.clear();
-        if video && (self.game_running() || self.launch_pending || self.busy == Busy::Downloading || self.busy == Busy::Restoring) {
-            self.pc_check_video = "Feche o jogo e aguarde a instalação ou manutenção antes do teste de vídeo.".into();
+        if video && (!self.pc_check_ready || !self.pc_video_block().is_empty()) {
+            self.pc_check_video = if self.pc_check_ready { self.pc_video_block().into() }
+                else { "Verifique este PC antes de testar o vídeo.".into() };
             return;
         }
         if video {
             self.pc_check_video = "Abrindo janela de teste… Pode levar até 60 s.".into();
         } else {
             self.pc_check_ready = false;
-            self.pc_check_summary = "Verificando este PC…".into();
+            self.pc_check_summary.clear();
+            self.pc_check_title = "Verificando este PC…".into();
+            self.pc_check_advice = "Lendo equipamento, espaço e suporte gráfico. Não instala nem baixa o jogo.".into();
+            self.pc_check_video_block.clear();
             self.pc_check_video.clear();
         }
         let folder = self.folder.clone();
@@ -837,9 +862,14 @@ impl Model {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let worker = std::thread::spawn(move || {
-            let result = if video { costa_livre_launcher::pc_check::video(&folder, offline, &worker_cancel) }
-                else { costa_livre_launcher::pc_check::summary(&folder, package, &worker_cancel) };
-            let _ = tx.send(Notification::PcCheckDone(folder, video, result));
+            let result = if video {
+                let result = costa_livre_launcher::pc_check::video(&folder, offline, &worker_cancel);
+                Notification::PcVideoDone(folder, result)
+            } else {
+                let result = costa_livre_launcher::pc_check::inventory(&folder, package, offline, &worker_cancel);
+                Notification::PcInventoryDone(folder, result)
+            };
+            let _ = tx.send(result);
         });
         self.pc_check_job = Some((cancel, worker));
     }
@@ -849,6 +879,11 @@ impl Model {
         ui.set_pc_report_ready(self.pc_check_ready && self.pc_check_job.is_none() && !self.pc_export_busy);
         ui.set_pc_export_status(self.pc_export_status.as_str().into());
         ui.set_pc_check_summary(self.pc_check_summary.as_str().into());
+        ui.set_pc_check_title(self.pc_check_title.as_str().into());
+        ui.set_pc_check_advice(self.pc_check_advice.as_str().into());
+        let video_block = self.pc_video_block();
+        ui.set_pc_check_video_block(video_block.into());
+        ui.set_pc_test_available(self.pc_check_ready && !ui.get_pc_check_busy() && video_block.is_empty());
         ui.set_pc_check_video(self.pc_check_video.as_str().into());
 
         self.paint_friends(ui);
@@ -1702,17 +1737,24 @@ impl Model {
                     Err(_) => "Não foi possível salvar o relatório. Confira permissões e espaço.".into(),
                 };
             }
-            Notification::PcCheckDone(folder, video, result) => {
+            Notification::PcInventoryDone(folder, result) => {
                 self.pc_check_job.take();
-                if self.folder != folder {
-                    self.pc_check_video.clear();
-                    self.pc_check_ready = false;
-                    self.pc_check_summary = "A pasta mudou. Rode a verificação novamente.".into();
-                } else if video {
+                self.pc_check_ready = self.folder == folder;
+                if self.pc_check_ready {
+                    self.pc_check_summary = result.details;
+                    self.pc_check_title = result.title.into();
+                    self.pc_check_advice = result.advice;
+                    self.pc_check_video_block = result.video_block;
+                } else {
+                    self.invalidate_pc_inventory();
+                }
+            }
+            Notification::PcVideoDone(folder, result) => {
+                self.pc_check_job.take();
+                if self.folder == folder {
                     self.pc_check_video = result;
                 } else {
-                    self.pc_check_ready = true;
-                    self.pc_check_summary = result;
+                    self.invalidate_pc_inventory();
                 }
             }
             Notification::FolderPreview(epoch, result) => {
@@ -1731,6 +1773,7 @@ impl Model {
                 self.busy = Busy::Idle;
                 match result {
                     Ok((folder, lock)) => {
+                        if self.folder != folder { self.invalidate_pc_inventory(); }
                         self.folder = folder;
                         self.launcher_lock = lock;
                         self.disk_snapshot = None;
@@ -1915,6 +1958,7 @@ impl Model {
                 self.maintenance_cancellable = false;
                 match result {
                     Ok((location, lock)) => {
+                        if self.folder != location { self.invalidate_pc_inventory(); }
                         self.folder = location;
                         self.clear_launch_context();
                         self.launcher_lock = lock;
@@ -3577,6 +3621,7 @@ fn action_focus_key(label: &str) -> &'static str {
         "Verificar este PC" => "pc-summary",
         "Testar vídeo" => "pc-video",
         "Exportar diagnóstico" => "pc-export",
+        "Usar perfil Leve" => "pc-low",
         "Abrir local" => "manage-folder",
         "Verificar arquivos" => "manage-verify",
         "Reparar no painel" => "manage-repair",
@@ -3738,8 +3783,13 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                 a.push(("Voltar do teste", |w| w.set_pc_check_open(false)));
                 if !ui.get_pc_check_busy() {
                     a.push(("Verificar este PC", |w| w.invoke_run_pc_check(false)));
-                    a.push(("Testar vídeo", |w| w.invoke_run_pc_check(true)));
+                    if ui.get_pc_test_available() {
+                        a.push(("Testar vídeo", |w| w.invoke_run_pc_check(true)));
+                    }
                     if ui.get_pc_report_ready() {
+                        if ui.get_game_quality() != 1 || ui.get_low_profile() {
+                            a.push(("Usar perfil Leve", Launcher::invoke_apply_pc_low));
+                        }
                         a.push(("Exportar diagnóstico", Launcher::invoke_export_pc_report));
                     }
                 }
@@ -4200,6 +4250,8 @@ fn update_controller_hint(
             ui.get_pc_check_open(),
             ui.get_pc_check_busy(),
             ui.get_pc_report_ready(),
+            ui.get_pc_test_available(),
+            ui.get_game_quality() == 1 && !ui.get_low_profile(),
             ui.get_launcher_auto_available(),
             ui.get_launcher_update_ready(),
             !ui.get_launch_diagnostic().is_empty(),
@@ -4440,6 +4492,9 @@ fn main() -> Result<()> {
         folder: root.clone(),
         pc_check_job: None,
         pc_check_summary: String::new(),
+        pc_check_title: String::new(),
+        pc_check_advice: String::new(),
+        pc_check_video_block: String::new(),
         pc_check_video: String::new(),
         pc_check_ready: false,
         pc_export_busy: false,

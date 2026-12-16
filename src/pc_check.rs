@@ -63,7 +63,7 @@ fn linux_basics(os: &str, cpu: &str, memory: &str) -> String {
     });
     let ram_label = ram.map_or_else(|| "não verificada".into(), |g| format!("{g:.1} GiB visíveis ao sistema"));
     let advice = if ram.is_some_and(|g| g < 5.0) {
-        "\nPerfil sugerido para pouca RAM: Baixo, 720p e texturas baixas. Não é previsão de FPS."
+        "\nPouca RAM: comece no perfil Leve do launcher, 720p e texturas baixas. Não é previsão de FPS."
     } else { "" };
     format!("{os} · {}\nCPU: {cpu}\nRAM: {ram_label}.{advice}", std::env::consts::ARCH)
 }
@@ -126,8 +126,52 @@ pub fn export_report(directory: &Path, summary: &str, video: &str) -> anyhow::Re
     Ok(path)
 }
 
-pub fn summary(root: &Path, package: Option<u64>, cancel: &AtomicBool) -> String {
-    let space = disk_summary(existing_volume(root).and_then(|p| fs2::available_space(p).ok()), package);
+/// Result of read-only inventory. An inventory never claims the actual game
+/// passed: D3D11 presentation is a second, explicit operation.
+#[derive(Debug)]
+pub struct Inventory {
+    pub details: String,
+    pub title: &'static str,
+    pub advice: String,
+    pub video_block: String,
+}
+
+fn inventory_result(
+    details: String,
+    free: Option<u64>,
+    package: Option<u64>,
+    video_block: String,
+) -> Inventory {
+    let (title, advice) = if !video_block.is_empty() {
+        ("Prepare o teste de vídeo", video_block.clone())
+    } else if free.zip(package).is_some_and(|(free, size)| {
+        free <= size.saturating_mul(2).saturating_add(RESERVE)
+    }) {
+        ("Atenção ao espaço em disco", "Libere espaço ou escolha outra pasta antes de instalar. Você ainda pode testar o vídeo sem baixar o jogo.".into())
+    } else {
+        ("Equipamento verificado", "Use Testar vídeo para confirmar se este PC consegue exibir um quadro Direct3D 11. Isso não mede o FPS do jogo.".into())
+    };
+    Inventory { details, title, advice, video_block }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_video_block(graphical: bool, offline: bool, runtime: &anyhow::Result<crate::compat::Runner>) -> String {
+    if !graphical {
+        return "Nenhuma sessão gráfica detectada. Abra o launcher no desktop para testar.".into();
+    }
+    match runtime {
+        Ok(crate::compat::Runner::Proton) if offline =>
+            "O teste com Proton pode baixar componentes. Desative o modo offline se quiser tentar.".into(),
+        Err(e) => e.downcast_ref::<crate::compat::MissingRuntime>().map_or_else(
+            || "Perfil de compatibilidade não verificável. Confira a pasta ou escolha outro runtime antes de testar.".into(),
+            |r| format!("{} {}", r, r.next_step())),
+        _ => String::new(),
+    }
+}
+
+pub fn inventory(root: &Path, package: Option<u64>, offline: bool, cancel: &AtomicBool) -> Inventory {
+    let free = existing_volume(root).and_then(|p| fs2::available_space(p).ok());
+    let space = disk_summary(free, package);
     #[cfg(target_os = "linux")]
     {
         let gpu = linux_gpu(Path::new("/sys/class/drm"));
@@ -137,23 +181,29 @@ pub fn summary(root: &Path, package: Option<u64>, cancel: &AtomicBool) -> String
         let basics = linux_basics(&os, &cpu, &memory);
         let gl = opengl_summary(cancel);
         let vk = vulkan_summary(cancel);
-        let runtime = match crate::compat::preflight_runner(root) {
-            Ok(runner) => format!("Runtime: {} encontrado. Use Testar vídeo para verificar se abre uma janela.", runner.label()),
-            Err(e) => format!("Runtime: {e}. {}", e.downcast_ref::<crate::compat::MissingRuntime>()
-                .map_or("Confira o perfil na pasta da biblioteca e tente novamente.", |r| r.next_step())),
+        let runner = crate::compat::preflight_runner(root);
+        let graphical = ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(|name| {
+            std::env::var_os(name).is_some_and(|value| !value.is_empty())
+        });
+        let blocked = linux_video_block(graphical, offline, &runner);
+        let runtime = match runner {
+            Ok(runner) => format!("Runtime: {} encontrado.", runner.label()),
+            Err(e) => format!("Runtime: {e}"),
         };
-        format!("{basics}\n\n{gpu}\n\n{gl}\n\n{vk}\n\n{space}\n\n{runtime}")
+        inventory_result(format!("{basics}\n\n{gpu}\n\n{gl}\n\n{vk}\n\n{space}\n\n{runtime}"), free, package, blocked)
     }
     #[cfg(all(windows, feature = "desktop"))]
     {
+        let _ = offline;
         let machine = native::basics();
         let gpu = native::adapters(cancel);
-        format!("{machine}\n\n{gpu}\n\n{space}\n\nRuntime: Windows nativo. Testar vídeo verifica Direct3D 11 e OpenGL separadamente.")
+        inventory_result(format!("{machine}\n\n{gpu}\n\n{space}\n\nRuntime: Windows nativo. Testar vídeo verifica Direct3D 11 e OpenGL separadamente."), free, package, String::new())
     }
     #[cfg(not(any(target_os = "linux", all(windows, feature = "desktop"))))]
     {
-        let _ = cancel;
-        format!("{space}\n\nRuntime: consultas nativas indisponíveis nesta compilação.")
+        let _ = (cancel, offline);
+        let error = "Consultas de vídeo nativas indisponíveis nesta compilação.";
+        inventory_result(format!("{space}\n\nRuntime: {error}"), free, package, error.into())
     }
 }
 
@@ -281,7 +331,8 @@ pub fn video(root: &Path, offline: bool, cancel: &AtomicBool) -> String {
 fn video_impl(root: &Path, offline: bool, cancel: &AtomicBool) -> anyhow::Result<String> {
     #[cfg(target_os = "linux")]
     let runner = {
-        anyhow::ensure!(std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        anyhow::ensure!(["DISPLAY", "WAYLAND_DISPLAY"].into_iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())),
             "nenhuma sessão gráfica detectada. Abra o launcher no desktop.");
         let runner = crate::compat::preflight_runner(root)?;
         anyhow::ensure!(!(offline && runner == crate::compat::Runner::Proton),
@@ -314,7 +365,9 @@ fn video_impl(root: &Path, offline: bool, cancel: &AtomicBool) -> anyhow::Result
         (Some(status), Some((name, level))) if status.success() => {
             let mode = if software_renderer(&name) { "GPU por software" } else { "Adaptador" };
             let feature = format!("{}.{}", level >> 12, (level >> 8) & 15);
-            format!("{label}: a janela apresentou um quadro D3D11. {mode}: {name} (feature level {feature}). Não é um teste do jogo nem de FPS.")
+            format!("{label}: a janela apresentou um quadro D3D11. {mode}: {name} (feature level {feature}). {} Não é um teste do jogo nem de FPS.",
+                if software_renderer(&name) { "Confira o driver da GPU antes de jogar." }
+                else { "Comece no perfil Leve se precisar reduzir o custo gráfico." })
         }
         (Some(s), _) => {
             let hint = match s.code() {
@@ -333,6 +386,30 @@ fn video_impl(root: &Path, offline: bool, cancel: &AtomicBool) -> anyhow::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_does_not_equate_a_display_with_playability() {
+        let normal = inventory_result("dados".into(), None, None, String::new());
+        assert_eq!(normal.title, "Equipamento verificado");
+        assert!(normal.advice.contains("não mede o FPS"));
+        assert!(normal.video_block.is_empty());
+        let blocked = inventory_result("dados".into(), Some(RESERVE), Some(1), "Wine ausente.".into());
+        assert_eq!(blocked.title, "Prepare o teste de vídeo");
+        assert_eq!(blocked.advice, "Wine ausente.");
+        let low_disk = inventory_result("dados".into(), Some(RESERVE), Some(1), String::new());
+        assert_eq!(low_disk.title, "Atenção ao espaço em disco");
+        assert!(low_disk.video_block.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn video_gates_distinguish_missing_runtime_graphical_session_and_offline_proton() {
+        use crate::compat::{MissingRuntime, Runner};
+        assert!(linux_video_block(false, false, &Ok(Runner::Wine)).contains("sessão gráfica"));
+        assert!(linux_video_block(true, true, &Ok(Runner::Proton)).contains("offline"));
+        assert!(linux_video_block(true, true, &Ok(Runner::Wine)).is_empty());
+        assert!(linux_video_block(true, false, &Err(MissingRuntime::Wine.into())).contains("Wine"));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
