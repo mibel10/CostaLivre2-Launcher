@@ -655,12 +655,10 @@ export component Launcher inherits Window {
                             Tag { text: root.pc-check-busy && !root.pc-report-ready ? "EM ANDAMENTO" : "DIAGNÓSTICO DO COMPUTADOR"; }
                             Name { text: root.pc-check-title; }
                             Note { text: root.pc-check-advice; color: Colors.text; }
-                            if root.pc-report-ready: Note {
-                                text: root.game-quality == 1 && !root.low-profile ?
-                                    "Perfil Leve selecionado. Ele entra em vigor na próxima abertura do jogo; você pode reverter em Opções → Jogo." :
-                                    "Pra começar em PC fraco: use o perfil Leve e, no jogo, selecione Muito Baixo e 720p ou menos. Não é promessa de FPS.";
+                            if root.pc-report-ready && root.game-quality == 1 && !root.low-profile: Note {
+                                text: "Perfil Leve selecionado. Vale na próxima abertura do jogo. Você pode reverter em Opções → Jogo.";
                             }
-                            if root.pc-check-video-block != "" && root.pc-check-video-block != root.pc-check-advice: Note {
+                            if root.pc-check-video-block != "": Note {
                                 text: root.pc-check-video-block; color: Colors.warning;
                             }
                             if root.pc-export-status != "": Note { text: root.pc-export-status; color: Colors.sand; }

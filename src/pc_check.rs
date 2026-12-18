@@ -52,20 +52,58 @@ fn read_text_bounded(path: &str, max: u64) -> Option<String> {
     Some(String::from_utf8(bytes).ok()?)
 }
 
+#[derive(Clone, Copy, Default)]
+struct Memory {
+    total: Option<u64>,
+    available: Option<u64>,
+}
+
+impl Memory {
+    fn new(total: Option<u64>, available: Option<u64>) -> Self {
+        let total = total.filter(|&n| n > 0);
+        let available = available.filter(|&n| total.is_some_and(|t| n <= t));
+        Self { total, available }
+    }
+
+    fn report(self) -> String {
+        let total = self.total.map_or_else(|| "total não verificado".into(), |n| {
+            format!("{:.1} GiB visíveis ao sistema", n as f64 / GIB)
+        });
+        match self.available {
+            Some(n) => format!("RAM: {total}; {:.1} GiB disponíveis no momento.", n as f64 / GIB),
+            None => format!("RAM: {total}; memória disponível não verificada."),
+        }
+    }
+
+    fn suggestion(self) -> &'static str {
+        const GIB: u64 = 1 << 30;
+        if self.total.is_some_and(|n| n < 5 * GIB) {
+            "Seu PC tem pouca RAM. Feche navegador e outros apps pesados. Use o perfil Leve e, se pesar, teste Muito Baixo em 720p ou menos no jogo."
+        } else if self.available.is_some_and(|n| n < 2 * GIB) {
+            "Pouca RAM disponível agora. Feche outros apps, verifique novamente e comece pelo perfil Leve."
+        } else if self.total.is_none() {
+            "Não consegui medir a RAM. Se não souber por onde começar, experimente o perfil Leve."
+        } else {
+            "O desempenho ainda depende do vídeo. Comece pelo perfil Leve se tiver dúvida e suba a qualidade só depois de testar no jogo."
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn linux_basics(os: &str, cpu: &str, memory: &str) -> String {
+fn linux_memory(text: &str) -> Memory {
+    let bytes = |key| {
+        let mut fields = value_for(text, key, ':')?.split_whitespace();
+        let kib: u64 = fields.next()?.parse().ok()?;
+        (fields.next()? == "kB" && fields.next().is_none()).then_some(kib)?.checked_mul(1024)
+    };
+    Memory::new(bytes("MemTotal"), bytes("MemAvailable"))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_basics(os: &str, cpu: &str, memory: Memory) -> String {
     let os = value_for(os, "PRETTY_NAME", '=').map_or_else(|| "Linux".into(), |v| clean_value(v.trim_matches('"')));
     let cpu = value_for(cpu, "model name", ':').map_or_else(|| "modelo não verificado".into(), clean_value);
-    let ram = value_for(memory, "MemTotal", ':').and_then(|v| {
-        let mut fields = v.split_whitespace();
-        let kib: u64 = fields.next()?.parse().ok()?;
-        (fields.next()? == "kB").then(|| kib as f64 / (1024.0 * 1024.0))
-    });
-    let ram_label = ram.map_or_else(|| "não verificada".into(), |g| format!("{g:.1} GiB visíveis ao sistema"));
-    let advice = if ram.is_some_and(|g| g < 5.0) {
-        "\nPouca RAM: comece no perfil Leve do launcher, 720p e texturas baixas. Não é previsão de FPS."
-    } else { "" };
-    format!("{os} · {}\nCPU: {cpu}\nRAM: {ram_label}.{advice}", std::env::consts::ARCH)
+    format!("{os} · {}\nCPU: {cpu}\n{}", std::env::consts::ARCH, memory.report())
 }
 
 #[cfg(target_os = "linux")]
@@ -141,16 +179,18 @@ fn inventory_result(
     free: Option<u64>,
     package: Option<u64>,
     video_block: String,
+    memory: Memory,
 ) -> Inventory {
     let (title, advice) = if !video_block.is_empty() {
-        ("Prepare o teste de vídeo", video_block.clone())
+        ("Prepare o teste de vídeo", "Detectei algo que precisa de atenção antes de testar o vídeo.")
     } else if free.zip(package).is_some_and(|(free, size)| {
         free <= size.saturating_mul(2).saturating_add(RESERVE)
     }) {
-        ("Atenção ao espaço em disco", "Libere espaço ou escolha outra pasta antes de instalar. Você ainda pode testar o vídeo sem baixar o jogo.".into())
+        ("Atenção ao espaço em disco", "Libere espaço ou escolha outra pasta antes de instalar. Você ainda pode testar o vídeo sem baixar o jogo.")
     } else {
-        ("Equipamento verificado", "Use Testar vídeo para confirmar se este PC consegue exibir um quadro Direct3D 11. Isso não mede o FPS do jogo.".into())
+        ("Equipamento verificado", "Use Testar vídeo para confirmar se este PC consegue exibir um quadro Direct3D 11. Isso não mede o FPS do jogo.")
     };
+    let advice = format!("{advice}\n\n{}", memory.suggestion());
     Inventory { details, title, advice, video_block }
 }
 
@@ -177,8 +217,8 @@ pub fn inventory(root: &Path, package: Option<u64>, offline: bool, cancel: &Atom
         let gpu = linux_gpu(Path::new("/sys/class/drm"));
         let os = read_text_bounded("/etc/os-release", 8 * 1024).unwrap_or_default();
         let cpu = read_text_bounded("/proc/cpuinfo", 16 * 1024).unwrap_or_default();
-        let memory = read_text_bounded("/proc/meminfo", 16 * 1024).unwrap_or_default();
-        let basics = linux_basics(&os, &cpu, &memory);
+        let memory = linux_memory(&read_text_bounded("/proc/meminfo", 16 * 1024).unwrap_or_default());
+        let basics = linux_basics(&os, &cpu, memory);
         let gl = opengl_summary(cancel);
         let vk = vulkan_summary(cancel);
         let runner = crate::compat::preflight_runner(root);
@@ -190,20 +230,20 @@ pub fn inventory(root: &Path, package: Option<u64>, offline: bool, cancel: &Atom
             Ok(runner) => format!("Runtime: {} encontrado.", runner.label()),
             Err(e) => format!("Runtime: {e}"),
         };
-        inventory_result(format!("{basics}\n\n{gpu}\n\n{gl}\n\n{vk}\n\n{space}\n\n{runtime}"), free, package, blocked)
+        inventory_result(format!("{basics}\n\n{gpu}\n\n{gl}\n\n{vk}\n\n{space}\n\n{runtime}"), free, package, blocked, memory)
     }
     #[cfg(all(windows, feature = "desktop"))]
     {
         let _ = offline;
-        let machine = native::basics();
+        let (machine, memory) = native::basics();
         let gpu = native::adapters(cancel);
-        inventory_result(format!("{machine}\n\n{gpu}\n\n{space}\n\nRuntime: Windows nativo. Testar vídeo verifica Direct3D 11 e OpenGL separadamente."), free, package, String::new())
+        inventory_result(format!("{machine}\n\n{gpu}\n\n{space}\n\nRuntime: Windows nativo. Testar vídeo verifica Direct3D 11 e OpenGL separadamente."), free, package, String::new(), memory)
     }
     #[cfg(not(any(target_os = "linux", all(windows, feature = "desktop"))))]
     {
         let _ = (cancel, offline);
         let error = "Consultas de vídeo nativas indisponíveis nesta compilação.";
-        inventory_result(format!("{space}\n\nRuntime: {error}"), free, package, error.into())
+        inventory_result(format!("{space}\n\nRuntime: {error}"), free, package, error.into(), Memory::default())
     }
 }
 
@@ -366,7 +406,7 @@ fn video_impl(root: &Path, offline: bool, cancel: &AtomicBool) -> anyhow::Result
             let mode = if software_renderer(&name) { "GPU por software" } else { "Adaptador" };
             let feature = format!("{}.{}", level >> 12, (level >> 8) & 15);
             format!("{label}: a janela apresentou um quadro D3D11. {mode}: {name} (feature level {feature}). {} Não é um teste do jogo nem de FPS.",
-                if software_renderer(&name) { "Confira o driver da GPU antes de jogar." }
+                if software_renderer(&name) { "O quadro saiu por software, não pela GPU. Confira o driver; no Linux, confira também o Wine/Proton. Perfil Leve não corrige isso." }
                 else { "Comece no perfil Leve se precisar reduzir o custo gráfico." })
         }
         (Some(s), _) => {
@@ -389,14 +429,14 @@ mod tests {
 
     #[test]
     fn inventory_does_not_equate_a_display_with_playability() {
-        let normal = inventory_result("dados".into(), None, None, String::new());
+        let normal = inventory_result("dados".into(), None, None, String::new(), Memory::default());
         assert_eq!(normal.title, "Equipamento verificado");
         assert!(normal.advice.contains("não mede o FPS"));
         assert!(normal.video_block.is_empty());
-        let blocked = inventory_result("dados".into(), Some(RESERVE), Some(1), "Wine ausente.".into());
+        let blocked = inventory_result("dados".into(), Some(RESERVE), Some(1), "Wine ausente.".into(), Memory::default());
         assert_eq!(blocked.title, "Prepare o teste de vídeo");
-        assert_eq!(blocked.advice, "Wine ausente.");
-        let low_disk = inventory_result("dados".into(), Some(RESERVE), Some(1), String::new());
+        assert_eq!(blocked.video_block, "Wine ausente.");
+        let low_disk = inventory_result("dados".into(), Some(RESERVE), Some(1), String::new(), Memory::default());
         assert_eq!(low_disk.title, "Atenção ao espaço em disco");
         assert!(low_disk.video_block.is_empty());
     }
@@ -423,10 +463,25 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn inventory_never_assumes_unknown_ram_and_labels_low_preset() {
-        let info = linux_basics("PRETTY_NAME=\"CachyOS\"", "model name: Intel Core i5-4210U", "MemTotal: 4100000 kB");
-        assert!(info.contains("CachyOS") && info.contains("i5-4210U") && info.contains("720p"));
-        assert!(!linux_basics("", "", "MemTotal: 123 MB").contains("720p"));
+    fn linux_memory_uses_available_not_free_and_rejects_invalid_values() {
+        let ram = linux_memory("MemTotal: 4100000 kB\nMemFree: 1 kB\nMemAvailable: 1200000 kB");
+        let info = linux_basics("PRETTY_NAME=\"CachyOS\"", "model name: Intel Core i5-4210U", ram);
+        assert!(info.contains("CachyOS") && info.contains("i5-4210U") && info.contains("1.1 GiB disponíveis"));
+        assert!(ram.suggestion().contains("720p"));
+        let invalid = linux_memory("MemTotal: 123 MB\nMemAvailable: 5 kB");
+        assert!(invalid.total.is_none() && invalid.available.is_none());
+        assert!(!invalid.suggestion().contains("720p"));
+        assert!(linux_memory("MemTotal: 1 kB\nMemAvailable: 2 kB").available.is_none());
+        assert!(linux_memory("MemTotal: 18446744073709551615 kB").total.is_none());
+    }
+
+    #[test]
+    fn memory_advice_distinguishes_low_capacity_pressure_and_unknown() {
+        let gib = 1_u64 << 30;
+        assert!(Memory::new(Some(4 * gib), Some(3 * gib)).suggestion().contains("tem pouca RAM"));
+        assert!(Memory::new(Some(16 * gib), Some(0)).suggestion().contains("disponível agora"));
+        assert!(Memory::new(Some(16 * gib), Some(2 * gib)).suggestion().contains("depende do vídeo"));
+        assert!(Memory::default().suggestion().contains("Não consegui medir"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Windows desktop inventory. Only the explicit video test creates a GL context.
 //! The driver-facing calls run in short-lived children, never on Slint's event loop.
-use super::{GIB, clean_value, run, software_renderer, vk_devices};
+use super::{Memory, clean_value, run, software_renderer, vk_devices};
 use std::{
     ffi::{CStr, OsString, c_void},
     io::{Read, Seek, Write},
@@ -61,7 +61,7 @@ fn machine_value(path: PCWSTR, name: PCWSTR) -> Option<String> {
     (!label.is_empty()).then_some(label)
 }
 
-pub(super) fn basics() -> String {
+pub(super) fn basics() -> (String, Memory) {
     let mut info = SYSTEM_INFO::default();
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -76,10 +76,11 @@ pub(super) fn basics() -> String {
             _ => "arquitetura não identificada",
         }
     };
-    let ram = unsafe { GlobalMemoryStatusEx(&mut mem) }
-        .ok()
-        .filter(|_| mem.ullTotalPhys > 0)
-        .map(|_| mem.ullTotalPhys as f64 / GIB);
+    let ram = if unsafe { GlobalMemoryStatusEx(&mut mem) }.is_ok() {
+        Memory::new(Some(mem.ullTotalPhys), Some(mem.ullAvailPhys))
+    } else {
+        Memory::default()
+    };
     let cpu = machine_value(
         w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"),
         w!("ProcessorNameString"),
@@ -92,15 +93,7 @@ pub(super) fn basics() -> String {
     .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
     .map(|v| format!(" build {v}"))
     .unwrap_or_default();
-    let amount = ram
-        .map(|n| format!("{n:.1} GiB visíveis ao sistema"))
-        .unwrap_or_else(|| "não verificada".into());
-    let preset = if ram.is_some_and(|n| n < 5.) {
-        "\nPouca RAM: comece no perfil Leve do launcher, 720p e texturas baixas. Não é previsão de FPS."
-    } else {
-        ""
-    };
-    format!("Windows{build} · {arch}\nCPU: {cpu}\nRAM: {amount}.{preset}")
+    (format!("Windows{build} · {arch}\nCPU: {cpu}\n{}", ram.report()), ram)
 }
 
 // Use only the system DLL; no new dependency on d3d12.dll on older Windows.
