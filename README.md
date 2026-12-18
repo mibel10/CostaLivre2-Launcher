@@ -13,6 +13,10 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 - Instala em `%LOCALAPPDATA%\CostaLivre2Launcher` no Windows e `$XDG_DATA_HOME/costa-livre-2-launcher` no Linux (normalmente `~/.local/share/costa-livre-2-launcher`). Cada instalação usa uma pasta diferente e só se torna ativa depois da verificação e extração. Não move nem altera os saves do Unity, nem apaga as versões anteriores automaticamente.
 - **Amigos** mostra a lista e a presença reais do Unity Friends usando uma build compatível do jogo. Em uma sessão compatível aberta pelo launcher também permite editar presença e gerenciar convites de sala.
 
+## Baixar para Android ou Xbox pelo PC
+
+Em **Versões → Outros aparelhos**, **Baixar APK Android** abre o APK oficial estável no navegador, ou abre a página da prévia se não houver pacote estável. Transfira o arquivo ao aparelho Android e abra para instalar. **Abrir pacote Xbox** abre a release com APPX do jogo, dando preferência a uma versão estável; baixe o pacote e use o Xbox Device Portal no console em Dev Mode. Caso a release disponibilize dependências, mantenha-as da mesma versão. Não é instalação automática, não altera o jogo do PC e não garante que Android/Xbox tenham a mesma versão do PC. Artefatos temporários do GitHub Actions não entram no catálogo. Os botões não consultam a rede no modo offline.
+
 ## Meu PC roda?
 
 A verificação distingue RAM total da memória disponível no momento. A recomendação muda se o PC tem pouca RAM, se outros apps estão ocupando a memória ou se ela não pôde ser medida. **Usar perfil Leve** é reversível e vale na próxima abertura do jogo. **Testar vídeo** informa se o quadro Direct3D 11 foi renderizado por software; isso é separado do diagnóstico de desempenho, que só pode ser confirmado rodando o jogo.

@@ -553,14 +553,79 @@ pub fn check_with_radar(client: &Client, allow_beta: bool) -> Result<Option<Rele
     })
 }
 
-pub fn check_availability(client: &Client, allow_beta: bool) -> Result<ReleaseAvailability> {
-    let releases = read_release_pages(|page| {
+fn public_releases(client: &Client) -> Result<Vec<Release>> {
+    read_release_pages(|page| {
         let url = format!("{API}?per_page={RELEASES_PER_PAGE}&page={page}");
         let response = read_small(client, &url, 2_000_000)
             .context("não consegui consultar o GitHub Releases")?;
         Ok(serde_json::from_slice(&response)?)
-    })?;
-    select(&releases, allow_beta, client, Platform::game_download()?)
+    })
+}
+
+pub fn check_availability(client: &Client, allow_beta: bool) -> Result<ReleaseAvailability> {
+    select(&public_releases(client)?, allow_beta, client, Platform::game_download()?)
+}
+
+#[derive(Clone, Copy)]
+pub enum OtherDevice {
+    Android,
+    Xbox,
+}
+
+impl OtherDevice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Android => "Android",
+            Self::Xbox => "Xbox Dev Mode",
+        }
+    }
+
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::Android => &["CostaLivre2-Android.apk", "CostaLivre2Android.apk"],
+            Self::Xbox => &["CostaLivre2-Xbox.appx", "CostaLivre2Xbox.appx"],
+        }
+    }
+}
+
+pub struct DeviceDownload {
+    pub tag: String,
+    pub filename: String,
+    pub url: Url,
+    pub prerelease: bool,
+}
+
+pub fn other_device_download(client: &Client, device: OtherDevice) -> Result<DeviceDownload> {
+    pick_device_download(&public_releases(client)?, device)
+        .with_context(|| format!("Nenhum pacote de {} encontrado no catálogo oficial.", device.label()))
+}
+
+fn pick_device_download(releases: &[Release], device: OtherDevice) -> Option<DeviceDownload> {
+    // Prefer a stable package for the requested device; a published preview
+    // opens its release notes rather than starting a download automatically.
+    [false, true].into_iter().find_map(|preview| releases.iter()
+        .filter(|r| !r.draft && r.prerelease == preview && r.published_at.is_some())
+        .find_map(|release| {
+            let tag = release.tag_name.as_str();
+            if tag.is_empty() || tag.len() > 120 || matches!(tag, "." | "..")
+                || !tag.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.')) {
+                return None;
+            }
+            let (asset, download) = device.names().iter().find_map(|name| {
+                let asset = release.assets.iter().find(|a| a.name == *name && a.state == "uploaded"
+                    && a.size > 0 && a.size <= MAX_ARCHIVE)?;
+                let url = allowed_asset_url(asset).ok()?;
+                let expected = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
+                (url.as_str() == expected).then_some((asset, url))
+            })?;
+            // Xbox users may need the companion dependency/certificate supplied
+            // with this exact release, so open that release rather than an isolated file.
+            let url = match (device, preview) {
+                (OtherDevice::Android, false) => download,
+                _ => release.hint().url,
+            };
+            Some(DeviceDownload { tag: tag.into(), filename: asset.name.clone(), url, prerelease: preview })
+        }))
 }
 
 /// Looks up the exact installed asset regardless of channel or recency; public only.
@@ -983,6 +1048,44 @@ Descrição geral: novo HUD e um passeio por Santa Luz.
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn other_devices_use_separate_stable_releases_and_skip_desktop_assets() {
+        let catalog = [
+            availability_release("v4", false, false, &["CostaLivre2Windows.zip", "Microsoft.VCLibs.x64.14.00.appx"]),
+            availability_release("v3-beta", true, false, &["CostaLivre2-Android.apk", "CostaLivre2-Xbox.appx"]),
+            availability_release("v3", false, true, &["CostaLivre2-Android.apk"]),
+            availability_release("v2", false, false, &["CostaLivre2Android.apk"]),
+            availability_release("v1", false, false, &["CostaLivre2Xbox.appx"]),
+        ];
+        let android = pick_device_download(&catalog, OtherDevice::Android).unwrap();
+        let xbox = pick_device_download(&catalog, OtherDevice::Xbox).unwrap();
+        assert_eq!(android.tag, "v2");
+        assert!(android.url.path().ends_with("/releases/download/v2/CostaLivre2Android.apk"));
+        assert_eq!(xbox.filename, "CostaLivre2Xbox.appx");
+        assert!(xbox.url.path().ends_with("/releases/tag/v1"));
+        assert!(pick_device_download(&catalog[..1], OtherDevice::Android).is_none());
+        let preview = pick_device_download(&catalog[..3], OtherDevice::Android).unwrap();
+        assert!(preview.prerelease);
+        assert!(preview.url.path().ends_with("/releases/tag/v3-beta"));
+    }
+
+    #[test]
+    fn other_devices_never_open_outside_repo_or_redirect_to_another_file() {
+        let official = availability_release("valid", false, false, &["CostaLivre2-Android.apk"]);
+        for bad in [
+            "https://example.com/bad.apk".to_string(),
+            format!("https://github.com/{REPO}/releases/download/fake/CostaLivre2-Android.apk"),
+            format!("https://github.com/{REPO}/releases/download/new/file.exe"),
+            format!("https://github.com/{REPO}/releases/download/new/CostaLivre2-Android.apk?key=1"),
+        ] {
+            let mut wrong = availability_release("new", false, false, &["CostaLivre2-Android.apk"]);
+            wrong.assets[0].browser_download_url = bad;
+            let fallback = availability_release("valid", false, false, &["CostaLivre2-Android.apk"]);
+            assert_eq!(pick_device_download(&[wrong, fallback], OtherDevice::Android).unwrap().tag, "valid");
+        }
+        assert_eq!(pick_device_download(&[official], OtherDevice::Android).unwrap().tag, "valid");
     }
 
     #[test]

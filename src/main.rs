@@ -227,6 +227,8 @@ struct Model {
     profile_error: Option<String>,
     next_progress_paint: Instant,
     release_diagnostic: Option<ReleaseDiagnostic>,
+    device_download_busy: bool,
+    device_download_status: String,
     blocked_newer: Option<String>,
     auto_declined: Option<u64>,
     install_retry_at: Instant,
@@ -332,6 +334,7 @@ enum Notification {
     Restored(Result<(Installed, Option<PathBuf>)>),
     Friends(u64, Result<costa_livre_launcher::social::Snapshot>),
     BrowserOpened { report: bool, result: Result<()> },
+    DeviceDownloadOpened(release::OtherDevice, Result<release::DeviceDownload>),
     LauncherUpdate(Result<distribution::Prepared>),
     LauncherCatalog(Result<Option<distribution::Update>>),
     OpenInstall(Result<()>),
@@ -875,6 +878,8 @@ impl Model {
     }
 
     fn paint(&self, ui: &Launcher) {
+        ui.set_device_download_busy(self.device_download_busy);
+        ui.set_device_download_status(self.device_download_status.as_str().into());
         ui.set_pc_check_busy(self.pc_check_job.is_some() || self.pc_export_busy);
         ui.set_pc_report_ready(self.pc_check_ready && self.pc_check_job.is_none() && !self.pc_export_busy);
         ui.set_pc_export_status(self.pc_export_status.as_str().into());
@@ -2087,6 +2092,14 @@ impl Model {
                         format!("Atualização não aplicada: {e:#}. Busque outra vez para confirmar o pacote.")
                     }
 
+                };
+            }
+            Notification::DeviceDownloadOpened(device, result) => {
+                self.device_download_busy = false;
+                self.device_download_status = match result {
+                    Ok(download) => format!("{} · {}{} · {}. Navegador aberto.", device.label(), download.tag,
+                        if download.prerelease { " (prévia)" } else { "" }, download.filename),
+                    Err(error) => format!("{}: {error:#}", device.label()),
                 };
             }
             Notification::BrowserOpened { report, result } => match (report, result) {
@@ -3559,19 +3572,44 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
             open_browser(url, false, tx.clone());
         });
     }
+    {
+        let model = Rc::clone(state);
+        let tx = tx.clone();
+        let weak = ui.as_weak();
+        ui.on_open_device_download(move |xbox| {
+            let mut model = model.borrow_mut();
+            if model.prefs.offline || model.device_download_busy || model.close_pending { return; }
+            let device = if xbox { release::OtherDevice::Xbox } else { release::OtherDevice::Android };
+            model.device_download_busy = true;
+            model.device_download_status = format!("Buscando o pacote oficial de {}…", device.label());
+            if let Some(ui) = weak.upgrade() { model.paint(&ui); }
+            let events = tx.clone();
+            std::thread::spawn(move || {
+                let result = (|| {
+                    let download = release::other_device_download(&release::client()?, device)?;
+                    open_browser_link(download.url.as_str()).context("não consegui abrir o navegador")?;
+                    Ok(download)
+                })();
+                let _ = events.send(Notification::DeviceDownloadOpened(device, result));
+            });
+        });
+    }
+}
+
+fn open_browser_link(url: &str) -> Result<()> {
+    #[cfg(windows)]
+    let status = Command::new("rundll32.exe")
+        .arg("url.dll,FileProtocolHandler").arg(url).status();
+    #[cfg(not(windows))]
+    let status = Command::new("xdg-open").arg(url).status();
+    let status = status.context("comando indisponível")?;
+    anyhow::ensure!(status.success(), "o sistema não aceitou a abertura ({status})");
+    Ok(())
 }
 
 fn open_browser(url: String, report: bool, events: mpsc::Sender<Notification>) {
     std::thread::spawn(move || {
-        #[cfg(windows)]
-        let status = Command::new("rundll32.exe")
-            .arg("url.dll,FileProtocolHandler").arg(url).status();
-        #[cfg(not(windows))]
-        let status = Command::new("xdg-open").arg(url).status();
-        let result = status.context("comando indisponível").and_then(|status| {
-            anyhow::ensure!(status.success(), "o sistema não aceitou a abertura ({status})");
-            Ok(())
-        });
+        let result = open_browser_link(&url);
         let _ = events.send(Notification::BrowserOpened { report, result });
     });
 }
@@ -3679,6 +3717,8 @@ fn action_focus_key(label: &str) -> &'static str {
         "Entrar pelo convite" => "friends-enter-room",
         "Limpar convite" => "friends-discard-room",
         "Buscar atualização" => "update-refresh",
+        "Baixar APK Android" => "device-android",
+        "Abrir pacote Xbox" => "device-xbox",
         "Reparar instalação" => "update-repair",
         "Voltar de versão" | "Confirmar restauração" => "update-rollback",
         "Pausar instalação" | "Cancelar instalação" => "update-cancel",
@@ -3889,6 +3929,10 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             }
             if ui.get_can_cancel_transfer() {
                 a.push((if ui.get_can_pause_transfer() { "Pausar instalação" } else { "Cancelar instalação" }, Launcher::invoke_cancel_transfer));
+            }
+            if !ui.get_offline() && !ui.get_device_download_busy() {
+                a.push(("Baixar APK Android", |w| w.invoke_open_device_download(false)));
+                a.push(("Abrir pacote Xbox", |w| w.invoke_open_device_download(true)));
             }
         }
         4 => settings_actions(ui, &mut a),
@@ -4570,6 +4614,8 @@ fn main() -> Result<()> {
         next_progress_paint: Instant::now(),
         profile_error: None,
         release_diagnostic: None,
+        device_download_busy: false,
+        device_download_status: String::new(),
         blocked_newer: None,
         auto_declined: None,
         install_retry_at: Instant::now(),

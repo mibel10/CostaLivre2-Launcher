@@ -364,6 +364,9 @@ export component Launcher inherits Window {
     callback rollback();
     callback preferences-changed();
     callback releases();
+    callback open-device-download(bool);
+    in property <bool> device-download-busy;
+    in property <string> device-download-status;
     in property <string> maintenance-status;
     in property <string> maintenance-fingerprint;
     in property <string> maintenance-history;
@@ -1035,6 +1038,18 @@ export component Launcher inherits Window {
                         if root.recovery-message != "": Note {
                             text: root.recovery-message + " " + root.rollback-explanation; }
                         if root.offline: Note { text: "Para buscar versões, desligue o modo offline em Ferramentas."; color: Colors.sand; }
+                        Rule {}
+                        Chapter { text: "OUTROS APARELHOS"; }
+                        Note { text: "Downloads oficiais pelo navegador. Se só houver prévia, abre a release pra você escolher. A versão pode ser diferente da do PC."; }
+                        Action { label: "Baixar APK Android"; available: !root.offline && !root.device-download-busy;
+                            pad-focused: root.pad-focus == "device-android"; reveal(y, h) => { operations.reveal-row(y, h); }
+                            activated => { root.open-device-download(false); } }
+                        Note { text: "Transfira o APK ao celular e abra o arquivo. Se o Android pedir, autorize apenas a origem usada pra instalar."; }
+                        Action { label: "Abrir pacote Xbox"; available: !root.offline && !root.device-download-busy;
+                            pad-focused: root.pad-focus == "device-xbox"; reveal(y, h) => { operations.reveal-row(y, h); }
+                            activated => { root.open-device-download(true); } }
+                        Note { text: "Baixe o APPX da release e envie pelo Xbox Device Portal com o console em Dev Mode. Se precisar de dependências, use as da mesma release."; }
+                        if root.device-download-status != "": Note { text: root.device-download-status; color: Colors.sand; }
                     }
                 }
             }
