@@ -103,6 +103,12 @@ fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
         sync(&ui, &mut nav);
         check_unique_targets(&ui);
     }
+    for (key, page) in [("home-news", 1), ("home-room", 2), ("home-friends", 2)] {
+        ui.set_page(0);
+        select(&ui, &mut nav, key);
+        press(&ui, &mut nav, Confirm);
+        assert_eq!(ui.get_page(), page, "home shortcut {key} uses the existing page");
+    }
     ui.set_page(0);
     select(&ui, &mut nav, "pc-open");
     press(&ui, &mut nav, Confirm);
@@ -486,4 +492,47 @@ fn offline_main_renders_and_persists_the_selected_city() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(MainWindow(window))).unwrap();
     super::main().unwrap();
+}
+
+#[test]
+fn startup_updates_keep_existing_modal_and_controller_actions_isolated() {
+    slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+    let ui = Launcher::new().unwrap();
+    ui.set_splash_visible(false);
+    ui.set_action_text("Jogar".into());
+    ui.set_action_enabled(true);
+    ui.set_startup_game_update("v1.2.3".into());
+    ui.set_startup_launcher_update("2.3.4".into());
+    ui.set_startup_game_action_enabled(true);
+    let picked = Rc::new(RefCell::new(Vec::new()));
+    let record = picked.clone();
+    let weak = ui.as_weak();
+    ui.on_startup_update_action(move |choice| {
+        record.borrow_mut().push(choice.to_string());
+        let ui = weak.unwrap();
+        ui.set_startup_game_update("".into());
+        ui.set_startup_launcher_update("".into());
+    });
+    let mut nav = PadUi::default();
+    assert!(ui.get_startup_update_open());
+    check_unique_targets(&ui);
+    assert_eq!(page_actions(&ui).len(), 3);
+    ui.set_install_open(true);
+    assert!(!ui.get_startup_update_open());
+    ui.set_install_open(false);
+    assert!(ui.get_startup_update_open());
+    ui.set_offline(true);
+    assert!(!ui.get_startup_update_open());
+    ui.set_offline(false);
+    press(&ui, &mut nav, PadAction::NextTab);
+    assert_eq!(ui.get_page(), 0);
+    select(&ui, &mut nav, "startup-game");
+    navigate(&ui, &mut nav, [PadAction::Confirm, PadAction::Confirm]);
+    assert_eq!(picked.borrow().as_slice(), ["game"]);
+    assert!(!ui.get_startup_update_open());
+    ui.set_startup_launcher_update("2.3.4".into());
+    assert_eq!(page_actions(&ui).len(), 2);
+    press(&ui, &mut nav, PadAction::Back);
+    assert_eq!(picked.borrow().as_slice(), ["game", "later"]);
+    assert_eq!(ui.get_page(), 0);
 }

@@ -33,6 +33,7 @@ mod low_profile;
 mod game_quality;
 mod launcher_sound;
 mod launcher_distribution;
+mod startup_updates;
 #[cfg(test)]
 mod desktop_journey_tests;
 use launcher_distribution as distribution;
@@ -192,6 +193,7 @@ struct Model {
     launcher_update_busy: bool,
     launcher_update_supported: bool,
     launcher_update_message: String,
+    startup_updates: startup_updates::StartupUpdates,
     apply_launcher_on_exit: bool,
     busy: Busy,
     close_pending: bool,
@@ -339,7 +341,7 @@ enum Notification {
     DeviceDownloadOpened(u64, release::OtherDevice, release::DeviceDownload, Result<()>),
     DeviceCatalogOpened(u64, Result<()>),
     LauncherUpdate(Result<distribution::Prepared>),
-    LauncherCatalog(Result<Option<distribution::Update>>),
+    LauncherCatalog { startup: bool, result: Result<Option<distribution::Update>> },
     OpenInstall(Result<()>),
     ShortcutCreated(Result<()>),
     Uninstalled(Result<Option<PathBuf>>),
@@ -1009,6 +1011,18 @@ impl Model {
             && !self.launcher_update_busy && self.launcher_update.is_none());
         ui.set_launcher_can_apply(self.can_apply_launcher_update());
         ui.set_launcher_update_ready(self.launcher_update.is_some());
+        let (game, launcher) = self.startup_updates.ready().unwrap_or_default();
+        let game = self.remote.as_ref().filter(|candidate| Some(candidate.asset_id) == game
+            && self.newer() && self.blocked_newer.is_none()
+            && !matches!(self.release_diagnostic, Some(ReleaseDiagnostic::CheckFailed(_))));
+        let launcher = self.launcher_available.as_ref()
+            .filter(|offer| Some(offer.version.as_str()) == launcher);
+        ui.set_startup_game_update(game.map_or("", |offer| offer.tag.as_str()).into());
+        ui.set_startup_launcher_update(launcher.map_or("", |offer| offer.version.as_str()).into());
+        ui.set_startup_launcher_in_app(launcher.is_some_and(|offer| self.launcher_update_supported
+            && offer.can_prepare_in_app()));
+        ui.set_startup_game_action_enabled(game.is_some() && self.busy == Busy::Idle
+            && ui.get_action_enabled());
         ui.set_runtime_proton(runtime_hint == Some(compat::MissingRuntime::Proton));
         ui.set_runtime_hint(match runtime_hint {
             Some(compat::MissingRuntime::Wine) => "Wine não encontrado",
@@ -1680,7 +1694,10 @@ impl Model {
         if self.prefs.offline || self.desktop_working || self.launcher_update_busy || self.launcher_update.is_some() { return; }
         self.launcher_update_busy = true;
         self.launcher_update_message = "Buscando nova versão do launcher…".into();
-        std::thread::spawn(move || { let _ = tx.send(Notification::LauncherCatalog(distribution::check_offer())); });
+        let startup = self.startup_updates.waiting_launcher();
+        std::thread::spawn(move || {
+            let _ = tx.send(Notification::LauncherCatalog { startup, result: distribution::check_offer() });
+        });
     }
 
     fn uninstall_game(&mut self, tx: mpsc::Sender<Notification>) {
@@ -1703,7 +1720,7 @@ impl Model {
     }
 
     fn check_launcher_update(&mut self, tx: mpsc::Sender<Notification>) {
-        if self.prefs.offline || self.desktop_working || !self.launcher_update_supported
+        if self.prefs.offline || self.desktop_working
             || self.launcher_update_busy || self.launcher_update.is_some() {
             return;
         }
@@ -1711,6 +1728,10 @@ impl Model {
             self.check_launcher_catalog(tx);
             return;
         };
+        if !self.launcher_update_supported || !offer.can_prepare_in_app() {
+            open_browser(offer.release_url(), false, tx);
+            return;
+        }
         self.launcher_update_busy = true;
         self.launcher_update_message = format!("Baixando o launcher {}…", offer.version);
         let folder = self.folder.clone();
@@ -2043,12 +2064,14 @@ impl Model {
                 self.maintenance_status = "Não consegui confirmar em qual release o save mudou.".into();
             }
             Notification::ExitDiagnosis(..) | Notification::ObservationDone(..) => {}
-            Notification::LauncherCatalog(result) => {
+            Notification::LauncherCatalog { startup, result } => {
                 self.launcher_update_busy = false;
+                self.startup_updates.launcher(result.as_ref().ok().and_then(|offer| offer
+                    .as_ref().map(|update| update.version.clone())));
                 self.launcher_update_message = match result {
                     Ok(Some(offer)) => {
                         let label = format!("Launcher {} disponível.", offer.version);
-                        if self.launcher_available.as_ref().map(|v| &v.version) != Some(&offer.version) {
+                        if !startup && self.launcher_available.as_ref().map(|v| &v.version) != Some(&offer.version) {
                             self.toast(label.clone(), false);
                         }
                         self.launcher_available = Some(offer);
@@ -2378,6 +2401,12 @@ impl Model {
                     self.message = d.detail(Platform::Windows);
                 }
                 self.release_diagnostic = diagnostic;
+                let game_offer = self.remote.as_ref().filter(|candidate| self.active.as_ref()
+                    .is_some_and(|installed| !reliability::is_republished(installed, candidate))
+                    && self.newer() && !self.paused_offer() && self.blocked_newer.is_none()
+                    && self.release_diagnostic.is_none())
+                    .map(|candidate| candidate.asset_id);
+                self.startup_updates.game(game_offer);
             }
             Notification::Prepared(result) => match result {
                 Ok(prepared) => {
@@ -2625,6 +2654,7 @@ impl Model {
     }
 
     fn tick(&mut self, tx: &mpsc::Sender<Notification>) -> bool {
+        if self.startup_updates.settle(Instant::now()) { return true; }
         let seconds = remaining_wait(self.rate_limited_until, Instant::now());
         if self.cooldown_seconds != seconds {
             self.cooldown_seconds = seconds;
@@ -2796,7 +2826,8 @@ impl Model {
             && self
                 .remote
                 .as_ref()
-                .is_some_and(|r| Some(r.asset_id) != self.auto_declined)
+                .is_some_and(|r| Some(r.asset_id) != self.auto_declined
+                    && !self.startup_updates.holds_game(r.asset_id))
         {
             self.start_install(tx.clone());
             return self.busy == Busy::Downloading || game_closed;
@@ -2985,6 +3016,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                     Ok(()) => {
                         m.prefs = next;
                         if m.prefs.offline {
+                            m.startup_updates.dismiss();
                             // Descarta a busca anterior mesmo se o modo online voltar antes da resposta.
                             m.device_download_generation = m.device_download_generation.wrapping_add(1);
                             m.device_download_busy = false;
@@ -3069,6 +3101,33 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
             if m.launcher_available.is_some() { m.check_launcher_update(tx.clone()); }
             else { m.check_launcher_catalog(tx.clone()); }
             if let Some(ui) = weak.upgrade() { m.paint(&ui); }
+        });
+    }
+    {
+        let state = Rc::clone(state);
+        let weak = ui.as_weak();
+        let tx = tx.clone();
+        ui.on_startup_update_action(move |action| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if !ui.get_startup_update_open() { return; }
+            let action = action.as_str();
+            let mut m = state.borrow_mut();
+            let (game, launcher) = m.startup_updates.ready().unwrap_or_default();
+            if action == "game" && (!ui.get_startup_game_action_enabled()
+                || m.busy != Busy::Idle || !m.newer()
+                || m.remote.as_ref().map(|r| r.asset_id) != game || game.is_none()) { return; }
+            if action == "launcher" && (m.prefs.offline || m.desktop_working
+                || m.launcher_update_busy || m.launcher_update.is_some()
+                || m.launcher_available.as_ref().map(|offer| offer.version.as_str()) != launcher
+                || launcher.is_none()) { return; }
+            if !matches!(action, "game" | "launcher" | "later") { return; }
+            if game.is_some() { m.auto_declined = game; }
+            m.startup_updates.dismiss();
+            if action == "launcher" { m.check_launcher_update(tx.clone()); }
+            m.paint(&ui);
+            // Use the same package confirmation, profile and space checks as the normal button.
+            drop(m);
+            if action == "game" { ui.invoke_primary(); }
         });
     }
     {
@@ -3705,6 +3764,10 @@ fn action_focus_key(label: &str) -> &'static str {
         "Jogar" | "Atualizar" | "Instalar" | "Reparar" | "Retomar" | "Opções de beta" => "play",
         "Jogar instalada" => "play-installed",
         "Pausar download" | "Cancelar download" | "Recuperar instalação" | "Ver release" | "Buscar update" | "Configurar conexão" | "Instalar Wine" | "Guia do Proton" => "status",
+        "Última atualização" => "home-news",
+        "Entrar com convite" => "home-room",
+        "Ver amigos e convites" => "home-friends",
+        "Estúdio" => "home-studio",
         "Trocar cidade" => "play-city",
         "Interface completa" => "mode-exit",
         "Downloads" => "mode-updates",
@@ -3801,6 +3864,9 @@ fn action_focus_key(label: &str) -> &'static str {
         "Auto-update do launcher" => "settings-launcher-auto",
         "Buscar update do launcher" | "Reiniciar launcher" => "settings-launcher-update",
         "Instalação no menu" => "settings-launcher-desktop",
+        "Atualizar jogo na abertura" => "startup-game",
+        "Atualizar launcher na abertura" => "startup-launcher",
+        "Lembrar depois" => "startup-later",
         "Voltar ao jogo" => "runtime-back",
         "Documentação Wine/Proton" => "runtime-docs",
         "Alternar downloads em segundo plano" => "settings-background",
@@ -3824,6 +3890,16 @@ fn open_launcher_settings(ui: &Launcher) {
 
 fn page_actions(ui: &Launcher) -> Vec<UiAction> {
     let mut a: Vec<UiAction> = Vec::new();
+    if ui.get_startup_update_open() {
+        a.push(("Lembrar depois", |w| w.invoke_startup_update_action("later".into())));
+        if ui.get_startup_game_action_enabled() {
+            a.push(("Atualizar jogo na abertura", |w| w.invoke_startup_update_action("game".into())));
+        }
+        if !ui.get_startup_launcher_update().is_empty() {
+            a.push(("Atualizar launcher na abertura", |w| w.invoke_startup_update_action("launcher".into())));
+        }
+        return a;
+    }
     if ui.get_install_open() {
         a.push(("Cancelar instalação nova", |w| w.set_install_open(false)));
         a.push(("Alternar atalho", |w| w.set_install_shortcut(!w.get_install_shortcut())));
@@ -3936,6 +4012,16 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             a.push(("Miniplayer", |w| w.invoke_set_mode(1)));
             a.push(("Modo sofá", |w| w.invoke_set_mode(2)));
             a.push(("Trocar cidade", |w| w.set_city((w.get_city() + 1) % 3)));
+            a.push(("Última atualização", |w| w.set_page(1)));
+            a.push(("Entrar com convite", |w| {
+                if w.get_has_pending_room() && w.get_pending_room_ready() && w.get_room_link_input().is_empty() {
+                    w.invoke_enter_room_link();
+                } else {
+                    w.set_page(2);
+                }
+            }));
+            a.push(("Ver amigos e convites", |w| w.set_page(2)));
+            a.push(("Estúdio", Launcher::invoke_open_studio));
         }
         1 => a.push(("Abrir releases", Launcher::invoke_releases)),
         2 => {
@@ -4189,7 +4275,7 @@ struct PadUi {
     tab: i32,
     mode: i32,
     group: i32,
-    popup: (bool, bool, bool, bool, bool),
+    popup: (bool, bool, bool, bool, bool, bool),
     virtual_sequence: i32,
     showed_controller_tip: bool,
     focus: Option<&'static str>,
@@ -4199,7 +4285,7 @@ impl PadUi {
     fn switch_context(&mut self, ui: &Launcher) {
         let popup = (
             ui.get_manage_open(), ui.get_manage_confirm(), ui.get_install_open(),
-            ui.get_pc_check_open(), ui.get_runtime_guide_open(),
+            ui.get_pc_check_open(), ui.get_runtime_guide_open(), ui.get_startup_update_open(),
         );
         let group = if ui.get_page() == 4 { ui.get_settings_group() } else { 0 };
         if self.tab != ui.get_page() || self.mode != ui.get_launcher_mode()
@@ -4258,12 +4344,14 @@ fn navigate(ui: &Launcher, nav: &mut PadUi, actions: impl IntoIterator<Item = Pa
             nav.focus = page_actions(ui).first().map(|a| a.0);
         }
         match ev {
-            PadAction::PreviousTab | PadAction::NextTab if ui.get_launcher_mode() == 0 && !ui.get_manage_open() && !ui.get_install_open() => {
+            PadAction::PreviousTab | PadAction::NextTab if ui.get_launcher_mode() == 0 && !ui.get_manage_open()
+                && !ui.get_install_open() && !ui.get_startup_update_open() => {
                 let current = (0..7).find(|i| ui.invoke_ordered_page(*i) == ui.get_page()).unwrap_or(0);
                 let step = if ev == PadAction::NextTab { 1 } else { -1 };
                 ui.set_page(ui.invoke_ordered_page((current + step).rem_euclid(7)));
             }
             PadAction::PreviousTab | PadAction::NextTab => {}
+            PadAction::Back if ui.get_startup_update_open() => ui.invoke_startup_update_action("later".into()),
             PadAction::Back if ui.get_install_open() => ui.set_install_open(false),
             PadAction::Back if ui.get_manage_open() => ui.invoke_close_manage(),
             PadAction::Back if ui.get_launcher_mode() != 0 => ui.invoke_set_mode(0),
@@ -4314,7 +4402,8 @@ fn update_controller_hint(
     confirm_glyph: &'static str, back_glyph: &'static str, bumper_glyph: &'static str,
 ) {
     nav.switch_context(ui);
-    let hint = if connected || ui.get_launcher_mode() == 2 || ui.get_manage_open() || ui.get_install_open() {
+    let hint = if connected || ui.get_launcher_mode() == 2 || ui.get_manage_open() || ui.get_install_open()
+        || ui.get_startup_update_open() {
         let flags = [
             ui.get_invite_test_pending(),
             ui.get_action_enabled(),
@@ -4632,6 +4721,7 @@ fn main() -> Result<()> {
         launcher_update: None,
         launcher_available: None,
         launcher_update_busy: false,
+        startup_updates: startup_updates::StartupUpdates::new(!prefs.offline),
         launcher_update_supported,
         launcher_update_message: if let Some(error) = previous_update_error {
             format!("A atualização anterior falhou: {error}")
@@ -4764,7 +4854,7 @@ fn main() -> Result<()> {
         }
         state.check_launcher_catalog(tx.clone());
         // The game catalog already checks as soon as interrupted-transfer recovery finishes.
-        // Startup never downloads a launcher installer; existing game auto-install opt-in remains separate.
+        // The startup prompt only presents verified catalog offers. It does not start downloads.
         state.paint(&ui);
     }
     let state_timer = Rc::clone(&state);

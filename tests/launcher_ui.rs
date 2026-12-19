@@ -30,6 +30,15 @@ fn click(ui: &Launcher, x: f32, y: f32) {
     slint::platform::update_timers_and_animations();
 }
 
+fn activate_focused(ui: &Launcher, id: &str) {
+    ui.set_pad_focus(id.into());
+    slint::platform::update_timers_and_animations();
+    ui.window().dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+    ui.set_pad_focus("".into());
+    slint::platform::update_timers_and_animations();
+}
+
 fn render(window: &MinimalSoftwareWindow, width: usize, height: usize, name: &str) {
     let mut pixels = vec![Rgb8Pixel::default(); width * height];
     assert!(window.draw_if_needed(|renderer| {
@@ -99,7 +108,7 @@ fn native_views_render_and_route_actions() {
         let ui = weak.unwrap();
         ui.set_pc_check_summary("GPU/driver: Intel (i915). Disco: 4 GiB livres.".into());
     });
-    click(&ui, 942.0, 633.0);
+    activate_focused(&ui, "pc-open");
     assert!(ui.get_pc_check_open());
     assert_eq!(
         probes.get(),
@@ -137,7 +146,7 @@ fn native_views_render_and_route_actions() {
     std::thread::sleep(std::time::Duration::from_millis(250));
     slint::platform::update_timers_and_animations();
     render(&window, 1120, 740, "00-abertura");
-    click(&ui, 138.0, 528.0);
+    click(&ui, 138.0, 709.0);
     assert_eq!(
         launched.get(),
         1,
@@ -160,14 +169,14 @@ fn native_views_render_and_route_actions() {
     ui.set_reduce_motion(true);
     slint::platform::update_timers_and_animations();
 
-    click(&ui, 138.0, 528.0);
+    click(&ui, 138.0, 709.0);
     assert_eq!(launched.get(), 1);
     ui.set_action_enabled(false);
-    click(&ui, 138.0, 528.0);
+    click(&ui, 138.0, 709.0);
     assert_eq!(launched.get(), 1, "cannot activate disabled install action");
     ui.set_can_play_installed(true);
     ui.set_action_text("Atualizar".into());
-    click(&ui, 502.0, 528.0);
+    click(&ui, 304.0, 709.0);
     assert_eq!(
         launched.get(),
         3,
@@ -184,15 +193,26 @@ fn native_views_render_and_route_actions() {
     ui.set_launcher_update_status("Nenhuma atualização nova do launcher.".into());
     render(&window, 1120, 740, "06-inicio-jogar");
 
-    click(&ui, 403.0, 619.0);
+    ui.set_city(0);
+    ui.set_pad_focus("play-city".into());
+    slint::platform::update_timers_and_animations();
+    ui.set_pad_focus("".into());
+    let next_city = || {
+        for key in [slint::platform::Key::Tab.into(), slint::SharedString::from(" ")] {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: key });
+            slint::platform::update_timers_and_animations();
+        }
+    };
+    next_city();
     assert_eq!(ui.get_city(), 1);
     render(&window, 1120, 740, "02-calado");
-    click(&ui, 633.0, 619.0);
+    next_city();
     assert_eq!(ui.get_city(), 2);
     render(&window, 1120, 740, "03-antutu");
     for page in 1..=5 {
         // The top bar retains every page, including those reordered by pins.
-        click(&ui, 99.0 + 118.0 * page as f32, 31.0);
+        click(&ui, 245.0 + 118.0 * page as f32, 31.0);
         assert_eq!(ui.get_page(), page);
         render(&window, 1120, 740, &format!("04-aba-{page}"));
         if page == 3 {
@@ -217,7 +237,7 @@ fn native_views_render_and_route_actions() {
     ui.on_releases(move || opened.set(opened.get() + 100));
     ui.set_has_release_link(true);
     ui.set_release_diagnostic("Beta encontrada, mas nenhum pacote foi reconhecido.".into());
-    click(&ui, 688.0, 331.0);
+    activate_focused(&ui, "status");
     assert_eq!(
         launched.get(),
         113,
@@ -227,7 +247,7 @@ fn native_views_render_and_route_actions() {
     let guide = guide_count.clone();
     ui.on_runtime_docs(move || guide.set(guide.get() + 1));
     ui.set_runtime_help("Instalar Wine".into());
-    click(&ui, 688.0, 331.0);
+    activate_focused(&ui, "status");
     assert!(
         ui.get_runtime_guide_open(),
         "Wine guidance opens inside the home tab"
@@ -249,7 +269,7 @@ fn native_views_render_and_route_actions() {
     assert!(!ui.get_runtime_guide_open());
     ui.set_runtime_proton(true);
     ui.set_runtime_help("Guia do Proton".into());
-    click(&ui, 688.0, 331.0);
+    activate_focused(&ui, "status");
     assert!(ui.get_runtime_guide_open());
     assert_eq!(guide_count.get(), 1);
     window.set_size(PhysicalSize::new(590, 520));
@@ -264,7 +284,7 @@ fn native_views_render_and_route_actions() {
     );
     click(&ui, 74.0, 31.0);
     window.set_size(PhysicalSize::new(784, 630));
-    click(&ui, 688.0, 331.0);
+    activate_focused(&ui, "status");
     assert!(ui.get_runtime_guide_open());
     let cancel_count = Rc::new(Cell::new(0));
     let cancel = cancel_count.clone();
@@ -277,11 +297,11 @@ fn native_views_render_and_route_actions() {
         "transfers restore the home panel"
     );
     ui.set_can_cancel_transfer(true);
-    click(&ui, 688.0, 331.0);
+    activate_focused(&ui, "status");
     assert_eq!(cancel_count.get(), 1);
     ui.set_can_cancel_transfer(false);
     ui.set_committing_transfer(true);
-    click(&ui, 688.0, 331.0);
+    activate_focused(&ui, "status");
     assert_eq!(cancel_count.get(), 1, "commit cannot be cancelled");
     ui.set_committing_transfer(false);
     ui.set_progress(0.62);
@@ -302,7 +322,7 @@ fn native_views_render_and_route_actions() {
         2,
         "downloads take priority over runtime help"
     );
-    click(&ui, 688.0, 331.0);
+    activate_focused(&ui, "status");
     assert!(ui.get_runtime_guide_open());
     ui.set_runtime_help("".into());
     slint::platform::update_timers_and_animations();
@@ -312,7 +332,7 @@ fn native_views_render_and_route_actions() {
     );
     ui.set_recovery_message("Falha ao iniciar o jogo.".into());
     ui.set_can_rollback(true);
-    click(&ui, 688.0, 331.0);
+    activate_focused(&ui, "status");
     assert_eq!(
         ui.get_page(),
         3,
@@ -344,7 +364,7 @@ fn native_views_render_and_route_actions() {
     ui.window()
         .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
     window.set_size(PhysicalSize::new(1120, 740));
-    click(&ui, 807.0, 31.0);
+    click(&ui, 953.0, 31.0);
     assert_eq!(ui.get_page(), 6);
     render(&window, 1120, 740, "10-ferramentas");
 
@@ -355,7 +375,7 @@ fn native_views_render_and_route_actions() {
         .map(|index| ui.invoke_ordered_page(index))
         .collect::<Vec<_>>();
     assert_eq!(order, vec![3, 6, 2, 0, 1, 4, 5]);
-    click(&ui, 217.0, 31.0);
+    click(&ui, 363.0, 31.0);
     assert_eq!(
         ui.get_page(),
         6,
@@ -374,7 +394,7 @@ fn native_views_render_and_route_actions() {
     let modes = Rc::new(Cell::new(0));
     let callback = modes.clone();
     ui.on_mode_changed(move || callback.set(callback.get() + 1));
-    click(&ui, 95.0, 719.0);
+    activate_focused(&ui, "mode-mini");
     assert_eq!(ui.get_launcher_mode(), 1);
     assert_eq!(modes.get(), 1);
     window.set_size(PhysicalSize::new(420, 290));
@@ -388,7 +408,7 @@ fn native_views_render_and_route_actions() {
     ui.set_status_text("Jogo instalado.".into());
     ui.set_launcher_update_status("Nenhuma atualização nova do launcher.".into());
     ui.set_manage_installed(true);
-    click(&ui, 215.0, 719.0);
+    activate_focused(&ui, "mode-couch");
     assert_eq!(ui.get_launcher_mode(), 2);
     render(&window, 1120, 740, "13-modo-sofa");
     let before = launched.get();
@@ -632,6 +652,19 @@ fn exercise_santa_luz(
     at_size(1120, 670, "27-santa-luz-padrao");
     at_size(1366, 768, "27-santa-luz-1366");
     at_size(590, 520, "28-santa-luz-minimo");
+    let before = launched.get();
+    click(ui, 91.0, 492.0);
+    assert_eq!(launched.get(), before + 1, "desktop dock launches at minimum size");
+    activate_focused(ui, "home-news");
+    assert_eq!(ui.get_page(), 1, "home news opens real release notes");
+    ui.set_page(0);
+    activate_focused(ui, "home-room");
+    assert_eq!(ui.get_page(), 2, "home room opens the existing invitation flow");
+    ui.set_page(0);
+    activate_focused(ui, "home-friends");
+    assert_eq!(ui.get_page(), 2, "home friends opens the existing social screen");
+    ui.set_page(0);
+
     ui.set_theme_contrast(true);
     at_size(1366, 768, "28-santa-luz-contraste");
     ui.set_theme_contrast(false);
@@ -641,7 +674,7 @@ fn exercise_santa_luz(
     ui.set_status_text("Modo offline. A versão instalada continua disponível.".into());
     at_size(590, 520, "29-offline");
     let n = launched.get();
-    click(ui, 467.0, 287.0);
+    activate_focused(ui, "status");
     assert_eq!(
         launched.get(),
         n,
@@ -1087,4 +1120,49 @@ fn invalid_invite_dialog_renders_without_an_active_library() {
     dialog.invoke_dismiss();
     assert!(dismissed.get());
     dialog.hide().unwrap();
+}
+
+#[test]
+fn redesigned_home_has_a_persistent_dark_launch_dock() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+    let ui = Launcher::new().unwrap();
+    ui.set_reduce_motion(true);
+    ui.set_has_game(true);
+    ui.set_version_text("v0.5.6".into());
+    ui.set_status_text("Jogo instalado.".into());
+    ui.set_action_enabled(true);
+    ui.set_action_text("Jogar".into());
+    let calls = Rc::new(Cell::new(0_u32));
+    let hits = calls.clone();
+    ui.on_primary(move || hits.set(hits.get() + 1));
+    ui.show().unwrap();
+    for (width, height, name) in [(1120, 670, "launcher-escuro"), (590, 520, "launcher-compacto")] {
+        window.set_size(PhysicalSize::new(width, height));
+        ui.window().request_redraw();
+        render(&window, width as usize, height as usize, name);
+        ui.window().request_redraw();
+        let mut pixels = vec![Rgb8Pixel::default(); width as usize * height as usize];
+        assert!(window.draw_if_needed(|renderer| { renderer.render(&mut pixels, width as usize); }));
+        let light_pixels = pixels.iter().filter(|p| p.r > 128 || p.g > 128 || p.b > 128).count();
+        assert!(light_pixels < pixels.len() / 15, "desktop is dark and contains no bright image or panel");
+        let before = calls.get();
+        click(&ui, 90.0, height as f32 - 27.0);
+        assert_eq!(calls.get(), before + 1, "the launch button is reachable at either size");
+    }
+    let original = calls.get();
+    activate_focused(&ui, "pc-open");
+    assert!(ui.get_pc_check_open());
+    activate_focused(&ui, "pc-back");
+    assert!(!ui.get_pc_check_open());
+    activate_focused(&ui, "manage");
+    assert!(ui.get_manage_open());
+    ui.set_manage_open(false);
+    activate_focused(&ui, "home-news");
+    assert_eq!(ui.get_page(), 1);
+    ui.set_page(0);
+    activate_focused(&ui, "home-room");
+    assert_eq!(ui.get_page(), 2);
+    assert_eq!(calls.get(), original, "home shortcuts never launch the game");
+    ui.hide().unwrap();
 }

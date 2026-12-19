@@ -1,11 +1,11 @@
 # Costa Livre 2 Launcher
 
-Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher não precisa de navegador embutido, WebView2 ou Unity para iniciar. A interface nativa usa arte conceitual ilustrativa de Santa Luz, Calado e Antutu City, incorporada ao executável; as imagens não são capturas do jogo.
+Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher não precisa de navegador embutido, WebView2 ou Unity para iniciar. A tela inicial tem um painel escuro sem imagens, atalhos de instalação e diagnóstico, amigos e um botão de ação fixo no rodapé. Miniplayer, Modo sofá e Estúdio oferecem os recursos de arte; as capas incorporadas são ilustrativas, não capturas do jogo.
 
 ## O que já faz
 
 - Abas **Jogo**, **Notícias**, **Amigos**, **Versões**, **Opções**, **Suporte** e **Ferramentas**.
-- Consulta o jogo e o launcher ao abrir, exceto no modo offline. Enquanto a janela está aberta, o catálogo do jogo é revisto periodicamente. O botão **Buscar atualização** faz uma consulta manual.
+- Consulta o jogo e o launcher em segundo plano ao abrir, exceto no modo offline. Quando há versões mais novas disponíveis, o aviso inicial distingue **Jogo** de **Launcher**. Fechar o aviso mantém disponíveis as ações de atualização já existentes. Enquanto a janela está aberta, o catálogo do jogo é revisto periodicamente. O botão **Buscar atualização** faz uma consulta manual.
 - Instala, atualiza e abre o mesmo ZIP Windows do jogo nos dois sistemas. No Linux, o launcher continua nativo e abre o jogo via Proton (com `umu-run`) ou Wine. Atualização automática é opcional; a primeira instalação sempre exige clicar em **Instalar**. Uma versão mais antiga só entra por ação explícita de voltar.
 - Quando só há uma beta compatível, **Opções de beta** abre a seção certa. Você escolhe se quer ativar o canal. O launcher não aceita betas nem inicia a primeira instalação sozinho.
 - Ao baixar uma instalação ou atualização do jogo, use **Pausar**. **Retomar** reabre a confirmação com o espaço necessário e o tamanho já guardado em cache. A pausa da mesma versão e do mesmo arquivo sobrevive a uma nova consulta e à reabertura do launcher, mesmo com atualização automática. Uma release diferente segue a preferência do canal. O servidor ainda pode exigir reinício do download. Em verificação, extração, importação ou reparo a ação continua sendo **Cancelar** até o início da aplicação.
@@ -30,7 +30,7 @@ A verificação distingue RAM total da memória disponível no momento. A recome
 
 ## Temas, controle, alertas e suporte
 
-- Em **Opções → Visual**, escolha o fundo **Santa Luz**, **Calado** ou **Antutu City**. O launcher salva a escolha.
+- Em **Configurações → Visual**, escolha a capa do Miniplayer e do Modo sofá, entre **Santa Luz**, **Calado** ou **Antutu City**. O launcher salva a escolha.
 - Controle: **LB/RB** trocam de aba; **↑/↓** escolhem uma ação; **←/→** rolam painéis; **A** confirma; **B** volta. Em **Opções**, confirme a aba destacada para percorrer suas seis seções. Em diálogos, use também Tab, Shift+Tab, Enter e Esc. As dicas aparecem na barra inferior. Teclado e mouse continuam disponíveis; o launcher ignora o controle enquanto está fora de foco.
 - Em **Opções → Convites**, ative **Avisar quando um amigo enviar um convite** se quiser pop-ups. O launcher só recebe convites reais quando o jogo e o launcher estão abertos e conectados a Amigos. O contador interno continua funcionando se as notificações do sistema estiverem desabilitadas. A primeira sincronização é usada como referência, não como convite novo.
 - **Suporte → Reportar bug** gera um rascunho editável com a versão do launcher, versão do jogo, sistema e última etapa com erro. O modelo não inclui logs, caminhos, nomes de usuário, áudio, chaves nem tokens. Você pode copiar, salvar localmente e, se tiver acesso ao repositório, abrir o formulário do GitHub e postar manualmente. O launcher não envia o texto.
@@ -260,7 +260,7 @@ O botão de instalação mantém o lugar enquanto baixa, verifica e instala. A c
 
 ## Estúdio do launcher
 
-Na aba **Jogo**, abra **Estúdio** no canto superior direito da capa. Clique em
+Na aba **Início**, abra **Estúdio** na fileira de atalhos abaixo das informações de instalação. Clique em
 **Salvar ajustes** antes de fechar. As opções ficam em `studio.json` na biblioteca.
 O overlay, a coleta de métricas, o fundo animado, a atualização diferencial e a
 deduplicação começam desativados. Tudo roda no PC, sem modificar o projeto Unity.

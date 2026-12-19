@@ -1,7 +1,8 @@
 export { Studio, Tile } from "studio.slint";
 import { AboutSlint, Palette, TextEdit, LineEdit } from "std-widgets.slint";
 import { Maintenance } from "maintenance.slint";
-import { Colors, Tag, Name, Note, Panel, Chapter, Rule, Badge, Marque, Wordmark, Action, PadCheck, Nav, Etapas, Backdrop, Heading, Postcard, PageScroll } from "coast.slint";
+import { StartupUpdatePanel } from "startup_updates.slint";
+import { Colors, Tag, Name, Note, Panel, Chapter, Rule, Badge, Marque, Wordmark, Action, PadCheck, Nav, Etapas, Backdrop, Heading, PageScroll } from "coast.slint";
 
 export struct SocialCard { id: string, label: string, detail: string, withdraw: bool }
 export struct FriendRow { label: string, detail: string, online: bool, target: string }
@@ -209,6 +210,15 @@ export component Launcher inherits Window {
     in property <bool> launcher-can-apply;
     in property <bool> launcher-update-ready;
     in property <bool> launcher-update-available;
+    in property <string> startup-game-update;
+    in property <string> startup-launcher-update;
+    in property <bool> startup-launcher-in-app;
+    in property <bool> startup-game-action-enabled;
+    out property <bool> startup-update-open: (root.startup-game-update != "" || root.startup-launcher-update != "")
+        && !root.install-open && !root.manage-open && !root.splash-visible && !root.offline;
+    callback startup-update-action(string);
+    changed startup-update-open => { Colors.modal-open = root.startup-update-open || root.install-open || root.manage-open; }
+
     in property <string> manage-location;
     in property <bool> manage-installed;
     in property <string> pad-confirm-glyph: "↵";
@@ -242,7 +252,7 @@ export component Launcher inherits Window {
     callback reset-folder();
     in property <string> install-verb: "Instalar";
     callback install-confirmed();
-    changed install-open => { Colors.modal-open = root.install-open || root.manage-open; }
+    changed install-open => { Colors.modal-open = root.install-open || root.manage-open || root.startup-update-open; }
     out property <string> phase-title: root.inspecting ? "Verificando arquivos" :
         root.importing && root.transfer-stage == 1 ? "Lendo pacote local" :
         root.transfer-stage == 1 ? "1 de 3 · Baixando" :
@@ -266,7 +276,7 @@ export component Launcher inherits Window {
         else { root.manage-open = false; }
     }
     changed manage-open => {
-        Colors.modal-open = root.manage-open || root.install-open;
+        Colors.modal-open = root.manage-open || root.install-open || root.startup-update-open;
         if !root.manage-open { root.manage-confirm = false; }
     }
     changed manage-allowed => { if !root.manage-allowed { root.manage-confirm = false; } }
@@ -389,7 +399,7 @@ export component Launcher inherits Window {
     }
 
     private property <[string]> tabs: ["Jogar", "Notícias", "Amigos", "Atualizações", "Configurações", "Reportar bug", "Ferramentas"];
-    private property <[string]> bar-labels: ["Jogo", "Notícias", "Amigos", "Versões", "Opções", "Suporte", "Ferramentas"];
+    private property <[string]> bar-labels: ["Início", "Novidades", "Amigos", "Versões", "Configurações", "Suporte", "Ferramentas"];
     private property <[image]> nav-icons: [
         @image-url("../assets/coast-play.svg"), @image-url("../assets/coast-news.svg"),
         @image-url("../assets/coast-friends.svg"), @image-url("../assets/coast-update.svg"),
@@ -408,8 +418,7 @@ export component Launcher inherits Window {
     private property <length> content-x: root.compact ? 15px : clamp(root.width * 0.03, 24px, 68px);
     private property <length> content-top: root.short ? 60px : 76px;
     private property <length> bottom-space: root.short ? 51px : 62px;
-    private property <length> tab-width: min(118px, (root.width - 2 * root.content-x - (root.width >= 1020px ? 133px : 0px)) / root.tabs.length);
-    private property <length> update-width: clamp((root.width - 2 * root.content-x) * 0.285, 213px, 365px);
+    private property <length> tab-width: min(118px, (root.width - 2 * root.content-x - (root.width >= 1020px ? 148px : 0px)) / root.tabs.length);
     private property <length> gap: root.compact || root.short ? 11px : 18px;
     private property <length> header-h: root.short ? 70px : 97px;
     private property <length> pad: root.compact ? 14px : 22px;
@@ -434,202 +443,180 @@ export component Launcher inherits Window {
 
     // Seven permanent destinations. Pinned tabs still come first.
     if root.launcher-mode == 0: Rectangle {
-        x: root.content-x; y: (root.content-top - 43px) / 2;
-        width: parent.width - 2 * self.x; height: 43px;
-        accessible-role: tab-list; accessible-label: "Abas do launcher";
-        for _entry[idx] in root.tabs: Nav {
-            private property <int> target: root.ordered-page(idx);
-            x: idx * root.tab-width; y: 0px; width: root.tab-width - 2px;
-            label: root.bar-labels[target]; icon: root.nav-icons[target]; index: idx; count: root.tabs.length;
-            selected: root.page == target; pinned: idx < root.pin-count; activated => { root.page = target; }
+        x: 0px; y: 0px; width: parent.width; height: root.content-top - 9px;
+        background: Colors.dock;
+        Rule { width: 100%; y: parent.height - 1px; }
+        if root.width >= 1020px: Name {
+            x: root.content-x; width: 145px; height: 100%;
+            text: "Costa Livre 2"; font-size: 17px; vertical-alignment: center;
         }
         Rectangle {
-            x: (root.nav-position(clamp(root.page, 0, root.tabs.length - 1)) + 0.35) * root.tab-width;
-            y: 40px; width: 0.3 * root.tab-width; height: 2px; border-radius: 1px; background: Colors.accent;
-            animate x { duration: Colors.animate-ui ? 210ms : 0ms; easing: ease-in-out; }
-        }
-        if root.width >= 1020px: Rectangle {
-            x: parent.width - 119px; y: 0px; width: 119px; height: 42px;
-            Marque { x: 0px; y: 3px; width: 38px; height: 36px; }
-            Tag { x: 46px; y: 5px; width: 73px; text: "COSTA"; letter-spacing: 2.2px; color: Colors.text; }
-            Tag { x: 46px; y: 21px; width: 73px; text: "LIVRE 2"; letter-spacing: 1.7px; }
+            x: root.content-x + (root.width >= 1020px ? 148px : 0px);
+            y: (parent.height - 43px) / 2;
+            width: parent.width - self.x - root.content-x; height: 43px;
+            accessible-role: tab-list; accessible-label: "Abas do launcher";
+            for _entry[idx] in root.tabs: Nav {
+                private property <int> target: root.ordered-page(idx);
+                x: idx * root.tab-width; y: 0px; width: root.tab-width - 2px;
+                label: root.bar-labels[target]; icon: root.nav-icons[target]; graphical: false;
+                index: idx; count: root.tabs.length;
+                selected: root.page == target; pinned: idx < root.pin-count; activated => { root.page = target; }
+            }
+            Rectangle {
+                x: (root.nav-position(clamp(root.page, 0, root.tabs.length - 1)) + 0.35) * root.tab-width;
+                y: 40px; width: 0.3 * root.tab-width; height: 2px; border-radius: 1px; background: Colors.accent;
+                animate x { duration: Colors.animate-ui ? 210ms : 0ms; easing: ease-in-out; }
+            }
         }
     }
-
 
     if root.launcher-mode == 0 && root.page == 0: Rectangle {
         x: root.content-x; y: root.content-top; width: parent.width - 2 * self.x;
         height: parent.height - root.content-top - root.bottom-space;
 
-        if !root.pc-check-open && !root.runtime-guide-open: Rectangle {
-            x: 0px; y: 0px; width: parent.width - root.update-width - root.gap; height: 100%;
-            private property <length> edge: root.compact ? 17px : clamp(self.width * 0.05, 24px, 54px);
-            private property <length> strip: root.short || self.width < 594px ? 39px : 58px;
-            private property <bool> stack: root.alternate-play && self.width < 410px;
-            border-radius: 16px; clip: true;
-            Backdrop { city: root.art-city; width: 100%; height: 100%; revealing: root.revealing; }
-            if root.live-enabled && Colors.animate-ui: Image { source: root.live-cover; width: 100%; height: 100%; image-fit: cover; }
-            Rectangle {
-                x: 0px; y: parent.height * 0.27; width: 100%; height: parent.height - self.y;
-                background: @linear-gradient(0deg, #06141d 3%, #071722e3 40%, #07172200 100%);
-            }
-            Action {
-                x: parent.width - parent.edge - self.width; y: parent.edge;
-                width: 100px; height: 32px; size: 13px; label: "Estúdio";
-                activated => { root.open-studio(); }
-            }
-            // This chip names the artwork, never an inferred game/server status.
-            Rectangle {
-                x: parent.edge; y: parent.edge; height: 33px;
-                width: min(parent.width - 2 * parent.edge - 107px, 219px);
-                border-radius: 8px; background: #061720ee;
-                Image { source: @image-url("../assets/costa-livre-2.png"); width: 23px; height: 23px;
-                    x: 6px; y: 5px; image-fit: contain; }
-                Text { x: 36px; y: 0px; width: parent.width - self.x - 6px; height: 100%;
-                    text: root.city-label; color: Colors.text; font-size: 12px; font-weight: 650;
-                    vertical-alignment: center; overflow: elide; }
-            }
-            title-art := Wordmark {
-                x: parent.edge - 3px; y: cta.y - self.height - (root.short ? 36px : 47px)
-                    + (root.revealing && Colors.animate-ui ? 9px : 0px);
-                width: min(parent.width - 2 * parent.edge, parent.height * 0.75, clamp(parent.width * 0.53, 255px, 520px));
-                height: self.width * 0.4375;
-                opacity: root.revealing && Colors.animate-ui ? 0.3 : 1;
-                animate opacity, y { duration: !Colors.animate-ui || root.revealing ? 0ms : 360ms; easing: ease-out; }
-            }
-            Tag {
-                x: parent.edge; y: cta.y - 25px; width: parent.width - 2 * parent.edge;
-                text: root.installed-here ? "NA SUA BIBLIOTECA  /  " + root.version-text :
-                    root.offline ? "BIBLIOTECA OFFLINE" : "JOGO PRINCIPAL  /  " + root.platform-label;
-                color: Colors.text;
-            }
-            cta := Action {
-                x: parent.edge; y: places.y - self.height - (parent.stack ? 56px : root.short ? 22px : 35px);
-                width: parent.stack ? parent.width - 2 * parent.edge :
-                    min(parent.width - 2 * parent.edge, root.alternate-play ? (parent.width - 2 * parent.edge) * 0.52
-                    : (root.action-enabled ? 224px : 305px));
-                height: root.short ? 49px : 59px;
-                pad-focused: root.pad-focus == "play"; label: root.action-text;
-                available: root.action-enabled; prominent: true; primary: true;
-                size: root.action-enabled ? (root.compact ? 19px : 22px) : (self.width < 244px ? 13px : 16px);
-                icon: !root.action-enabled ? @image-url("../assets/coast-update.svg") :
-                    root.action-text == "Jogar" ? @image-url("../assets/coast-play.svg") : @image-url("../assets/coast-update.svg");
-                activated => { root.primary(); }
-            }
-            if root.alternate-play: Action {
-                x: parent.stack ? parent.edge : cta.x + cta.width + 10px;
-                y: parent.stack ? cta.y + cta.height + 7px : cta.y;
-                width: min(210px, parent.width - self.x - parent.edge);
-                height: parent.stack ? 36px : cta.height;
-                label: "Jogar instalada"; pad-focused: root.pad-focus == "play-installed";
-                activated => { root.play-installed(); }
-            }
-            places := HorizontalLayout {
-                x: parent.edge; y: parent.height - self.height - (root.short ? 18px : 27px);
-                width: parent.width - 2 * self.x; height: parent.strip; spacing: root.compact ? 5px : 9px;
-                for place[idx] in root.cities: Postcard {
-                    horizontal-stretch: 1; height: 100%; index: idx; city: place; district: root.districts[idx];
-                    selected: root.city == idx; pad-focused: root.pad-focus == "play-city" && root.city == idx;
-                    picked => { root.city = idx; }
+        if !root.pc-check-open && !root.runtime-guide-open: home := Rectangle {
+            width: 100%; height: 100%;
+            private property <length> social-w: clamp(self.width * 0.29, 187px, 420px);
+            private property <length> main-w: self.width - self.social-w - root.gap;
+            private property <length> edge: root.compact ? 12px : 21px;
+            home-scroll := PageScroll {
+                x: 0px; y: 0px; width: home.main-w; height: home.height - 9px;
+                scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
+                VerticalLayout {
+                    padding-top: root.short ? 1px : 11px; padding-right: 13px;
+                    spacing: root.short ? 6px : 10px; alignment: start;
+                    Name { text: "Costa Livre 2"; font-size: root.compact ? 29px : 39px; }
+                    Tag {
+                        text: root.offline ? "MODO OFFLINE" : root.transferring ? root.phase-title + " · " + root.pct :
+                            root.installed-here && root.action-text == "Jogar" && root.action-enabled ? "PRONTO PARA JOGAR" :
+                            root.installed-here ? "NA SUA BIBLIOTECA" : "BIBLIOTECA";
+                        font-size: 12px;
+                    }
+                    Note {
+                        text: root.library-notice ? root.visible-toast : root.status-text;
+                        color: root.library-notice ? (root.toast-warning ? Colors.warning : Colors.accent) :
+                            root.warning && !root.transferring ? Colors.warning : Colors.muted;
+                        font-size: root.short ? 13px : 14px;
+                    }
+                    if root.transferring: Etapas { stage: root.transfer-stage; amount: root.progress; }
+                    if root.runtime-help != "" && !root.transferring: Note { text: root.runtime-hint; }
+                    Action {
+                        height: root.short ? 36px : 43px; label: "Meu PC roda?";
+                        icon: @image-url("../assets/coast-screen.svg"); leading: true; arrow: true;
+                        pad-focused: root.pad-focus == "pc-open"; reveal(y,h) => { home-scroll.reveal-row(y,h); }
+                        activated => { root.open-pc-check(); }
+                    }
+                    Action {
+                        height: root.short ? 36px : 43px; label: "Gerenciar instalação";
+                        icon: @image-url("../assets/coast-folder.svg"); leading: true; arrow: true;
+                        pad-focused: root.pad-focus == "manage"; reveal(y,h) => { home-scroll.reveal-row(y,h); }
+                        activated => { root.open-manage(); }
+                    }
+                    status-row := HorizontalLayout {
+                        height: root.short ? 36px : 41px; spacing: 7px;
+                        Action {
+                            horizontal-stretch: 1; size: root.compact ? 11px : 13px; inset: 5px;
+                            label: root.status-action; pad-focused: root.pad-focus == "status";
+                            active: root.warning; available: root.can-cancel-transfer || (!root.busy &&
+                                (root.refresh-wait == "" || root.offline || root.has-release-link || root.runtime-help != "" ||
+                                (root.recovery-message != "" && root.can-rollback)));
+                            reveal(y,h) => { home-scroll.reveal-row(status-row.y,h); }
+                            activated => {
+                                if root.can-cancel-transfer { root.cancel-transfer(); }
+                                else if root.runtime-help != "" { root.show-runtime-guide(); }
+                                else if root.recovery-message != "" && root.can-rollback { root.page = 3; }
+                                else if root.has-release-link { root.releases(); }
+                                else if root.offline { root.page = 6; }
+                                else { root.refresh(); }
+                            }
+                        }
+                        Action {
+                            horizontal-stretch: 1; size: root.compact ? 11px : 13px; inset: 5px;
+                            label: root.launch-diagnostic == "" ? "Atualizações" : "Diagnóstico";
+                            pad-focused: root.pad-focus == "launch-diagnosis" || root.pad-focus == "mode-updates";
+                            reveal(y,h) => { home-scroll.reveal-row(status-row.y,h); }
+                            activated => { root.page = root.launch-diagnostic == "" ? 3 : 6; }
+                        }
+                    }
+                    if root.launcher-update-available: Action {
+                        height: 36px; active: true; label: "Atualizar launcher"; pad-focused: root.pad-focus == "launcher-notice";
+                        reveal(y,h) => { home-scroll.reveal-row(y,h); }
+                        activated => { root.set-page-with-mode(4); root.settings-group = 0; }
+                    }
+                    Action {
+                        height: root.short ? 36px : 42px;
+                        label: "Última atualização"; icon: @image-url("../assets/coast-news.svg"); leading: true; arrow: true;
+                        pad-focused: root.pad-focus == "home-news"; reveal(y,h) => { home-scroll.reveal-row(y,h); }
+                        activated => { root.page = 1; }
+                    }
+                    if root.channel != "": Tag {
+                        text: root.channel + "  ·  " + (root.offline ? "Downloads pausados" : root.available-text);
+                        color: Colors.muted; font-size: 11px;
+                    }
+                    modes-row := HorizontalLayout {
+                        height: 34px; spacing: 7px;
+                        Action { label: "Miniplayer"; horizontal-stretch: 1; size: 11px; inset: 4px;
+                            pad-focused: root.pad-focus == "mode-mini"; reveal(y,h) => { home-scroll.reveal-row(modes-row.y,h); }
+                            activated => { root.set-mode(1); } }
+                        Action { label: "Modo sofá"; horizontal-stretch: 1; size: 11px; inset: 4px;
+                            pad-focused: root.pad-focus == "mode-couch"; reveal(y,h) => { home-scroll.reveal-row(modes-row.y,h); }
+                            activated => { root.set-mode(2); } }
+                        Action { label: "Estúdio"; horizontal-stretch: 1; size: 11px; inset: 4px;
+                            pad-focused: root.pad-focus == "home-studio"; reveal(y,h) => { home-scroll.reveal-row(modes-row.y,h); }
+                            activated => { root.open-studio(); } }
+                    }
+                    cities-row := HorizontalLayout {
+                        height: 32px; spacing: 7px;
+                        for place[idx] in root.cities: Action {
+                            horizontal-stretch: 1; label: place; choice: true; active: root.city == idx; size: 11px; inset: 4px;
+                            pad-focused: root.pad-focus == "play-city" && root.city == idx;
+                            reveal(y,h) => { home-scroll.reveal-row(cities-row.y,h); }
+                            activated => { root.city = idx; }
+                        }
+                    }
                 }
             }
-        }
-
-        // Do not mount the side panel on top of a compatibility test or guide.
-        if !root.pc-check-open && !root.runtime-guide-open: Panel {
-            x: parent.width - root.update-width; y: 0px;
-            width: root.update-width; height: parent.height;
-            private property <bool> dense: self.height < 512px;
-            private property <length> edge: self.width < 264px ? 12px : 20px;
-            private property <length> line: self.dense ? 36px : clamp(self.height * 0.077, 41px, 51px);
-            private property <length> step: self.line + (self.dense ? 5px : 8px);
-            private property <length> sub: self.width - 2 * self.edge;
-            Tag {
-                x: parent.edge; y: parent.dense ? 15px : 22px;
-                width: parent.sub - (root.channel == "" ? 0px : 68px);
-                text: root.transferring ? "ATIVIDADE ATUAL" : "INSTALAÇÃO";
-                letter-spacing: self.width < 135px ? 0px : 1px;
-            }
-            if root.channel != "": Badge {
-                x: parent.width - parent.edge - 63px; y: parent.dense ? 10px : 17px; width: 63px;
-                label: root.channel; ink: root.channel == "Estável" ? Colors.mint : Colors.sand;
-            }
-            version := Name {
-                x: parent.edge; y: parent.dense ? 42px : 61px; width: parent.sub;
-                text: root.transferring ? root.pct : root.installed-here ? "Na biblioteca" : "Não instalado";
-                font-size: parent.width < 260px ? 18px : 22px;
-            }
-            Text {
-                x: parent.edge; y: version.y + (parent.dense ? 28px : 37px);
-                width: parent.sub; height: min(95px, status-line.y - self.y - 7px);
-                wrap: word-wrap; overflow: elide; accessible-role: text; accessible-label: self.text;
-                text: root.library-notice ? root.visible-toast : root.status-text;
-                color: root.library-notice ? (root.toast-warning ? Colors.warning : Colors.accent) :
-                    root.warning && !root.transferring ? Colors.warning : Colors.muted;
-                font-size: parent.dense ? 13px : 14px;
-            }
-            status-line := Rectangle {
-                x: parent.edge; y: context-action.y - (parent.dense ? 32px : 48px);
-                width: parent.sub; height: parent.dense ? 29px : 44px;
-                if root.transferring: Etapas { x: 0px; y: 0px; width: parent.width; stage: root.transfer-stage; amount: root.progress; }
-                Tag { x: 0px; y: root.transferring ? 11px : 0px; width: parent.width;
-                    text: root.transfer-stage > 0 ? root.phase-title :
-                        root.runtime-help != "" ? root.runtime-hint :
-                        root.offline ? "Downloads pausados" : root.installed-here ? "Instalada: " + root.version-text : root.radar-size;
-                    color: root.transferring ? Colors.accent : Colors.text; letter-spacing: 0px; }
-                if !root.transferring && root.runtime-help == "" && !root.offline: Tag {
-                    x: 0px; y: 15px; width: parent.width; height: 14px;
-                    text: "No canal: " + root.available-text; color: Colors.muted; letter-spacing: 0px;
-                }
-            }
-            context-action := Action {
-                x: parent.edge; y: quicks.y - (parent.dense ? 50px : 75px);
-                width: parent.sub; height: parent.line;
-                label: root.status-action; pad-focused: root.pad-focus == "status";
-                active: root.warning; available: root.can-cancel-transfer || (!root.busy &&
-                    (root.refresh-wait == "" || root.offline || root.has-release-link || root.runtime-help != "" ||
-                    (root.recovery-message != "" && root.can-rollback)));
-                activated => {
-                    if root.can-cancel-transfer { root.cancel-transfer(); }
-                    else if root.runtime-help != "" { root.show-runtime-guide(); }
-                    else if root.recovery-message != "" && root.can-rollback { root.page = 3; }
-                    else if root.has-release-link { root.releases(); }
-                    else if root.offline { root.page = 6; }
-                    else { root.refresh(); }
-                }
-            }
-            quicks := Rectangle {
-                x: parent.edge; width: parent.sub;
-                height: (root.launcher-update-available ? 4 : 3) * parent.step + (parent.dense ? 23px : 39px);
-                y: parent.height - self.height - parent.edge + 5px;
-                private property <length> step: parent.step;
-                private property <length> first: parent.dense ? 23px : 39px;
-                private property <length> item-h: parent.line;
-                private property <length> size: self.width < 207px ? 12px : 14px;
-                private property <length> margin: self.width < 207px ? 9px : 12px;
-                Rule { width: 100%; y: parent.first / 2; }
-                Action {
-                    x: 0px; y: parent.first; width: 100%; height: parent.item-h;
-                    icon: @image-url("../assets/coast-update.svg"); leading: true; arrow: true; size: parent.size; inset: parent.margin;
-                    label: root.launch-diagnostic == "" ? "Atualizações" : "Diagnóstico";
-                    pad-focused: root.pad-focus == "launch-diagnosis" || root.pad-focus == "mode-updates";
-                    activated => { root.page = root.launch-diagnostic == "" ? 3 : 6; }
-                }
-                Action {
-                    x: 0px; y: parent.first + parent.step; width: 100%; height: parent.item-h;
-                    icon: @image-url("../assets/coast-folder.svg"); leading: true; arrow: true; size: parent.size; inset: parent.margin;
-                    label: root.manage-installed ? (root.compact ? "Gerenciar" : "Gerenciar instalação") : (root.compact ? "Biblioteca" : "Pasta da biblioteca");
-                    pad-focused: root.pad-focus == "manage"; activated => { root.open-manage(); }
-                }
-                Action {
-                    x: 0px; y: parent.first + 2 * parent.step; width: 100%; height: parent.item-h;
-                    icon: @image-url("../assets/coast-screen.svg"); leading: true; arrow: true; size: parent.size; inset: parent.margin;
-                    label: "Meu PC roda?"; pad-focused: root.pad-focus == "pc-open"; activated => { root.open-pc-check(); }
-                }
-                if root.launcher-update-available: Action {
-                    x: 0px; y: parent.first + 3 * parent.step; width: 100%; height: parent.item-h;
-                    label: "Atualizar launcher"; active: true; pad-focused: root.pad-focus == "launcher-notice";
-                    activated => { root.set-page-with-mode(4); root.settings-group = 0; }
+            Panel {
+                x: parent.main-w + root.gap; y: 0px; width: parent.social-w; height: parent.height - 9px;
+                background: Colors.surface.with-alpha(Colors.panel-opacity);
+                friend-scroll := PageScroll {
+                    x: home.edge; y: home.edge; width: parent.width - 2 * self.x; height: parent.height - 2 * self.y;
+                    VerticalLayout {
+                        spacing: root.short ? 8px : 12px; padding-right: 6px; alignment: start;
+                        Name { text: "Amigos"; font-size: root.compact ? 19px : 24px; }
+                        Note { text: root.social-profile; font-size: 13px; }
+                        Rule {}
+                        if root.invite-count != "": Note { text: root.invite-count; color: Colors.accent; }
+                        if root.pending-room-text != "": Note { text: root.pending-room-text; }
+                        Action {
+                            label: "Entrar com convite"; active: true; inset: 6px; size: root.compact ? 12px : 14px;
+                            pad-focused: root.pad-focus == "home-room"; reveal(y,h) => { friend-scroll.reveal-row(y,h); }
+                            activated => {
+                                if root.has-pending-room && root.pending-room-ready && root.room-link-input == "" { root.enter-room-link(); }
+                                else { root.page = 2; }
+                            }
+                        }
+                        Action {
+                            label: "Ver amigos e convites"; inset: 6px; size: root.compact ? 12px : 14px;
+                            pad-focused: root.pad-focus == "home-friends"; reveal(y,h) => { friend-scroll.reveal-row(y,h); }
+                            activated => { root.page = 2; }
+                        }
+                        if root.friends-rows.length > 0: Tag {
+                            text: "AMIGOS SINCRONIZADOS"; color: Colors.muted; letter-spacing: 0.3px;
+                        }
+                        for idx in min(root.friends-rows.length, 3): Rectangle {
+                            private property <FriendRow> friend: root.friends-rows[idx];
+                            height: 25px;
+                            Rectangle {
+                                x: 1px; y: 9px; width: 7px; height: 7px; border-radius: 4px;
+                                background: friend.online ? Colors.accent : Colors.border;
+                            }
+                            Note {
+                                x: 16px; width: parent.width - self.x; height: parent.height;
+                                text: friend.label; wrap: no-wrap; overflow: elide; vertical-alignment: center; font-size: 13px;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -637,7 +624,7 @@ export component Launcher inherits Window {
         if root.pc-check-open || root.runtime-guide-open: Rectangle {
             x: 0px; y: 0px; width: 100%; height: 100%;
             Heading {
-                x: 0px; y: 0px; width: 100%; height: root.header-h; city: root.art-city;
+                x: 0px; y: 0px; width: 100%; height: root.header-h; city: root.art-city; artwork: false;
                 label: root.pc-check-open ? "Meu PC roda?" : root.runtime-proton ? "Restaurar Proton" : "Instalar Wine";
                 subtitle: root.pc-check-open ? "Compatibilidade   /   " + root.platform-label + " x64" :
                     "Compatibilidade   /   Linux"; reserve: 125px;
@@ -724,11 +711,37 @@ export component Launcher inherits Window {
     }
 
 
+    if root.launcher-mode == 0 && root.page == 0 && !root.pc-check-open && !root.runtime-guide-open: Rectangle {
+        x: 0px; y: root.height - root.bottom-space; width: root.width; height: root.bottom-space;
+        background: Colors.dock;
+        Rule { width: 100%; y: 0px; }
+        dock-action := Action {
+            x: root.content-x; y: 6px; width: root.compact ? 174px : 221px; height: parent.height - 12px;
+            pad-focused: root.pad-focus == "play"; label: root.action-text;
+            available: root.action-enabled; prominent: true; primary: true; size: root.compact ? 14px : 19px;
+            icon: root.action-text == "Jogar" ? @image-url("../assets/coast-play.svg") : @image-url("../assets/coast-update.svg");
+            activated => { root.primary(); }
+        }
+        if root.alternate-play: Action {
+            x: dock-action.x + dock-action.width + 9px; y: dock-action.y;
+            width: root.compact ? 125px : 153px; height: dock-action.height; inset: 5px;
+            label: "Jogar instalada"; pad-focused: root.pad-focus == "play-installed";
+            activated => { root.play-installed(); }
+        }
+        Text {
+            x: dock-action.x + dock-action.width + (root.alternate-play ? (root.compact ? 147px : 175px) : 19px);
+            y: 0px; width: parent.width - self.x - root.content-x; height: parent.height;
+            text: root.installed-here ? "Versão instalada: " + root.version-text : root.version-text;
+            vertical-alignment: center; horizontal-alignment: right;
+            font-size: root.compact ? 12px : 14px; overflow: elide; color: Colors.muted;
+        }
+    }
+
     if root.launcher-mode == 0 && root.page != 0: Rectangle {
         x: root.content-x; y: root.content-top; width: parent.width - 2 * self.x;
         height: parent.height - root.content-top - root.bottom-space;
         Heading {
-            x: 0px; y: 0px; width: 100%; height: root.header-h; city: root.art-city;
+            x: 0px; y: 0px; width: 100%; height: root.header-h; city: root.art-city; artwork: false;
             revealing: root.revealing; label: root.tabs[root.page]; subtitle: root.subtitles[root.page];
         }
         Rectangle {
@@ -1172,7 +1185,7 @@ export component Launcher inherits Window {
                         Chapter { text: "DESEMPENHO"; }
                         PadCheck { pad-focused: root.pad-focus == "settings-motion"; reveal(y, h) => { visual.reveal-row(y, h); } text: "Reduzir animações do launcher"; checked <=> root.reduce-motion; toggled => { root.preferences-changed(); } }
                         PadCheck { pad-focused: root.pad-focus == "settings-launcher-light"; reveal(y, h) => { visual.reveal-row(y, h); }
-                            text: "Modo leve do launcher · capa estática"; checked <=> root.launcher-light; toggled => { root.preferences-changed(); } }
+                            text: "Modo leve do launcher"; checked <=> root.launcher-light; toggled => { root.preferences-changed(); } }
                         Note { text: "Reduz efeitos e verificações em segundo plano enquanto você joga."; }
                         Chapter { text: "ARTE DA CIDADE"; }
                         city-row := HorizontalLayout { spacing: 8px; height: 42px;
@@ -1181,7 +1194,7 @@ export component Launcher inherits Window {
                                 reveal(y, h) => { visual.reveal-row(city-row.y, h); } activated => { root.city = idx; } }
                         }
                         Chapter { text: "CAPAS OFICIAIS"; }
-                        Note { text: "Mude a capa sem alterar a cidade selecionada."; }
+                        Note { text: "Mude a capa do Miniplayer e do Modo sofá sem alterar a cidade."; }
                         cover-row := HorizontalLayout { spacing: 6px; height: 42px;
                             for title[idx] in ["Automática", "Santa Luz", "Calado", "Antutu"]: Action {
                                 horizontal-stretch: 1; label: title; active: root.cover-choice == idx; choice: true;
@@ -1351,6 +1364,9 @@ export component Launcher inherits Window {
         width: 100%; height: 100%; clip: true;
         private property <length> margin: clamp(self.width * 0.045, 16px, 30px);
         Backdrop { width: 100%; height: 100%; city: root.art-city; revealing: root.revealing; }
+        if root.live-enabled && Colors.animate-ui: Image {
+            source: root.live-cover; width: 100%; height: 100%; image-fit: cover;
+        }
         Rectangle { background: @linear-gradient(180deg, #07161e30 0%, #07161ebb 40%, #07161e 100%); }
         Wordmark {
             x: parent.margin - 2px; y: 13px; width: min(170px, parent.height * 0.39); height: self.width * 0.4375;
@@ -1766,19 +1782,28 @@ export component Launcher inherits Window {
         visible: self.opacity > 0;
         animate opacity { duration: root.splash-visible ? 60ms : 280ms; easing: ease-out; }
         Rectangle { width: 100%; height: 100%; background: #031824b0; }
-        Wordmark {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2 - (root.intro-stroke ? 20px : 11px);
-            width: clamp(parent.width * 0.37, 235px, 486px); height: self.width * 0.4375;
+        Name {
+            x: 0px; y: parent.height / 2 - 27px; width: 100%; height: 54px;
+            text: "Costa Livre 2"; font-size: root.compact ? 32px : 42px;
+            horizontal-alignment: center; vertical-alignment: center;
             opacity: root.intro-stroke ? 1 : 0.78;
-            animate y, opacity { duration: 250ms; easing: ease-out; }
+            animate opacity { duration: 250ms; easing: ease-out; }
         }
         Rectangle {
-            x: (parent.width - self.width) / 2; y: parent.height / 2 + clamp(parent.width * 0.081, 52px, 106px) + 8px;
+            x: (parent.width - self.width) / 2; y: parent.height / 2 + 38px;
             width: root.intro-stroke ? 139px : 22px; height: 3px;
             border-radius: 2px; background: Colors.accent;
             animate width { duration: 315ms; easing: ease-out; }
         }
+    }
+    if root.startup-update-open: StartupUpdatePanel {
+        width: 100%; height: 100%;
+        game: root.startup-game-update; launcher: root.startup-launcher-update;
+        launcher-in-app: root.startup-launcher-in-app;
+        game-action-enabled: root.startup-game-action-enabled;
+        pad-focus: root.pad-focus;
+        choose(action) => { root.startup-update-action(action); }
+        pad(command) => { root.pad-command(command); }
     }
 }
 

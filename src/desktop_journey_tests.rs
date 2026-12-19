@@ -46,7 +46,7 @@ pub(super) fn observe(
             model.launcher_update_busy = true;
         }
         events
-            .send(Notification::LauncherCatalog(Ok(None)))
+            .send(Notification::LauncherCatalog { startup: true, result: Ok(None) })
             .unwrap();
     }
 }
@@ -208,7 +208,7 @@ impl Desktop {
         assert!(ui.get_action_enabled() && !ui.get_download_running());
         assert_eq!(ui.get_page(), 0);
         assert_eq!(ui.get_action_text(), verb);
-        tap(ui, 138., 528.);
+        tap(ui, 138., 709.);
         assert!(ui.get_install_open() && !ui.get_download_running());
         wait(ui, "installation estimate", || ui.get_install_can_confirm());
         assert_eq!(ui.get_install_verb(), verb);
@@ -235,7 +235,7 @@ impl Desktop {
         );
         self.frame(ui, name);
         let started = Instant::now();
-        tap(ui, 942., 409.);
+        action(ui, "status");
         wait(ui, "pause acknowledged", || !ui.get_busy());
         let elapsed = started.elapsed();
         println!(
@@ -275,7 +275,7 @@ impl Desktop {
                 });
                 assert!(!ui.get_beta() && !ui.get_auto_update());
                 self.frame(ui, "01-clean");
-                tap(ui, 138., 528.);
+                tap(ui, 138., 709.);
                 assert_eq!((ui.get_page(), ui.get_settings_group()), (4, 0));
                 assert!(
                     !ui.get_beta(),
@@ -284,7 +284,7 @@ impl Desktop {
                 self.frame(ui, "02-opt-in");
                 action(ui, "settings-beta");
                 wait(ui, "selected beta", || ready("Instalar"));
-                tap(ui, 73., 35.);
+                tap(ui, 245., 31.);
                 self.frame(ui, "03-install");
                 self.confirm(ui, "Instalar", "04-confirm");
                 self.pause(ui, "05-transfer");
@@ -358,7 +358,7 @@ impl Desktop {
                         });
                         self.frame(ui, "09-no-wine");
                         // Empty isolated PATH is verified below. No PE can start.
-                        tap(ui, 138., 528.);
+                        tap(ui, 138., 709.);
                         wait(ui, "missing Wine diagnostic", || {
                             ui.get_launch_diagnostic().contains("Wine não encontrado")
                         });
@@ -368,7 +368,7 @@ impl Desktop {
                         wait(ui, "runtime switch", || {
                             ui.get_runtime_help() == "Guia do Proton"
                         });
-                        tap(ui, 73., 35.);
+                        tap(ui, 245., 31.);
                         assert!(
                             ui.get_launch_diagnostic().is_empty()
                                 && !ui.get_status_text().contains("Wine"),
@@ -377,7 +377,7 @@ impl Desktop {
                             ui.get_launch_diagnostic()
                         );
                         self.frame(ui, "10-no-proton");
-                        tap(ui, 138., 528.);
+                        tap(ui, 138., 709.);
                         wait(ui, "missing umu diagnostic", || {
                             ui.get_launch_diagnostic()
                                 .contains("umu-run não encontrado")

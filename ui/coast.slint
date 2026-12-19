@@ -11,14 +11,15 @@ export global Colors {
     out property <bool> animate-ui: !reduced-motion && !light-mode && !suspended;
     in-out property <bool> high-contrast: false;
     in-out property <float> panel-opacity: 1;
-    out property <color> background: high-contrast ? #020a0f : #07161e;
+    out property <color> background: high-contrast ? #020a0f : #0b121c;
     in-out property <color> custom-surface: transparent;
-    out property <color> surface: high-contrast ? #081720 : custom-surface != #00000000 ? custom-surface : #0d222d;
-    out property <color> inset: high-contrast ? #142d39 : #14313d;
-    out property <color> border: high-contrast ? #91abb2 : #254451;
-    out property <color> hover: high-contrast ? #204555 : #1c4350;
-    out property <color> text: high-contrast ? #ffffff : #f7f3e9;
-    out property <color> muted: high-contrast ? #e6f4fa : #adc2c9;
+    out property <color> surface: high-contrast ? #081720 : custom-surface != #00000000 ? custom-surface : #101925;
+    out property <color> inset: high-contrast ? #142d39 : #162231;
+    out property <color> border: high-contrast ? #91abb2 : #26374a;
+    out property <color> hover: high-contrast ? #204555 : #203449;
+    out property <color> text: high-contrast ? #ffffff : #f2f5fa;
+    out property <color> muted: high-contrast ? #e6f4fa : #a8b6c8;
+    out property <color> dock: high-contrast ? #081720 : #0e1722;
     out property <color> mint: #8cead0;
     out property <color> sand: #ffdea4;
     out property <color> sunset: #ffa573;
@@ -245,7 +246,8 @@ export component Nav inherits Rectangle {
     in property <int> count;
     in property <bool> pinned;
     callback activated;
-    private property <bool> show-icon: root.width >= 103px;
+    in property <bool> graphical: true;
+    private property <bool> show-icon: root.graphical && root.width >= 103px;
     height: 42px;
     border-radius: 9px;
     border-width: f.has-focus ? 2px : 0px;
@@ -335,8 +337,9 @@ export component Heading inherits Rectangle {
     in property <string> subtitle;
     in property <bool> revealing;
     in property <length> reserve: 0px;
-    border-radius: 14px; clip: true;
-    Backdrop { width: 100%; height: 100%; city: root.city; banner: true; revealing: root.revealing; }
+    in property <bool> artwork: true;
+    border-radius: 14px; clip: true; background: Colors.surface;
+    if root.artwork: Backdrop { width: 100%; height: 100%; city: root.city; banner: true; revealing: root.revealing; }
     Rectangle { x: 0px; y: 0px; width: 4px; height: 100%; background: Colors.accent; }
     Name {
         x: parent.width < 650px ? 17px : 24px; y: root.height < 86px ? 9px : 16px;

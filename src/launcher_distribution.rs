@@ -46,6 +46,13 @@ pub struct Update {
     size: u64,
     sha256: String,
     tag: String,
+    has_signed_sidecars: bool,
+}
+
+impl Update {
+    pub fn can_prepare_in_app(&self) -> bool { self.has_signed_sidecars }
+
+    pub fn release_url(&self) -> String { format!("{RELEASES}/tag/{}", self.tag) }
 }
 
 pub struct Prepared {
@@ -89,8 +96,17 @@ fn choose_update(
         if key <= installed || chosen.as_ref().is_some_and(|(best, _)| key < *best) {
             continue;
         }
+        let has_asset = |name: &str| release.assets.iter()
+            .any(|asset| asset.name == name && asset.state == "uploaded" && asset.size > 0);
+        let signed = [".manifest.json", ".manifest.sig"].iter()
+            .all(|suffix| has_asset(&format!("{filename}{suffix}")));
+        // A Linux tarball is an official manual installation route, not a binary
+        // the in-place updater can execute. Prefer the exact native asset.
+        let selected = if filename == "CostaLivre2-Launcher-Linux-x64" && !has_asset(filename) {
+            "CostaLivre2-Launcher-Linux-x64.tar.gz"
+        } else { filename };
         let mut assets = release.assets.into_iter()
-            .filter(|asset| asset.name == filename && asset.state == "uploaded");
+            .filter(|asset| asset.name == selected && asset.state == "uploaded");
         let Some(asset) = assets.next() else { continue };
         if assets.next().is_some() {
             rejected = Some("duas opções para a mesma versão do launcher");
@@ -106,8 +122,9 @@ fn choose_update(
         }
         ensure!(chosen.as_ref().is_none_or(|(best, _)| key != *best), "duas opções para a mesma versão do launcher");
         chosen = Some((key, Update {
-            version: number.to_owned(), url: format!("{RELEASES}/download/{}/{filename}", release.tag_name),
+            version: number.to_owned(), url: format!("{RELEASES}/download/{}/{selected}", release.tag_name),
             size: asset.size, sha256: sha256.to_owned(), tag: release.tag_name,
+            has_signed_sidecars: signed && selected == filename,
         }));
     }
     match chosen {
@@ -229,6 +246,7 @@ pub fn prepare(root: &Path, update: Update) -> Result<Prepared> {
         updates_supported(),
         "instale o launcher pelo Setup ou use o executável nativo num diretório pessoal gravável"
     );
+    ensure!(update.can_prepare_in_app(), "não há pacote de autoatualização assinado; abra a release oficial");
     let net = release::client()?;
     require_update_space(fs2::available_space(root)?, update.size, 0)?;
     check_signature(&net, &update)?;
@@ -563,7 +581,7 @@ mod readiness_tests {
             package.rewind().unwrap();
             let proof = Update {
                 version: "3.0.0".into(), tag: "v3.0.0".into(), url: "unused".into(),
-                size: next.len() as u64, sha256: hex::encode(Sha256::digest(&next)),
+                size: next.len() as u64, sha256: hex::encode(Sha256::digest(&next)), has_signed_sidecars: true,
             };
             Prepared { version: proof.version.clone(), package, proof }
         };
@@ -1015,6 +1033,32 @@ mod tests {
     }
 
     #[test]
+    fn startup_offer_needs_a_compatible_asset_and_separates_manual_from_signed_updates() {
+        let win = "CostaLivre2-Launcher-Setup-x64.exe";
+        let lin = "CostaLivre2-Launcher-Linux-x64";
+        let tar = "CostaLivre2-Launcher-Linux-x64.tar.gz";
+        let test_release = |name| fixture("v0.6.0", name, Some(format!("sha256:{}", "ab".repeat(32))));
+        let find = |release, expected| {
+            choose_update(vec![serde_json::from_value(release).unwrap()], "0.5.1", expected).unwrap()
+        };
+        assert!(find(test_release(win), lin).is_none());
+        assert!(find(test_release(tar), win).is_none());
+
+        let linux = find(test_release(tar), lin).unwrap();
+        assert_eq!(linux.version, "0.6.0");
+        assert_eq!(linux.release_url(), format!("{RELEASES}/tag/v0.6.0"));
+        assert!(!linux.can_prepare_in_app());
+
+        let mut windows = test_release(win);
+        let extras = windows["assets"].as_array_mut().unwrap();
+        extras.push(json!({"name": format!("{win}.manifest.json"), "state":"uploaded", "size": 256}));
+        extras.push(json!({"name": format!("{win}.manifest.sig"), "state":"uploaded", "size": 128}));
+        assert!(find(windows.clone(), win).unwrap().can_prepare_in_app());
+        windows["assets"][2]["state"] = json!("new");
+        assert!(!find(windows, win).unwrap().can_prepare_in_app());
+    }
+
+    #[test]
     fn incomplete_higher_version_does_not_hide_an_authentic_upgrade() {
         let good = fixture("v0.3.2", PACKAGE, Some(format!("sha256:{}", "ab".repeat(32))));
         let incomplete = fixture("v0.3.3", PACKAGE, None);
@@ -1038,7 +1082,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[42; 32]);
         let update = Update {
             version: "1.2.3".into(), tag: "v1.2.3".into(), url: "unused".into(),
-            size: 4096, sha256: "ab".repeat(32),
+            size: 4096, sha256: "ab".repeat(32), has_signed_sidecars: true,
         };
         let manifest = json!({"schema":MANIFEST_CONTEXT, "release":"v1.2.3", "filename":PACKAGE,
             "target":"test-x86_64", "bytes":4096, "sha256":update.sha256});
