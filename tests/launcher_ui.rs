@@ -117,6 +117,9 @@ fn native_views_render_and_route_actions() {
     );
     render(&window, 1120, 740, "26-meu-pc-roda");
     click(&ui, 380.0, 650.0);
+    assert_eq!(probes.get(), (1, 0), "the video test stays disabled until the PC check permits it");
+    ui.set_pc_test_available(true); // Equivalent to the model painting a completed, supported check.
+    click(&ui, 380.0, 650.0);
     assert_eq!(
         probes.get(),
         (1, 1),
@@ -1148,7 +1151,8 @@ fn redesigned_home_has_a_persistent_dark_launch_dock() {
         assert!(light_pixels < pixels.len() / 15, "desktop is dark and contains no bright image or panel");
         let before = calls.get();
         click(&ui, 90.0, height as f32 - 27.0);
-        assert_eq!(calls.get(), before + 1, "the launch button is reachable at either size");
+        assert_eq!(calls.get(), before + 1, "launch dock receives the pointer at {width}×{height}");
+        assert_eq!(ui.get_launcher_mode(), 0, "the old Miniplayer toolbar cannot intercept the dock");
     }
     let original = calls.get();
     activate_focused(&ui, "pc-open");

@@ -418,6 +418,9 @@ export component Launcher inherits Window {
     private property <length> content-x: root.compact ? 15px : clamp(root.width * 0.03, 24px, 68px);
     private property <length> content-top: root.short ? 60px : 76px;
     private property <length> bottom-space: root.short ? 51px : 62px;
+    // The full-width launch dock and legacy toolbar share the same screen space.
+    private property <bool> home-dock-open: root.launcher-mode == 0 && root.page == 0 &&
+        !root.pc-check-open && !root.runtime-guide-open;
     private property <length> tab-width: min(118px, (root.width - 2 * root.content-x - (root.width >= 1020px ? 148px : 0px)) / root.tabs.length);
     private property <length> gap: root.compact || root.short ? 11px : 18px;
     private property <length> header-h: root.short ? 70px : 97px;
@@ -691,7 +694,7 @@ export component Launcher inherits Window {
                     Action { label: root.pc-check-busy ? "Aguarde…" : "Verificar PC"; pad-focused: root.pad-focus == "pc-summary";
                         inset: 6px; available: !root.pc-check-busy; activated => { root.run-pc-check(false); } }
                     Action { label: "Testar vídeo"; pad-focused: root.pad-focus == "pc-video"; primary: true; inset: 6px;
-                        available: root.pc-test-available; activated => { root.run-pc-check(true); } }
+                        available: root.pc-test-available && !root.pc-check-busy; activated => { root.run-pc-check(true); } }
                     Action {
                         label: root.game-quality == 1 && !root.low-profile ? "Leve ativo" : "Usar perfil Leve";
                         pad-focused: root.pad-focus == "pc-low"; inset: 6px; active: root.game-quality == 1 && !root.low-profile;
@@ -711,7 +714,7 @@ export component Launcher inherits Window {
     }
 
 
-    if root.launcher-mode == 0 && root.page == 0 && !root.pc-check-open && !root.runtime-guide-open: Rectangle {
+    if root.home-dock-open: Rectangle {
         x: 0px; y: root.height - root.bottom-space; width: root.width; height: root.bottom-space;
         background: Colors.dock;
         Rule { width: 100%; y: 0px; }
@@ -731,7 +734,8 @@ export component Launcher inherits Window {
         Text {
             x: dock-action.x + dock-action.width + (root.alternate-play ? (root.compact ? 147px : 175px) : 19px);
             y: 0px; width: parent.width - self.x - root.content-x; height: parent.height;
-            text: root.installed-here ? "Versão instalada: " + root.version-text : root.version-text;
+            text: (root.installed-here ? "Versão instalada: " + root.version-text : root.version-text) +
+                (root.controller-hint == "" ? "" : "\n" + root.controller-hint);
             vertical-alignment: center; horizontal-alignment: right;
             font-size: root.compact ? 12px : 14px; overflow: elide; color: Colors.muted;
         }
@@ -1337,7 +1341,7 @@ export component Launcher inherits Window {
     }
 
 
-    if root.launcher-mode == 0: Rectangle {
+    if root.launcher-mode == 0 && !root.home-dock-open: Rectangle {
         x: root.content-x; y: parent.height - root.bottom-space;
         width: parent.width - 2 * self.x; height: root.bottom-space;
         Action {
