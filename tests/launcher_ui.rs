@@ -6,15 +6,26 @@ use slint::{ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    time::Duration,
 };
 
 slint::include_modules!();
 
-struct Offscreen(Rc<MinimalSoftwareWindow>);
+struct Offscreen(Rc<MinimalSoftwareWindow>, Option<Rc<Cell<Duration>>>);
 
 impl Platform for Offscreen {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         Ok(self.0.clone())
+    }
+
+    fn duration_since_start(&self) -> Duration {
+        self.1.as_ref().map_or_else(
+            || {
+                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                START.get_or_init(std::time::Instant::now).elapsed()
+            },
+            |clock| clock.get(),
+        )
     }
 }
 
@@ -39,12 +50,35 @@ fn activate_focused(ui: &Launcher, id: &str) {
     slint::platform::update_timers_and_animations();
 }
 
+// A software frame must contain visible contrast across appreciable areas.
+// One bright glyph/sample is not stable across Windows/Linux font rasterizers,
+// antialiasing, dark palettes, or an in-progress opacity animation.
+fn rendered_contrast(pixels: &[Rgb8Pixel]) -> (u8, u8) {
+    let mut levels = [0usize; 256];
+    for px in pixels {
+        let lightness = (54 * u16::from(px.r) + 183 * u16::from(px.g) + 19 * u16::from(px.b)) / 256;
+        levels[usize::from(lightness)] += 1;
+    }
+    let percentile = |rank: usize| {
+        let mut seen = 0;
+        levels.iter().enumerate().find_map(|(value, count)| {
+            seen += count;
+            (seen >= rank).then_some(value as u8)
+        }).unwrap_or_default()
+    };
+    let cutoff = (pixels.len() / 100).max(1);
+    (percentile(cutoff), percentile(pixels.len().saturating_sub(cutoff).saturating_add(1)))
+}
+
+const MIN_FRAME_CONTRAST: u8 = 32;
+
 fn render(window: &MinimalSoftwareWindow, width: usize, height: usize, name: &str) {
+    slint::platform::update_timers_and_animations();
     let mut pixels = vec![Rgb8Pixel::default(); width * height];
     assert!(window.draw_if_needed(|renderer| {
         renderer.render(&mut pixels, width);
-    }));
-    assert!(pixels.iter().any(|px| px.r > 190 && px.g > 180));
+    }), "{name} ({width}×{height}): no redraw requested");
+    let (low, high) = rendered_contrast(&pixels);
     if let Some(path) = std::env::var_os("CL2_UI_PREVIEW_DIR") {
         use std::io::Write;
         let path = std::path::PathBuf::from(path);
@@ -57,12 +91,31 @@ fn render(window: &MinimalSoftwareWindow, width: usize, height: usize, name: &st
         out.write_all(&rgb).unwrap();
         out.flush().unwrap();
     }
+    assert!(high.saturating_sub(low) >= MIN_FRAME_CONTRAST,
+        "{name} ({width}×{height}): blank or low-contrast frame, luminance p01={low} p99={high}");
+}
+
+#[test]
+fn software_frame_check_rejects_blank_or_single_glitch_but_accepts_dark_content() {
+    let shade = |value| Rgb8Pixel { r: value, g: value, b: value };
+    let mut frame = vec![shade(16); 1000];
+    assert_eq!(rendered_contrast(&frame), (16, 16));
+    frame[0] = shade(255); // A single bright artifact must not count as UI.
+    assert_eq!(rendered_contrast(&frame), (16, 16));
+    frame[..100].fill(shade(56)); // No near-white pixels, but distinctly visible UI.
+    let (low, high) = rendered_contrast(&frame);
+    assert!(high - low >= MIN_FRAME_CONTRAST);
 }
 
 #[test]
 fn native_views_render_and_route_actions() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(Offscreen(window.clone(), Some(clock.clone())))).unwrap();
+    let advance = |millis| {
+        clock.set(clock.get() + Duration::from_millis(millis));
+        slint::platform::update_timers_and_animations();
+    };
     let ui = Launcher::new().unwrap();
     window.set_size(PhysicalSize::new(1120, 740));
     ui.set_launcher_version(env!("CARGO_PKG_VERSION").into());
@@ -138,16 +191,13 @@ fn native_views_render_and_route_actions() {
     ui.set_page(2);
     slint::platform::update_timers_and_animations();
     render(&window, 1120, 740, "14-amigos-entrada");
-    std::thread::sleep(std::time::Duration::from_millis(35));
-    slint::platform::update_timers_and_animations();
-    std::thread::sleep(std::time::Duration::from_millis(380));
-    slint::platform::update_timers_and_animations();
+    advance(35);
+    advance(380);
     render(&window, 1120, 740, "15-amigos-estavel");
     ui.set_page(0);
     ui.set_splash_visible(true);
     slint::platform::update_timers_and_animations();
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    slint::platform::update_timers_and_animations();
+    advance(250);
     render(&window, 1120, 740, "00-abertura");
     click(&ui, 138.0, 709.0);
     assert_eq!(
@@ -1087,7 +1137,7 @@ fn exercise_recovery(window: &MinimalSoftwareWindow) {
 #[test]
 fn studio_pages_render_with_configurable_metrics() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+    slint::platform::set_platform(Box::new(Offscreen(window.clone(), None))).unwrap();
     let ui = Studio::new().unwrap();
     window.set_size(PhysicalSize::new(900, 600));
     ui.set_metrics([true; 9].into());
@@ -1110,7 +1160,7 @@ fn studio_pages_render_with_configurable_metrics() {
 #[test]
 fn invalid_invite_dialog_renders_without_an_active_library() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+    slint::platform::set_platform(Box::new(Offscreen(window.clone(), None))).unwrap();
     let dialog = InviteError::new().unwrap();
     dialog.set_detail("O convite expirou. Peça um link novo.".into());
     let dismissed = Rc::new(Cell::new(false));
@@ -1128,7 +1178,7 @@ fn invalid_invite_dialog_renders_without_an_active_library() {
 #[test]
 fn redesigned_home_has_a_persistent_dark_launch_dock() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+    slint::platform::set_platform(Box::new(Offscreen(window.clone(), None))).unwrap();
     let ui = Launcher::new().unwrap();
     ui.set_reduce_motion(true);
     ui.set_has_game(true);
@@ -1167,7 +1217,13 @@ fn redesigned_home_has_a_persistent_dark_launch_dock() {
     render(&window, 590, 520, "launcher-compacto-volta");
     activate_focused(&ui, "manage");
     assert!(ui.get_manage_open());
-    ui.set_manage_open(false);
+    ui.window().request_redraw();
+    render(&window, 590, 520, "launcher-compacto-gerencia");
+    activate_focused(&ui, "home-news");
+    assert_eq!(ui.get_page(), 0, "the modal still blocks background shortcuts");
+    let escape = slint::platform::Key::Escape.into();
+    ui.window().dispatch_event(WindowEvent::KeyPressed { text: escape });
+    assert!(!ui.get_manage_open(), "Escape closes the mounted modal");
     ui.window().request_redraw();
     render(&window, 590, 520, "launcher-compacto-gerencia-volta");
     activate_focused(&ui, "home-news");
@@ -1184,7 +1240,7 @@ fn redesigned_home_has_a_persistent_dark_launch_dock() {
 #[test]
 fn startup_modal_captures_escape_and_navigation_after_button_focus() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+    slint::platform::set_platform(Box::new(Offscreen(window.clone(), None))).unwrap();
     let ui = Launcher::new().unwrap();
     window.set_size(PhysicalSize::new(590, 520));
     ui.set_reduce_motion(true);
@@ -1220,7 +1276,7 @@ fn startup_modal_captures_escape_and_navigation_after_button_focus() {
 #[test]
 fn launcher_release_action_label_describes_what_pressing_it_does() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(Offscreen(window))).unwrap();
+    slint::platform::set_platform(Box::new(Offscreen(window, None))).unwrap();
     let ui = Launcher::new().unwrap();
     assert_eq!(ui.get_launcher_update_action_label(), "Buscar atualização do launcher");
     ui.set_launcher_update_available(true);

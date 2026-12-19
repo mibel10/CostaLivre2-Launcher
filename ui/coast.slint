@@ -112,14 +112,16 @@ export component Action inherits Rectangle {
         : root.primary ? #062329 : root.active ? Colors.accent : Colors.text;
     callback activated;
     callback reveal(length, length);
+    private property <bool> can-follow-pad: root.pad-focused && root.interactive;
     function follow-pad() {
-        if root.pad-focused && root.interactive {
-            keyboard.focus();
+        if root.can-follow-pad {
+            // Unclip the target before Slint evaluates its keyboard focus.
             root.reveal(root.y, root.height);
+            keyboard.focus();
         }
     }
     init => { root.follow-pad(); }
-    changed pad-focused => { root.follow-pad(); }
+    changed can-follow-pad => { root.follow-pad(); }
     private property <bool> keyboard-focused: keyboard.has-focus;
     changed keyboard-focused => {
         if root.keyboard-focused && !root.pad-focused { root.reveal(root.y, root.height); }
@@ -147,7 +149,7 @@ export component Action inherits Rectangle {
         x: 0px; width: 0px;
         enabled: root.interactive;
         key-pressed(event) => {
-            if event.text == " " || event.text == Key.Return { root.activated(); return accept; }
+            if root.interactive && (event.text == " " || event.text == Key.Return) { root.activated(); return accept; }
             return reject;
         }
     }
@@ -189,14 +191,16 @@ export component PadCheck inherits Rectangle {
     callback reveal(length, length);
     private property <bool> enabled: root.available && (!Colors.modal-open || root.modal);
     function toggle() { if root.enabled { root.checked = !root.checked; root.toggled(); } }
+    private property <bool> can-follow-pad: root.pad-focused && root.enabled;
     function follow-pad() {
-        if root.pad-focused && root.enabled {
-            keyboard.focus();
+        if root.can-follow-pad {
+            // Unclip the target before Slint evaluates its keyboard focus.
             root.reveal(root.y, root.height);
+            keyboard.focus();
         }
     }
     init => { root.follow-pad(); }
-    changed pad-focused => { root.follow-pad(); }
+    changed can-follow-pad => { root.follow-pad(); }
     private property <bool> keyboard-focused: keyboard.has-focus;
     changed keyboard-focused => {
         if root.keyboard-focused && !root.pad-focused { root.reveal(root.y, root.height); }
@@ -216,7 +220,7 @@ export component PadCheck inherits Rectangle {
     keyboard := FocusScope {
         x: 0px; width: 0px; enabled: root.enabled;
         key-pressed(event) => {
-            if event.text == " " || event.text == Key.Return { root.toggle(); return accept; }
+            if root.enabled && (event.text == " " || event.text == Key.Return) { root.toggle(); return accept; }
             return reject;
         }
     }
