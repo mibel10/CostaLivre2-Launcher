@@ -15,7 +15,7 @@ Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher n�
 
 ## Baixar para Android ou Xbox pelo PC
 
-Em **Versões → Outros aparelhos**, **Baixar APK Android** abre o APK oficial estável no navegador, ou abre a página da prévia se não houver pacote estável. Transfira o arquivo ao aparelho Android e abra para instalar. **Abrir pacote Xbox** abre a release com APPX do jogo, dando preferência a uma versão estável; baixe o pacote e use o Xbox Device Portal no console em Dev Mode. Caso a release disponibilize dependências, mantenha-as da mesma versão. Não é instalação automática, não altera o jogo do PC e não garante que Android/Xbox tenham a mesma versão do PC. Artefatos temporários do GitHub Actions não entram no catálogo. Os botões não consultam a rede no modo offline.
+Em **Versões → Outros aparelhos**, **Baixar APK Android** abre o APK oficial estável no navegador, ou abre a página da prévia se não houver pacote estável. Transfira o arquivo ao aparelho Android e abra para instalar. **Abrir pacote Xbox** abre a release com APPX do jogo, dando preferência a uma versão estável; baixe o pacote e use o Xbox Device Portal no console em Dev Mode. Caso a release disponibilize dependências, mantenha-as da mesma versão. Não é instalação automática, não altera o jogo do PC e não garante que Android/Xbox tenham a mesma versão do PC. Artefatos temporários do GitHub Actions não entram no catálogo. Os botões não consultam a rede no modo offline. Se a consulta automática falhar, **Ver versões oficiais** abre o catálogo no navegador. Ativar o modo offline descarta consultas ainda em andamento e não abre uma aba atrasada.
 
 ## Meu PC roda?
 

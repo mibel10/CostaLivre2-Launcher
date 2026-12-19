@@ -976,6 +976,15 @@ fn exercise_santa_luz(
     at_size(1366, 768, "45-download");
     ui.set_page(3);
     at_size(1366, 768, "46-central");
+    ui.set_device_download_busy(true);
+    ui.set_device_download_status("Buscando o pacote oficial de Android…".into());
+    at_size(590, 520, "46a-download-outro-aparelho");
+    ui.set_device_download_busy(false);
+    ui.set_device_download_status("Android: consulta indisponível. Use Ver versões oficiais.".into());
+    ui.set_pad_focus("device-catalog".into());
+    at_size(1024, 600, "46a-catalogo-outro-aparelho");
+    ui.set_pad_focus("".into());
+    ui.set_device_download_status("".into());
     ui.set_importing(true);
     ui.set_status_text("Verificando pacote de transferência…".into());
     ui.set_progress(0.0);

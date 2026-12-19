@@ -595,6 +595,17 @@ pub struct DeviceDownload {
     pub prerelease: bool,
 }
 
+impl DeviceDownload {
+    pub fn browser_message(&self, device: OtherDevice) -> String {
+        let action = match (device, self.prerelease) {
+            (_, true) => "Página da prévia aberta; escolha o pacote na release",
+            (OtherDevice::Xbox, false) => "Página aberta; baixe o APPX e as dependências da mesma release",
+            (OtherDevice::Android, false) => "Link entregue ao navegador; confira o download por lá",
+        };
+        format!("{} · {} · {}. {action}.", device.label(), self.tag, self.filename)
+    }
+}
+
 pub fn other_device_download(client: &Client, device: OtherDevice) -> Result<DeviceDownload> {
     pick_device_download(&public_releases(client)?, device)
         .with_context(|| format!("Nenhum pacote de {} encontrado no catálogo oficial.", device.label()))
@@ -1069,6 +1080,9 @@ Descrição geral: novo HUD e um passeio por Santa Luz.
         let preview = pick_device_download(&catalog[..3], OtherDevice::Android).unwrap();
         assert!(preview.prerelease);
         assert!(preview.url.path().ends_with("/releases/tag/v3-beta"));
+        assert!(preview.browser_message(OtherDevice::Android).contains("Página da prévia"));
+        assert!(xbox.browser_message(OtherDevice::Xbox).contains("dependências da mesma release"));
+        assert!(android.browser_message(OtherDevice::Android).contains("confira o download"));
     }
 
     #[test]

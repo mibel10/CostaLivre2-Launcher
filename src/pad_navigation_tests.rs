@@ -155,7 +155,24 @@ fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
             .any(|&(name, _)| name == "Buscar atualização")
     );
 
+    assert!(!page_actions(&ui).iter().any(|a| action_focus_key(a.0).starts_with("device-")));
     ui.set_offline(false);
+    let catalog = Rc::new(Cell::new(0));
+    let observed = catalog.clone();
+    ui.on_open_device_catalog(move || observed.set(observed.get() + 1));
+    select(&ui, &mut nav, "device-android");
+    let ready_key = nav.hint_key;
+    ui.set_device_download_busy(true);
+    sync(&ui, &mut nav);
+    assert_ne!(ui.get_pad_focus(), "device-android");
+    assert_ne!(nav.hint_key, ready_key);
+    assert!(!page_actions(&ui).iter().any(|a| action_focus_key(a.0).starts_with("device-")));
+    ui.set_device_download_busy(false);
+    select(&ui, &mut nav, "device-catalog");
+    press(&ui, &mut nav, Confirm);
+    assert_eq!(catalog.get(), 1);
+    select(&ui, &mut nav, "device-xbox");
+
     ui.set_page(2);
     ui.set_social_sync_enabled(true);
     assert!(!page_actions(&ui).iter().any(|(name, _)| *name == "Aplicar presença"));

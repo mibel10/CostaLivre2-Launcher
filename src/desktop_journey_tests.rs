@@ -40,11 +40,50 @@ pub(super) fn observe(
         UI.with(|slot| assert!(slot.set(ui.as_weak()).is_ok()));
         // No live update check in this fixture. Complete the startup request
         // via the normal notification queue before the first UI action.
-        model.borrow_mut().launcher_update_busy = true;
+        {
+            let mut model = model.borrow_mut();
+            assert_old_device_searches_are_ignored(&mut model, events);
+            model.launcher_update_busy = true;
+        }
         events
             .send(Notification::LauncherCatalog(Ok(None)))
             .unwrap();
     }
+}
+
+fn assert_old_device_searches_are_ignored(model: &mut Model, events: &mpsc::Sender<Notification>) {
+    let now = model.device_download_generation;
+    let old = now.wrapping_sub(1);
+    let offline = model.prefs.offline;
+    model.device_download_busy = true;
+    model.device_download_status = "Consulta atual".into();
+    for (generation, is_offline) in [(old, false), (now, true)] {
+        model.prefs.offline = is_offline;
+        model.handle(Notification::DeviceDownloadResolved(
+            generation,
+            release::OtherDevice::Android,
+            Err(anyhow::anyhow!("resultado que não pertence à consulta ativa")),
+        ), events);
+        assert!(model.device_download_busy);
+        assert_eq!(model.device_download_status, "Consulta atual");
+    }
+    model.prefs.offline = false;
+    model.handle(Notification::DeviceDownloadResolved(
+        now, release::OtherDevice::Xbox, Err(anyhow::anyhow!("sem conexão")),
+    ), events);
+    assert!(!model.device_download_busy);
+    assert!(model.device_download_status.contains("Ver versões oficiais"));
+    let next = model.begin_device_request("Catálogo".into()).unwrap();
+    assert_ne!(next, now);
+    assert!(model.begin_device_request("Não deve iniciar outra consulta".into()).is_none());
+    model.handle(Notification::DeviceCatalogOpened(now, Ok(())), events);
+    assert_eq!(model.device_download_status, "Catálogo");
+    assert!(model.device_download_busy);
+    model.handle(Notification::DeviceCatalogOpened(next, Ok(())), events);
+    assert!(model.device_download_status.contains("Catálogo oficial"));
+    assert!(!model.device_download_busy);
+    model.device_download_status.clear();
+    model.prefs.offline = offline;
 }
 
 pub(super) fn catalog(beta: bool) -> Option<Notification> {

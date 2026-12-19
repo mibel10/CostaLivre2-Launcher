@@ -228,6 +228,7 @@ struct Model {
     next_progress_paint: Instant,
     release_diagnostic: Option<ReleaseDiagnostic>,
     device_download_busy: bool,
+    device_download_generation: u64,
     device_download_status: String,
     blocked_newer: Option<String>,
     auto_declined: Option<u64>,
@@ -334,7 +335,9 @@ enum Notification {
     Restored(Result<(Installed, Option<PathBuf>)>),
     Friends(u64, Result<costa_livre_launcher::social::Snapshot>),
     BrowserOpened { report: bool, result: Result<()> },
-    DeviceDownloadOpened(release::OtherDevice, Result<release::DeviceDownload>),
+    DeviceDownloadResolved(u64, release::OtherDevice, Result<release::DeviceDownload>),
+    DeviceDownloadOpened(u64, release::OtherDevice, release::DeviceDownload, Result<()>),
+    DeviceCatalogOpened(u64, Result<()>),
     LauncherUpdate(Result<distribution::Prepared>),
     LauncherCatalog(Result<Option<distribution::Update>>),
     OpenInstall(Result<()>),
@@ -1722,6 +1725,19 @@ impl Model {
             && self.launcher_update.is_some()
     }
 
+    fn device_request_current(&self, generation: u64) -> bool {
+        self.device_download_busy && generation == self.device_download_generation
+            && !self.prefs.offline && !self.close_pending
+    }
+
+    fn begin_device_request(&mut self, status: String) -> Option<u64> {
+        if self.prefs.offline || self.device_download_busy || self.close_pending { return None; }
+        self.device_download_generation = self.device_download_generation.wrapping_add(1);
+        self.device_download_busy = true;
+        self.device_download_status = status;
+        Some(self.device_download_generation)
+    }
+
     fn handle(&mut self, event: Notification, tx: &mpsc::Sender<Notification>) {
         match event {
             Notification::DesktopDone(result) => {
@@ -2094,12 +2110,42 @@ impl Model {
 
                 };
             }
-            Notification::DeviceDownloadOpened(device, result) => {
+            Notification::DeviceDownloadResolved(generation, device, result) => {
+                if !self.device_request_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(download) => {
+                        self.device_download_status = format!("Abrindo {} no navegador…", device.label());
+                        let tx = tx.clone();
+                        std::thread::spawn(move || {
+                            let result = open_browser_link(download.url.as_str());
+                            let _ = tx.send(Notification::DeviceDownloadOpened(generation, device, download, result));
+                        });
+                    }
+                    Err(error) => {
+                        self.device_download_busy = false;
+                        self.device_download_status = format!("{}: {error:#} Use Ver versões oficiais para conferir.", device.label());
+                    }
+                }
+            }
+            Notification::DeviceDownloadOpened(generation, device, download, result) => {
+                if !self.device_request_current(generation) {
+                    return;
+                }
                 self.device_download_busy = false;
                 self.device_download_status = match result {
-                    Ok(download) => format!("{} · {}{} · {}. Navegador aberto.", device.label(), download.tag,
-                        if download.prerelease { " (prévia)" } else { "" }, download.filename),
-                    Err(error) => format!("{}: {error:#}", device.label()),
+                    Ok(()) => download.browser_message(device),
+                    Err(error) => format!("Encontrei {} ({}), mas não consegui abrir o navegador: {error:#}. Use Ver versões oficiais.",
+                        download.filename, download.tag),
+                };
+            }
+            Notification::DeviceCatalogOpened(generation, result) => {
+                if !self.device_request_current(generation) { return; }
+                self.device_download_busy = false;
+                self.device_download_status = match result {
+                    Ok(()) => "Catálogo oficial enviado ao navegador.".into(),
+                    Err(error) => format!("Não consegui abrir o navegador: {error:#}. Endereço: https://github.com/{}/releases", release::REPO),
                 };
             }
             Notification::BrowserOpened { report, result } => match (report, result) {
@@ -2939,6 +2985,10 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                     Ok(()) => {
                         m.prefs = next;
                         if m.prefs.offline {
+                            // Descarta a busca anterior mesmo se o modo online voltar antes da resposta.
+                            m.device_download_generation = m.device_download_generation.wrapping_add(1);
+                            m.device_download_busy = false;
+                            m.device_download_status.clear();
                             m.advance_social_session();
                             m.friends_status = "Modo offline. A lista só sincroniza quando voltar online.".into();
                             m.remote = None;
@@ -3578,19 +3628,30 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let weak = ui.as_weak();
         ui.on_open_device_download(move |xbox| {
             let mut model = model.borrow_mut();
-            if model.prefs.offline || model.device_download_busy || model.close_pending { return; }
             let device = if xbox { release::OtherDevice::Xbox } else { release::OtherDevice::Android };
-            model.device_download_busy = true;
-            model.device_download_status = format!("Buscando o pacote oficial de {}…", device.label());
+            let Some(generation) = model.begin_device_request(
+                format!("Buscando o pacote oficial de {}…", device.label()),
+            ) else { return };
             if let Some(ui) = weak.upgrade() { model.paint(&ui); }
             let events = tx.clone();
             std::thread::spawn(move || {
-                let result = (|| {
-                    let download = release::other_device_download(&release::client()?, device)?;
-                    open_browser_link(download.url.as_str()).context("não consegui abrir o navegador")?;
-                    Ok(download)
-                })();
-                let _ = events.send(Notification::DeviceDownloadOpened(device, result));
+                let result = release::client().and_then(|client| release::other_device_download(&client, device));
+                let _ = events.send(Notification::DeviceDownloadResolved(generation, device, result));
+            });
+        });
+    }
+    {
+        let model = Rc::clone(state);
+        let tx = tx.clone();
+        let weak = ui.as_weak();
+        ui.on_open_device_catalog(move || {
+            let mut model = model.borrow_mut();
+            let Some(generation) = model.begin_device_request("Abrindo catálogo oficial…".into()) else { return };
+            if let Some(ui) = weak.upgrade() { model.paint(&ui); }
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let result = open_browser_link(&format!("https://github.com/{}/releases", release::REPO));
+                let _ = tx.send(Notification::DeviceCatalogOpened(generation, result));
             });
         });
     }
@@ -3719,6 +3780,7 @@ fn action_focus_key(label: &str) -> &'static str {
         "Buscar atualização" => "update-refresh",
         "Baixar APK Android" => "device-android",
         "Abrir pacote Xbox" => "device-xbox",
+        "Ver versões oficiais" => "device-catalog",
         "Reparar instalação" => "update-repair",
         "Voltar de versão" | "Confirmar restauração" => "update-rollback",
         "Pausar instalação" | "Cancelar instalação" => "update-cancel",
@@ -3933,6 +3995,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             if !ui.get_offline() && !ui.get_device_download_busy() {
                 a.push(("Baixar APK Android", |w| w.invoke_open_device_download(false)));
                 a.push(("Abrir pacote Xbox", |w| w.invoke_open_device_download(true)));
+                a.push(("Ver versões oficiais", Launcher::invoke_open_device_catalog));
             }
         }
         4 => settings_actions(ui, &mut a),
@@ -4314,6 +4377,7 @@ fn update_controller_hint(
             ui.get_theme_contrast(),
             ui.get_runtime_help() == "Instalar Wine",
             !ui.get_refresh_wait().is_empty(),
+            ui.get_device_download_busy(),
         ];
         debug_assert!(flags.len() <= 64);
         let availability = flags
@@ -4615,6 +4679,7 @@ fn main() -> Result<()> {
         profile_error: None,
         release_diagnostic: None,
         device_download_busy: false,
+        device_download_generation: 0,
         device_download_status: String::new(),
         blocked_newer: None,
         auto_declined: None,
