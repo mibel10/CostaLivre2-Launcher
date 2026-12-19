@@ -93,19 +93,29 @@ fn physical_memory() -> Option<u64> {
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn physical_memory() -> Option<u64> { None }
 
-pub fn previews(executable: &std::path::Path, profile: Option<&std::path::Path>) -> Option<[slint::Image; 3]> {
+pub type Preview = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
+pub type Previews = [Preview; 3];
+
+fn decode_preview(data: &[u8]) -> Option<Preview> {
+    if !valid_png_header(data) { return None; }
+    let pixels = image::load_from_memory_with_format(data, image::ImageFormat::Png).ok()?.into_rgba8();
+    Some(Preview::clone_from_slice(pixels.as_raw(), pixels.width(), pixels.height()))
+}
+
+pub fn previews(executable: &std::path::Path, profile: Option<&std::path::Path>) -> Option<Previews> {
     use std::{fs, io::Read, path::Path};
     // Only the developer's packaged PNGs or one single completed Photo Mode export.
-    fn triplet(dir: &Path) -> Option<[slint::Image; 3]> {
+    fn triplet(dir: &Path) -> Option<Previews> {
         if !fs::symlink_metadata(dir).ok()?.is_dir() { return None; }
 
-        fn capture(path: &Path) -> Option<slint::Image> {
+        fn capture(path: &Path) -> Option<Preview> {
+            const LIMIT: u64 = 2 * 1024 * 1024;
             let meta = fs::symlink_metadata(path).ok()?;
-            if !meta.is_file() || meta.len() > 2 * 1024 * 1024 { return None; }
-            let mut header = [0u8; 29];
-            fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
-            if !valid_png_header(&header) { return None; }
-            slint::Image::load_from_path(path).ok()
+            if !meta.is_file() || meta.len() > LIMIT { return None; }
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            fs::File::open(path).ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+            if bytes.len() as u64 > LIMIT { return None; }
+            decode_preview(&bytes)
         }
 
         Some([capture(&dir.join("leve.png"))?, capture(&dir.join("equilibrado.png"))?, capture(&dir.join("qualidade.png"))?])
@@ -164,6 +174,18 @@ mod tests {
         assert_eq!(memory_from_meminfo("MemFree: 9 kB\nMemTotal: 42 kB"), Some(43008));
         assert_eq!(memory_from_meminfo("MemTotal: 1 MB"), None);
     }
+    #[test]
+    fn preview_worker_returns_original_pixels_across_threads() {
+        use image::ImageEncoder as _;
+        let expected = [3, 5, 7, 11, 101, 203, 74, 255];
+        let mut encoded = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(&expected, 2, 1, image::ExtendedColorType::Rgba8).unwrap();
+        let data = std::thread::spawn(move || decode_preview(&encoded).expect("valid PNG")).join().unwrap();
+        assert_eq!((data.width(), data.height()), (2, 1));
+        assert_eq!(data.as_bytes(), expected);
+    }
+
     #[test]
     fn previews_reject_huge_or_malformed_dimensions_before_decode() {
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0DIHDR\0\0\x05\0\0\0\x02\xd0\x08\x02\0\0\0".to_vec();

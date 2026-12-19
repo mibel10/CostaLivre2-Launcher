@@ -154,8 +154,10 @@ struct Model {
     pc_check_video_block: String,
     pc_check_video: String,
     pc_check_ready: bool,
+    pc_check_revision: u64,
     pc_export_busy: bool,
     pc_export_status: String,
+    quality_preview_pending: bool,
     anchor: PathBuf,
     _anchor_lock: Arc<install::LauncherLock>,
     maintenance_status: String,
@@ -222,6 +224,7 @@ struct Model {
     prefs: Preferences,
     next_check: Instant,
     release_failures: u32,
+    catalog_request_invalidated: bool,
     last_catalog: Option<Instant>,
     rate_limited_until: Option<Instant>,
     cooldown_seconds: u64,
@@ -240,6 +243,8 @@ struct Model {
     rollback_until: Option<(u64, Instant)>,
     pending_room_link: Option<costa_livre_launcher::invite_link::Pending>,
     room_link_notice: String,
+    room_link_revision: u64,
+    room_link_support: Option<(PathBuf, bool)>,
     social_channel: Option<Arc<costa_livre_launcher::social::Channel>>,
     friends_loading: bool,
     friends_helper: bool,
@@ -258,6 +263,32 @@ struct Model {
     invite_test_pending: bool,
     invite_test_status: String,
     report_browser_message: Option<String>,
+}
+
+struct RoomLinkScan {
+    revision: u64,
+    invite: Option<costa_livre_launcher::invite_link::Pending>,
+    support: Option<(PathBuf, bool)>,
+}
+
+type RoomLinkBuild = Option<(String, PathBuf)>;
+
+fn scan_room_link(anchor: &Path, revision: u64, build: RoomLinkBuild) -> RoomLinkScan {
+    use costa_livre_launcher::invite_link as link;
+    let invite = link::load(anchor);
+    let support = build.filter(|(tag, _)| invite.as_ref().is_some_and(|p| &p.tag == tag))
+        .map(|(_, exe)| {
+            let supported = link::game_supports(&exe);
+            (exe, supported)
+        });
+    RoomLinkScan { revision, invite, support }
+}
+
+#[derive(PartialEq, Eq)]
+struct QualityPreviewContext {
+    folder: PathBuf,
+    active: Option<(u64, String, PathBuf)>,
+    pc_revision: u64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -305,15 +336,17 @@ fn review_committed(folder: &Path, version: Installed, check: impl Fn() -> Resul
 
 enum Notification {
     DesktopDone(Result<&'static str>),
-    PcInventoryDone(PathBuf, costa_livre_launcher::pc_check::Inventory),
-    PcVideoDone(PathBuf, String),
+    PcInventoryDone(u64, costa_livre_launcher::pc_check::Inventory),
+    PcVideoDone(u64, String),
     PcReportExported(Result<PathBuf>),
+    QualityPreviews(QualityPreviewContext, Option<game_quality::Previews>),
     DiskProbe(PathBuf, u64, DisplayDisk, Option<Result<bool>>),
     InstallSpace((u64, String, PathBuf), install::InstallSpace),
     FolderPreview(u64, Result<Option<(PathBuf, u64)>>),
     FolderChosen(Result<(PathBuf, Arc<install::LauncherLock>)>, bool),
     RepairIntact(Installed),
     ActivationDeferred(install::PreparedInstall),
+    RuntimeSwitched(compat::Runner, bool, Result<()>),
     Checked { beta: bool, result: Result<ReleaseAvailability> },
     Progress(f32, String),
     Launched(Result<((Child, costa_livre_launcher::studio::Session), Option<saves::Observation>, Option<Arc<costa_livre_launcher::social::Channel>>)>),
@@ -333,8 +366,8 @@ enum Notification {
     Activated(Result<Installed>),
     InstallCommitting,
     InviteTest(Result<()>),
-    RollbackReady(Result<(Installed, Option<PathBuf>, game_process::profile::Lease)>),
-    Restored(Result<(Installed, Option<PathBuf>)>),
+    RollbackReady(Result<(Installed, Option<saves::Backup>, game_process::profile::Lease)>),
+    Restored(Result<(Installed, Option<saves::Backup>)>),
     Friends(u64, Result<costa_livre_launcher::social::Snapshot>),
     BrowserOpened { report: bool, result: Result<()> },
     DeviceDownloadResolved(u64, release::OtherDevice, Result<release::DeviceDownload>),
@@ -575,20 +608,7 @@ impl Model {
             "wine" | "proton" => {
                 if !version.as_ref().is_some_and(|v| compat::uses_compat(&v.executable)) { return; }
                 let runner = if action == "wine" { compat::Runner::Wine } else { compat::Runner::Proton };
-                self.maintenance_status = match compat::set_runner(&folder, runner) {
-                    Ok(()) => {
-                        self.clear_launch_context();
-                        self.message = format!("Perfil {} selecionado.", runner.label());
-                        if let Some(disk) = self.disk_snapshot.as_mut() {
-                            disk.runner = Some(runner.label());
-                            disk.missing_runtime = None;
-                            disk.alternate = None;
-                        }
-                        self.refresh_disk_now();
-                        format!("{} selecionado. Seus saves do outro runtime continuam no perfil anterior.", runner.label())
-                    }
-                    Err(e) => format!("Não troquei o runtime: {e:#}"),
-                };
+                self.switch_runtime(runner, false, tx);
             }
             "backup" => {
                 self.busy = Busy::Restoring;
@@ -600,7 +620,7 @@ impl Model {
                         anyhow::ensure!(!game_process::running(&folder)?, "feche o jogo antes de fazer backup");
                         let backup = saves::backup_all_checked(&folder, || _lease.check())?
                             .context("nenhum progresso local reconhecido para copiar")?;
-                        Ok(format!("Backup verificado: {}", backup.display()))
+                        Ok(format!("Backup verificado: {}.{}", backup.path.display(), backup.warning()))
                     })();
                     let _ = tx.send(Notification::MaintDone(Operation::Backup, result));
                 });
@@ -789,7 +809,13 @@ impl Model {
         let low_activity = (minimized && (quiet || steady_game)
             || self.prefs.appearance.light_launcher && steady_game)
             && !self.process_verifying && !self.launch_pending && self.prepared.is_none();
-        self.disk_probe_after = now + Duration::from_secs(if low_activity { 8 } else { 2 });
+        let detached_compat = self.child.is_none() && self.game_external && !self.process_verifying
+            && self.prepared.is_none()
+            && self.active.as_ref().is_some_and(|v| compat::uses_compat(&v.executable));
+        // An idle established compat wrapper otherwise re-hashes the complete
+        // package and launches the Unity helper every two seconds during play.
+        self.disk_probe_after = now + Duration::from_secs(if detached_compat { 15 }
+            else if low_activity { 8 } else { 2 });
         let folder = self.folder.clone();
         let active = self.active.clone();
         let revision = self.process_probe_revision;
@@ -803,7 +829,7 @@ impl Model {
             let result = check_profile.then(|| {
                 let running = probe_game_profile(&folder)?;
                 if running || !confirm_compat { return Ok(running); }
-                game_process::profile::probe_for_launch(&folder)
+                game_process::profile::probe_detached(&folder)
             });
             let disk = DisplayDisk {
                 active: active_identity(active.as_ref()),
@@ -830,12 +856,13 @@ impl Model {
     }
 
     fn invalidate_pc_inventory(&mut self) {
+        self.pc_check_revision = self.pc_check_revision.wrapping_add(1);
         self.pc_check_ready = false;
         self.pc_check_summary.clear();
         self.pc_check_video_block.clear();
         self.pc_check_video.clear();
         self.pc_check_title = "Verificação desatualizada".into();
-        self.pc_check_advice = "A pasta mudou. Rode a verificação novamente.".into();
+        self.pc_check_advice = "A configuração do teste mudou. Verifique este PC novamente.".into();
     }
 
     fn pc_video_block(&self) -> &str {
@@ -867,19 +894,53 @@ impl Model {
         let folder = self.folder.clone();
         let package = self.remote.as_ref().map(|offer| offer.size);
         let offline = self.prefs.offline;
+        let revision = self.pc_check_revision;
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let worker = std::thread::spawn(move || {
             let result = if video {
                 let result = costa_livre_launcher::pc_check::video(&folder, offline, &worker_cancel);
-                Notification::PcVideoDone(folder, result)
+                Notification::PcVideoDone(revision, result)
             } else {
                 let result = costa_livre_launcher::pc_check::inventory(&folder, package, offline, &worker_cancel);
-                Notification::PcInventoryDone(folder, result)
+                Notification::PcInventoryDone(revision, result)
             };
             let _ = tx.send(result);
         });
         self.pc_check_job = Some((cancel, worker));
+    }
+
+    fn quality_preview_context(&self) -> QualityPreviewContext {
+        QualityPreviewContext {
+            folder: self.folder.clone(),
+            active: active_identity(self.active.as_ref()),
+            pc_revision: self.pc_check_revision,
+        }
+    }
+
+    fn request_quality_previews(&mut self, ui: &Launcher, tx: &mpsc::Sender<Notification>) {
+        ui.set_quality_previews_available(false);
+        ui.set_quality_preview_low(slint::Image::default());
+        ui.set_quality_preview_balanced(slint::Image::default());
+        ui.set_quality_preview_high(slint::Image::default());
+        ui.set_quality_previews_busy(ui.get_quality_compare() && self.active.is_some());
+        if !ui.get_quality_compare() || self.quality_preview_pending { return; }
+        let Some(exe) = self.active.as_ref().and_then(|v| install::executable_path(&self.folder, v).ok())
+            else {
+                ui.set_quality_previews_busy(false);
+                return;
+            };
+        let context = self.quality_preview_context();
+        let tx = tx.clone();
+        self.quality_preview_pending = true;
+        if std::thread::Builder::new().name("cl2-quality-previews".into()).spawn(move || {
+            let profile = saves::profile_for_game(&context.folder, &exe).ok().flatten();
+            let result = game_quality::previews(&exe, profile.as_deref());
+            let _ = tx.send(Notification::QualityPreviews(context, result));
+        }).is_err() {
+            self.quality_preview_pending = false;
+            ui.set_quality_previews_busy(false);
+        }
     }
 
     fn paint(&self, ui: &Launcher) {
@@ -1007,8 +1068,10 @@ impl Model {
         let managed_path = self.active.as_ref().and_then(|v| install::executable_path(&self.folder, v).ok())
             .and_then(|p| p.parent().map(Path::to_owned)).unwrap_or_else(|| self.folder.clone());
         ui.set_manage_location(managed_path.to_string_lossy().into_owned().into());
-        ui.set_launcher_can_check(!self.prefs.offline && !self.desktop_working && self.launcher_update_supported
-            && !self.launcher_update_busy && self.launcher_update.is_none());
+        let can_check_launcher = self.can_query_launcher();
+        ui.set_launcher_can_check(can_check_launcher);
+        ui.set_launcher_offer_in_app(self.launcher_available.as_ref()
+            .is_some_and(distribution::Update::can_prepare_in_app));
         ui.set_launcher_can_apply(self.can_apply_launcher_update());
         ui.set_launcher_update_ready(self.launcher_update.is_some());
         let (game, launcher) = self.startup_updates.ready().unwrap_or_default();
@@ -1019,6 +1082,7 @@ impl Model {
             .filter(|offer| Some(offer.version.as_str()) == launcher);
         ui.set_startup_game_update(game.map_or("", |offer| offer.tag.as_str()).into());
         ui.set_startup_launcher_update(launcher.map_or("", |offer| offer.version.as_str()).into());
+        ui.set_startup_launcher_action_enabled(launcher.is_some() && can_check_launcher);
         ui.set_startup_launcher_in_app(launcher.is_some_and(|offer| self.launcher_update_supported
             && offer.can_prepare_in_app()));
         ui.set_startup_game_action_enabled(game.is_some() && self.busy == Busy::Idle
@@ -1271,7 +1335,12 @@ impl Model {
     fn receive_room_link(&mut self, value: &str) -> bool {
         use costa_livre_launcher::invite_link as link;
         match link::Pending::parse(value, link::utc()).and_then(|p| { link::store(&self.anchor, &p)?; Ok(p) }) {
-            Ok(p) => { self.pending_room_link = Some(p); self.room_link_notice.clear(); true }
+            Ok(p) => {
+                self.room_link_revision = self.room_link_revision.wrapping_add(1);
+                self.pending_room_link = Some(p);
+                self.room_link_notice.clear();
+                true
+            }
             Err(error) => { self.toast(error.to_string(), true); false }
         }
     }
@@ -1290,9 +1359,11 @@ impl Model {
             return (format!("Convite salvo para {}. Confira a versão em Versões e atualize pela aba Jogo.", p.tag), false);
         }
         if self.game_running() { return ("O jogo já está aberto. Feche-o ou use Online → Amigos para entrar.".into(), false); }
-        if !self.active.as_ref().and_then(|v| install::executable_path(&self.folder, v).ok())
-            .is_some_and(|exe| link::game_supports(&exe)) {
-            return ("O convite continua salvo. A build instalada ainda não aceita links.".into(), false);
+        let exe = self.active.as_ref().and_then(|v| install::executable_path(&self.folder, v).ok());
+        match self.room_link_support.as_ref().filter(|(path, _)| Some(path) == exe.as_ref()) {
+            None => return ("Convite salvo. Verificando suporte da build a links…".into(), false),
+            Some((_, false)) => return ("O convite continua salvo. A build instalada ainda não aceita links.".into(), false),
+            Some((_, true)) => {}
         }
         let suffix = p.code.get(p.code.len().saturating_sub(3)..).unwrap_or("—");
         (format!("Sala …{suffix} · versão {}. O jogo vai validar a entrada.", p.tag),
@@ -1429,15 +1500,20 @@ impl Model {
             self.toast("O outro runtime não está mais disponível.", true);
             return;
         }
-        match compat::set_runner(&self.folder, expected) {
-            Ok(()) => {
-                self.allow_older_once = None;
-                self.missing_runtime = None;
-                self.refresh_disk_now();
-                self.play(tx);
-            }
-            Err(e) => self.toast(format!("Não troquei o runtime: {e:#}"), true),
-        }
+        self.switch_runtime(expected, true, tx.clone());
+    }
+
+    fn switch_runtime(&mut self, runner: compat::Runner, replay: bool, tx: mpsc::Sender<Notification>) {
+        if !self.can_maintain() { return; }
+        self.busy = Busy::Restoring;
+        self.maintenance_status = format!("Conferindo o perfil {}…", runner.label());
+        let path = self.folder.clone();
+        let lock = self.launcher_lock.clone();
+        std::thread::spawn(move || {
+            let _lock = lock;
+            let result = compat::set_runner(&path, runner);
+            let _ = tx.send(Notification::RuntimeSwitched(runner, replay, result));
+        });
     }
 
     fn open_player_log(&self, tx: &mpsc::Sender<Notification>) {
@@ -1526,8 +1602,14 @@ impl Model {
                 game_process::integrity::ensure_launchable(&folder, &version)?;
                 anyhow::ensure!(!game_process::profile::probe_for_launch(&folder)?,
                     "o jogo já está aberto no perfil selecionado");
-                if !override_warning && let Ok(Some(warning)) = saves::version_warning(&folder, &version) {
-                    return Err(OlderSave(warning).into());
+                if !override_warning {
+                    match saves::version_warning(&folder, &version) {
+                        Ok(Some(warning)) => return Err(OlderSave(warning).into()),
+                        Ok(None) => {},
+                        Err(_) => return Err(OlderSave(
+                            "Não consegui confirmar a versão dos seus saves. Faça backup antes de jogar.".into()
+                        ).into()),
+                    }
                 }
                 let observation = saves::begin_observation(&folder, &version).ok();
                 use costa_livre_launcher::invite_link as link;
@@ -1559,6 +1641,7 @@ impl Model {
             return;
         }
         self.busy = Busy::Checking;
+        self.catalog_request_invalidated = false;
         self.next_check = Instant::now() + Duration::from_secs(600);
         self.message = "Consultando releases oficiais…".into();
         let beta = self.prefs.beta;
@@ -1640,19 +1723,27 @@ impl Model {
                         &release::client()?, &installed.tag, installed.asset_id,
                         install::platform_for_executable(&installed.executable).context("formato do jogo instalado desconhecido")?,
                     )?;
-                    if let Some(estimate) = install::repair_estimate(&folder, installed, &candidate, &cancel) {
-                        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "reparo cancelado");
-                        if estimate.files == 0 {
-                            let _profile = game_process::profile::lease_library(&folder)?;
-                            anyhow::ensure!(!game_process::running(&folder)?, "feche o jogo antes de verificar o reparo");
-                            game_process::integrity::verify_and_clear_checked(&folder, installed, || _profile.check())?;
-                            _profile.check()?;
-                            let version = complete_intact_repair(&phase, installed.clone())?;
-                            let _ = events.send(Notification::RepairIntact(version));
-                            return Ok(None);
+                    if install::same_repair_package(installed, &candidate) {
+                        let estimate = match game_process::profile::lease_library(&folder) {
+                            Ok(lease) => {
+                                anyhow::ensure!(!game_process::running(&folder)?, "feche o jogo antes de verificar o reparo");
+                                game_process::integrity::estimate_repair_checked(&folder, installed, &candidate, &cancel, &lease)?
+                            }
+                            // Older Windows players may need the verified staged
+                            // Windows helper; download now rather than re-opening
+                            // the installed game without knowing the profile.
+                            Err(error) if game_process::profile::windows_helper_required(&error) => None,
+                            Err(error) => return Err(error),
+                        };
+                        if let Some(estimate) = estimate {
+                            if estimate.files == 0 {
+                                let version = complete_intact_repair(&phase, installed.clone())?;
+                                let _ = events.send(Notification::RepairIntact(version));
+                                return Ok(None);
+                            }
+                            repair_plan = Some(format!("Reparo: {} arquivo(s), {:.2} MiB. A release exige baixar o pacote inteiro.",
+                                estimate.files, estimate.bytes as f64 / 1048576.0));
                         }
-                        repair_plan = Some(format!("Reparo: {} arquivo(s), {:.2} MiB. A release exige baixar o pacote inteiro.",
-                            estimate.files, estimate.bytes as f64 / 1048576.0));
                     }
                     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "reparo cancelado");
                     if candidate.asset_id != installed.asset_id {
@@ -1690,8 +1781,12 @@ impl Model {
         });
     }
 
+    fn can_query_launcher(&self) -> bool {
+        !self.prefs.offline && !self.desktop_working && !self.launcher_update_busy && self.launcher_update.is_none()
+    }
+
     fn check_launcher_catalog(&mut self, tx: mpsc::Sender<Notification>) {
-        if self.prefs.offline || self.desktop_working || self.launcher_update_busy || self.launcher_update.is_some() { return; }
+        if !self.can_query_launcher() { return; }
         self.launcher_update_busy = true;
         self.launcher_update_message = "Buscando nova versão do launcher…".into();
         let startup = self.startup_updates.waiting_launcher();
@@ -1720,10 +1815,7 @@ impl Model {
     }
 
     fn check_launcher_update(&mut self, tx: mpsc::Sender<Notification>) {
-        if self.prefs.offline || self.desktop_working
-            || self.launcher_update_busy || self.launcher_update.is_some() {
-            return;
-        }
+        if !self.can_query_launcher() { return; }
         let Some(offer) = self.launcher_available.clone() else {
             self.check_launcher_catalog(tx);
             return;
@@ -1772,6 +1864,8 @@ impl Model {
                     Err(error) => format!("{error:#}"),
                 };
             }
+            // Completed pixel buffers belong to the window, not to the model.
+            Notification::QualityPreviews(..) => {}
             Notification::PcReportExported(result) => {
                 self.pc_export_busy = false;
                 self.pc_export_status = match result {
@@ -1779,24 +1873,20 @@ impl Model {
                     Err(_) => "Não foi possível salvar o relatório. Confira permissões e espaço.".into(),
                 };
             }
-            Notification::PcInventoryDone(folder, result) => {
+            Notification::PcInventoryDone(revision, result) => {
                 self.pc_check_job.take();
-                self.pc_check_ready = self.folder == folder;
-                if self.pc_check_ready {
+                if self.pc_check_revision == revision {
+                    self.pc_check_ready = true;
                     self.pc_check_summary = result.details;
                     self.pc_check_title = result.title.into();
                     self.pc_check_advice = result.advice;
                     self.pc_check_video_block = result.video_block;
-                } else {
-                    self.invalidate_pc_inventory();
                 }
             }
-            Notification::PcVideoDone(folder, result) => {
+            Notification::PcVideoDone(revision, result) => {
                 self.pc_check_job.take();
-                if self.folder == folder {
+                if self.pc_check_revision == revision {
                     self.pc_check_video = result;
-                } else {
-                    self.invalidate_pc_inventory();
                 }
             }
             Notification::FolderPreview(epoch, result) => {
@@ -1917,6 +2007,30 @@ impl Model {
                     if was_running != self.game_running() { self.advance_social_session(); }
                 }
             }
+            Notification::RuntimeSwitched(runner, replay, result) => {
+                self.busy = Busy::Idle;
+                match result {
+                    Ok(()) => {
+                        self.clear_launch_context();
+                        self.invalidate_pc_inventory();
+                        self.recovery = None;
+                        self.message = format!("Perfil {} selecionado.", runner.label());
+                        self.maintenance_status = format!(
+                            "{} selecionado. Seus saves do outro runtime continuam no perfil anterior.", runner.label());
+                        if let Some(disk) = self.disk_snapshot.as_mut() {
+                            disk.runner = Some(runner.label());
+                            disk.missing_runtime = None;
+                            disk.alternate = None;
+                        }
+                        self.refresh_disk_now();
+                        if replay && !self.close_pending { self.play(tx); }
+                    }
+                    Err(e) => {
+                        self.maintenance_status = format!("Não troquei o runtime: {e:#}");
+                        self.toast(self.maintenance_status.clone(), true);
+                    }
+                }
+            }
             Notification::ActivationDeferred(prepared) => {
                 self.prepared = Some(prepared);
                 // The worker verified that a game or profile lease is live.
@@ -1925,7 +2039,7 @@ impl Model {
                     self.advance_social_session();
                 }
                 self.refresh_disk_now();
-                self.next_activation_probe = Instant::now() + Duration::from_millis(500);
+                self.next_activation_probe = Instant::now() + Duration::from_secs(5);
                 self.message = "Arquivos verificados. Aguardando o jogo ou perfil ser liberado…".into();
             }
             Notification::Interrupted(result) => {
@@ -2310,8 +2424,9 @@ impl Model {
             }
             Notification::Checked { beta, result } => {
                 self.busy = Busy::Idle;
+                let stale = std::mem::take(&mut self.catalog_request_invalidated);
                 if self.prefs.offline { return; }
-                if beta != self.prefs.beta {
+                if stale || beta != self.prefs.beta {
                     let now = Instant::now();
                     if let Err(error) = result
                         && let Some(wait) = release::rate_limit_wait(&error)
@@ -2481,10 +2596,10 @@ impl Model {
                         self.auto_declined = self.remote.as_ref().map(|r| r.asset_id);
                         self.message =
                             format!("Versão {} restaurada. Update automático pausado.", v.tag);
-                        if let Some(path) = backup {
+                        if let Some(backup) = backup {
                             self.message.push_str(&format!(
-                                " Backup dos saves locais conhecidos: {}.",
-                                path.display()
+                                " Backup dos saves locais conhecidos: {}.{}",
+                                backup.path.display(), backup.warning()
                             ));
                         }
                         self.disk_snapshot = None;
@@ -2762,12 +2877,25 @@ impl Model {
                             let _ = tx.send(Notification::ActivationDeferred(prepared));
                             return;
                         }
-                        Ok(false) => match game_process::profile::lease_library(&folder) {
-                            Err(_) if game_process::profile::probe(&folder).is_ok_and(|busy| busy) => {
-                                let _ = tx.send(Notification::ActivationDeferred(prepared));
-                                return;
+                        Ok(false) => {
+                            let profile = game_process::profile::lease_for_activation(
+                                &folder, prepared.compat_target(), None
+                            ).or_else(|error| {
+                                if !game_process::profile::windows_helper_required(&error) || !prepared.compat_target() {
+                                    return Err(error);
+                                }
+                                let executable = prepared.verified_compat_helper(&folder, &cancel)?;
+                                game_process::profile::lease_for_activation(&folder, true, Some(&executable))
+                            });
+                            match profile {
+                                Err(error) if game_process::profile::waiting_for_windows_profile(&error)
+                                    || game_process::profile::probe(&folder).is_ok_and(|busy| busy) =>
+                                {
+                                    let _ = tx.send(Notification::ActivationDeferred(prepared));
+                                    return;
+                                }
+                                result => result,
                             }
-                            result => result,
                         },
                         Err(e) => Err(e),
                     };
@@ -2956,20 +3084,10 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
     {
         let weak = ui.as_weak();
         let m = Rc::clone(state);
+        let tx = tx.clone();
         ui.on_load_quality_previews(move || {
             let Some(w) = weak.upgrade() else { return; };
-            let m = m.borrow();
-            let previews = m.active.as_ref()
-                .and_then(|installed| install::executable_path(&m.folder, installed).ok())
-                .and_then(|exe| {
-                    let profile = saves::profile_for_game(&m.folder, &exe).ok().flatten();
-                    game_quality::previews(&exe, profile.as_deref())
-                });
-            w.set_quality_previews_available(previews.is_some());
-            let [low, balanced, quality] = previews.unwrap_or_default();
-            w.set_quality_preview_low(low);
-            w.set_quality_preview_balanced(balanced);
-            w.set_quality_preview_high(quality);
+            m.borrow_mut().request_quality_previews(&w, &tx);
         });
     }
     {
@@ -3015,7 +3133,12 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                     Err(e) => m.maintenance_status = format!("Não consegui salvar o modo offline: {e:#}"),
                     Ok(()) => {
                         m.prefs = next;
+                        m.invalidate_pc_inventory();
                         if m.prefs.offline {
+                            // The game catalog has at most one in-flight query. Do
+                            // not accept its output if the user returns online
+                            // before it completes.
+                            m.catalog_request_invalidated |= m.busy == Busy::Checking;
                             m.startup_updates.dismiss();
                             // Descarta a busca anterior mesmo se o modo online voltar antes da resposta.
                             m.device_download_generation = m.device_download_generation.wrapping_add(1);
@@ -3071,8 +3194,6 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                         let _ = tx.send(Notification::OpenInstall(op()));
                     });
                 }
-                "launcher-releases" => open_browser(
-                    "https://github.com/mibel10/CostaLivre2-Launcher/releases".into(), false, tx.clone()),
                 _ => return,
             }
             m.paint(&w);
@@ -3116,14 +3237,26 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
             if action == "game" && (!ui.get_startup_game_action_enabled()
                 || m.busy != Busy::Idle || !m.newer()
                 || m.remote.as_ref().map(|r| r.asset_id) != game || game.is_none()) { return; }
-            if action == "launcher" && (m.prefs.offline || m.desktop_working
-                || m.launcher_update_busy || m.launcher_update.is_some()
+            if action == "launcher" && (!ui.get_startup_launcher_action_enabled() || !m.can_query_launcher()
                 || m.launcher_available.as_ref().map(|offer| offer.version.as_str()) != launcher
                 || launcher.is_none()) { return; }
-            if !matches!(action, "game" | "launcher" | "later") { return; }
-            if game.is_some() { m.auto_declined = game; }
-            m.startup_updates.dismiss();
-            if action == "launcher" { m.check_launcher_update(tx.clone()); }
+            match action {
+                "later" => {
+                    if game.is_some() { m.auto_declined = game; }
+                    m.startup_updates.dismiss();
+                }
+                "launcher" => {
+                    m.startup_updates.take_launcher();
+                    m.check_launcher_update(tx.clone());
+                }
+                "game" => {
+                    // This is an explicit manual action, not a new automatic
+                    // retry while the normal primary flow checks prerequisites.
+                    m.auto_declined = game;
+                    m.startup_updates.take_game();
+                }
+                _ => return,
+            }
             m.paint(&ui);
             // Use the same package confirmation, profile and space checks as the normal button.
             drop(m);
@@ -3383,14 +3516,19 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
             std::thread::spawn(move || {
                 let _lock = lock;
                 let rollback = (|| {
-                    let lease = game_process::profile::lease_library(&folder)?;
+                    let selected = install::selected(&folder).context("versão atual não selecionada")?;
+                    let lease = if compat::uses_compat(&previous.executable) && !compat::uses_compat(&selected.executable) {
+                        game_process::profile::lease_for_compat_target(&folder)?
+                    } else {
+                        game_process::profile::lease_library(&folder)?
+                    };
                     let old = install::validate_previous(&folder)?;
                     anyhow::ensure!(old.asset_id == previous.asset_id && old.directory == previous.directory,
                         "a versão anterior mudou; confirme novamente");
-                    let selected = install::selected(&folder).context("versão atual não selecionada")?;
-                    let backup = saves::profile_for_game(&folder, &selected.executable)?
-                        .map(|profile| saves::backup_checked(&folder, &profile, || lease.check()))
-                        .transpose()?.flatten();
+                    anyhow::ensure!(active_identity(install::selected(&folder).as_ref()) == active_identity(Some(&selected)),
+                        "a versão atual mudou; confirme novamente");
+                    let backup = saves::backup_transition_checked(&folder, &selected.executable, &old.executable,
+                        || lease.check())?;
                     Ok((old, backup, lease))
                 })();
                 let _ = tx.send(Notification::RollbackReady(rollback));
@@ -3578,6 +3716,7 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
                 use costa_livre_launcher::invite_link as link;
                 match link::clear_if_current(&m.anchor, &expected) {
                     Ok(removed) => {
+                        m.room_link_revision = m.room_link_revision.wrapping_add(1);
                         m.pending_room_link = link::load(&m.anchor);
                         m.room_link_notice.clear();
                         m.toast(if removed { "Convite removido deste launcher." } else {
@@ -3791,7 +3930,6 @@ fn action_focus_key(label: &str) -> &'static str {
         "Manter instalação" => "manage-keep",
         "Desinstalar jogo" => "manage-confirm",
         "Fechar gerenciamento" => "manage-close",
-        "Releases do launcher" => "settings-launcher-releases",
         "Cancelar instalação nova" => "install-back",
         "Confirmar instalação" => "install-confirm",
         "Alternar atalho" => "install-shortcut",
@@ -3862,10 +4000,11 @@ fn action_focus_key(label: &str) -> &'static str {
         "Comparar perfis" => "quality-compare",
         "Reduzir animações" => "settings-motion",
         "Auto-update do launcher" => "settings-launcher-auto",
-        "Buscar update do launcher" | "Reiniciar launcher" => "settings-launcher-update",
+        "Buscar atualização do launcher" | "Baixar atualização do launcher" |
+        "Ver release do launcher" | "Reiniciar launcher" => "settings-launcher-update",
         "Instalação no menu" => "settings-launcher-desktop",
         "Atualizar jogo na abertura" => "startup-game",
-        "Atualizar launcher na abertura" => "startup-launcher",
+        "Atualizar launcher na abertura" | "Ver release na abertura" => "startup-launcher",
         "Lembrar depois" => "startup-later",
         "Voltar ao jogo" => "runtime-back",
         "Documentação Wine/Proton" => "runtime-docs",
@@ -3888,6 +4027,11 @@ fn open_launcher_settings(ui: &Launcher) {
     ui.invoke_set_page_with_mode(4);
 }
 
+fn add_window_modes(actions: &mut Vec<UiAction>) {
+    actions.push(("Miniplayer", |w| w.invoke_set_mode(1)));
+    actions.push(("Modo sofá", |w| w.invoke_set_mode(2)));
+}
+
 fn page_actions(ui: &Launcher) -> Vec<UiAction> {
     let mut a: Vec<UiAction> = Vec::new();
     if ui.get_startup_update_open() {
@@ -3895,8 +4039,10 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
         if ui.get_startup_game_action_enabled() {
             a.push(("Atualizar jogo na abertura", |w| w.invoke_startup_update_action("game".into())));
         }
-        if !ui.get_startup_launcher_update().is_empty() {
-            a.push(("Atualizar launcher na abertura", |w| w.invoke_startup_update_action("launcher".into())));
+        if ui.get_startup_launcher_action_enabled() {
+            let label = if ui.get_startup_launcher_in_app() { "Atualizar launcher na abertura" }
+                else { "Ver release na abertura" };
+            a.push((label, |w| w.invoke_startup_update_action("launcher".into())));
         }
         return a;
     }
@@ -3971,13 +4117,14 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
                         a.push(("Exportar diagnóstico", Launcher::invoke_export_pc_report));
                     }
                 }
+                add_window_modes(&mut a);
                 return a;
             }
             if ui.get_runtime_guide_open() {
-                return vec![
-                    ("Voltar ao jogo", |w| w.set_runtime_guide_open(false)),
-                    ("Documentação Wine/Proton", Launcher::invoke_runtime_docs),
-                ];
+                a.push(("Voltar ao jogo", |w| w.set_runtime_guide_open(false)));
+                a.push(("Documentação Wine/Proton", Launcher::invoke_runtime_docs));
+                add_window_modes(&mut a);
+                return a;
             }
             if ui.get_action_enabled() {
                 a.push((primary_action_id(ui), Launcher::invoke_primary));
@@ -4009,8 +4156,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             if ui.get_launcher_update_available() {
                 a.push(("Atualização do launcher", open_launcher_settings));
             }
-            a.push(("Miniplayer", |w| w.invoke_set_mode(1)));
-            a.push(("Modo sofá", |w| w.invoke_set_mode(2)));
+            add_window_modes(&mut a);
             a.push(("Trocar cidade", |w| w.set_city((w.get_city() + 1) % 3)));
             a.push(("Última atualização", |w| w.set_page(1)));
             a.push(("Entrar com convite", |w| {
@@ -4116,6 +4262,7 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
         }
         _ => {}
     }
+    if ui.get_page() != 0 { add_window_modes(&mut a); }
     a
 }
 
@@ -4135,16 +4282,15 @@ fn settings_actions(ui: &Launcher, a: &mut Vec<UiAction>) {
                     w.invoke_preferences_changed();
                 }));
             }
-            if ui.get_launcher_auto_available() {
-                if !ui.get_launcher_update_ready() && ui.get_launcher_can_check() {
-                    a.push(("Buscar update do launcher", Launcher::invoke_check_launcher_update));
-                }
-                if ui.get_launcher_update_ready() && ui.get_launcher_can_apply() {
-                    a.push(("Reiniciar launcher", Launcher::invoke_apply_launcher_update));
-                }
+            if !ui.get_launcher_update_ready() && ui.get_launcher_can_check() {
+                let label = if !ui.get_launcher_update_available() { "Buscar atualização do launcher" }
+                    else if ui.get_launcher_auto_available() && ui.get_launcher_offer_in_app() {
+                        "Baixar atualização do launcher"
+                    } else { "Ver release do launcher" };
+                a.push((label, Launcher::invoke_check_launcher_update));
             }
-            if ui.get_launcher_update_available() && !ui.get_launcher_auto_available() {
-                a.push(("Releases do launcher", |w| w.invoke_manage_action("launcher-releases".into())));
+            if ui.get_launcher_update_ready() && ui.get_launcher_can_apply() {
+                a.push(("Reiniciar launcher", Launcher::invoke_apply_launcher_update));
             }
             if ui.get_desktop_available() && !ui.get_desktop_launcher_action().is_empty() {
                 a.push(("Instalação no menu", Launcher::invoke_toggle_desktop_launcher));
@@ -4177,9 +4323,7 @@ fn settings_actions(ui: &Launcher, a: &mut Vec<UiAction>) {
                 w.invoke_preferences_changed();
             }));
             a.push(("Comparar perfis", |w| {
-                let show = !w.get_quality_compare();
-                w.set_quality_compare(show);
-                if show { w.invoke_load_quality_previews(); }
+                w.set_quality_compare(!w.get_quality_compare());
             }));
         }
         2 => {
@@ -4310,7 +4454,8 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
     nav.switch_context(ui);
     let mut actions = pad.poll(focused);
     let (confirm_glyph, back_glyph, bumper_glyph) = pad.family().hint();
-    if pad.status() == PadStatus::Connected && !nav.showed_controller_tip {
+    let connected = pad.status() == PadStatus::Connected;
+    if connected && !nav.showed_controller_tip {
         nav.showed_controller_tip = true;
         ui.invoke_show_controller_tip();
     }
@@ -4331,7 +4476,7 @@ fn poll_pad(ui: &Launcher, pad: &mut GamepadInput, nav: &mut PadUi) {
     }
     navigate(ui, nav, actions);
     update_controller_hint(
-        ui, nav, pad.status() == PadStatus::Connected, confirm_glyph, back_glyph, bumper_glyph,
+        ui, nav, connected, confirm_glyph, back_glyph, bumper_glyph,
     );
 }
 
@@ -4467,17 +4612,21 @@ fn update_controller_hint(
             ui.get_runtime_help() == "Instalar Wine",
             !ui.get_refresh_wait().is_empty(),
             ui.get_device_download_busy(),
+            ui.get_startup_game_action_enabled(),
+            ui.get_startup_launcher_action_enabled(),
+            ui.get_startup_launcher_in_app(),
+            ui.get_launcher_offer_in_app(),
         ];
-        debug_assert!(flags.len() <= 64);
+        debug_assert!(flags.len() <= 72);
         let availability = flags
             .into_iter()
             .enumerate()
             .fold(0u128, |bits, (i, enabled)| bits | (u128::from(enabled) << i));
         // Three values from -1 to 6, disjoint from action-availability flags.
         let availability = availability
-            | ((ui.get_nav_pin_1() + 1) as u128) << 64
-            | ((ui.get_nav_pin_2() + 1) as u128) << 67
-            | ((ui.get_nav_pin_3() + 1) as u128) << 70;
+            | ((ui.get_nav_pin_1() + 1) as u128) << 72
+            | ((ui.get_nav_pin_2() + 1) as u128) << 75
+            | ((ui.get_nav_pin_3() + 1) as u128) << 78;
         let action = primary_action_id(ui);
         let key = (ui.get_page(), availability, nav.focus, action, confirm_glyph);
         if nav.hint_key == Some(key) {
@@ -4694,8 +4843,10 @@ fn main() -> Result<()> {
         pc_check_video_block: String::new(),
         pc_check_video: String::new(),
         pc_check_ready: false,
+        pc_check_revision: 0,
         pc_export_busy: false,
         pc_export_status: String::new(),
+        quality_preview_pending: false,
         anchor,
         _anchor_lock: Arc::clone(&anchor_lock),
         maintenance_status: "Escolha uma ferramenta. Nenhuma operação é iniciada automaticamente aqui.".into(),
@@ -4761,6 +4912,7 @@ fn main() -> Result<()> {
         prefs,
         next_check: Instant::now(),
         release_failures: 0,
+        catalog_request_invalidated: false,
         last_catalog: None,
         rate_limited_until: None,
         cooldown_seconds: 0,
@@ -4779,6 +4931,8 @@ fn main() -> Result<()> {
         rollback_until: None,
         room_link_notice: if pending_room_link.is_none() { invite_error.clone().unwrap_or_default() } else { String::new() },
         pending_room_link,
+        room_link_revision: 0,
+        room_link_support: None,
         social_channel: None,
         friends_loading: false,
         friends_helper: false,
@@ -4862,6 +5016,17 @@ fn main() -> Result<()> {
     let nav = RefCell::new(PadUi::default());
     let mut progress_dirty = false;
     let mut read_next_room_link = Instant::now();
+    // The mailbox can be written by a second launcher process. Keep its cadence
+    // without occupying the UI thread on a slow disk or rescanning per paint.
+    let (room_requests, room_jobs) = mpsc::sync_channel::<(u64, RoomLinkBuild)>(1);
+    let (room_results, room_scans) = mpsc::channel();
+    let room_root = state.borrow().anchor.clone();
+    let room_worker = std::thread::Builder::new().name("cl2-room-mailbox".into()).spawn(move || {
+        for (revision, build) in room_jobs {
+            if room_results.send(scan_room_link(&room_root, revision, build)).is_err() { break; }
+        }
+    }).is_ok();
+    let mut room_poll_pending = false;
     let mut fit_desktop = true;
     let mut background_dirty = false;
     let mut prior_minimized = false;
@@ -4921,20 +5086,54 @@ fn main() -> Result<()> {
             }
             let now = Instant::now();
             let mut changed = false;
-            if now >= read_next_room_link {
+            let mut mailbox = room_scans.try_recv().ok();
+            if mailbox.is_some() { room_poll_pending = false; }
+            if now >= read_next_room_link && !room_poll_pending {
                 read_next_room_link = now + Duration::from_secs(1);
-                let pending = room_link::load(&model.anchor);
-                if pending != model.pending_room_link {
-                    if pending.is_some() { ui.set_page(2); let _ = ui.show(); }
-                    model.room_link_notice = if pending.is_none() && model.pending_room_link.as_ref()
+                let build = model.active.as_ref().and_then(|v| install::executable_path(&model.folder, v)
+                    .ok().map(|exe| (v.tag.clone(), exe)));
+                if room_worker {
+                    room_poll_pending = room_requests.try_send((model.room_link_revision, build)).is_ok();
+                } else {
+                    mailbox = Some(scan_room_link(&model.anchor, model.room_link_revision, build));
+                }
+            }
+            if let Some(scan) = mailbox.filter(|read| read.revision == model.room_link_revision) {
+                if scan.invite != model.pending_room_link {
+                    if scan.invite.is_some() { ui.set_page(2); let _ = ui.show(); }
+                    model.room_link_notice = if scan.invite.is_none() && model.pending_room_link.as_ref()
                         .is_some_and(|link| link.expires <= room_link::utc()) {
                         "O convite expirou. Peça um link novo.".into()
                     } else { String::new() };
-                    model.pending_room_link = pending;
+                    model.pending_room_link = scan.invite;
+                    changed = true;
+                }
+                if scan.support != model.room_link_support {
+                    model.room_link_support = scan.support;
                     changed = true;
                 }
             }
             for event in rx.try_iter() {
+                let event = match event {
+                    Notification::QualityPreviews(context, previews) => {
+                        model.quality_preview_pending = false;
+                        if ui.get_quality_compare() {
+                            if context != model.quality_preview_context() {
+                                model.request_quality_previews(&ui, &tx);
+                            } else {
+                                ui.set_quality_previews_busy(false);
+                                ui.set_quality_previews_available(previews.is_some());
+                                if let Some([low, balanced, high]) = previews {
+                                    ui.set_quality_preview_low(slint::Image::from_rgba8(low));
+                                    ui.set_quality_preview_balanced(slint::Image::from_rgba8(balanced));
+                                    ui.set_quality_preview_high(slint::Image::from_rgba8(high));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    event => event,
+                };
                 match &event {
                     Notification::Progress(..) => progress_dirty = true,
                     Notification::DiskProbe(folder, revision, disk, profile) => {

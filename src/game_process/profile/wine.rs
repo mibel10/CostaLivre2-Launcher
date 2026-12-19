@@ -16,6 +16,18 @@ impl std::fmt::Display for PlayerBusy {
 }
 impl std::error::Error for PlayerBusy {}
 
+#[derive(Debug)]
+struct NeedsStaged;
+impl std::fmt::Display for NeedsStaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("não há helper Windows v2 autenticado; prepare uma release compatível")
+    }
+}
+impl std::error::Error for NeedsStaged {}
+
+pub(super) fn busy(error: &anyhow::Error) -> bool { error.is::<PlayerBusy>() }
+pub(super) fn needs_staged(error: &anyhow::Error) -> bool { error.is::<NeedsStaged>() }
+
 fn regular(path: &Path) -> Result<fs::Metadata> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(meta.is_file(), "registro do lease redirecionado ou inválido");
@@ -44,7 +56,7 @@ fn choose_helper(root: &Path, staged: Option<&Path>) -> Result<PathBuf> {
             if install::verify_installed_full(root, &version).is_ok() { return Ok(exe); }
         }
     }
-    bail!("não há helper Windows v2 autenticado para provar a liberação do prefixo legado; prepare uma release compatível. A manutenção não foi autorizada")
+    Err(NeedsStaged.into())
 }
 
 fn proof(path: &Path, nonce: &str) -> Result<Option<String>> {
@@ -146,27 +158,47 @@ fn acquire_one(root: &Path, bridge: &Path, runner: Runner, exe: &Path) -> Result
             Some(_) => bail!("o helper não conseguiu garantir o lock Windows do prefixo"),
             None => {},
         }
+        // A successful wrapper may detach before the PE writes its response;
+        // an explicit launch failure cannot be confused with an idle profile.
+        if let Some(status) = lease.child.as_mut().context("helper Windows não iniciou")?.try_wait()?
+            && !status.success()
+        {
+            bail!("o helper Windows encerrou sem comprovar a trava ({status})");
+        }
         ensure!(Instant::now() < until, "o helper Windows não provou o lease a tempo; nada foi autorizado");
         thread::sleep(Duration::from_millis(25));
     }
 }
 
-pub(super) fn acquire(root: &Path, staged: Option<&Path>, all_runtimes: bool) -> Result<Vec<Lease>> {
+pub(super) fn acquire(root: &Path, staged: Option<&Path>, all_runtimes: bool, allow_uninitialized: bool) -> Result<Vec<Lease>> {
     let mut leases = Vec::new();
     let runners = if all_runtimes { vec![Runner::Wine, Runner::Proton] }
         else { vec![compat::selected_runner(root)?] };
+    // Verify the same executable once even when leasing both prefixes.
+    let mut helper = None;
     for runner in runners {
-        let Some(bridge) = compat::linux::existing_bridge(root, runner)? else { continue; };
-        let exe = choose_helper(root, staged)?;
-        leases.push(acquire_one(root, &bridge, runner, &exe)?);
+        let found = if allow_uninitialized {
+            match compat::linux::classify_bridge(root, runner)? {
+                compat::linux::Bridge::Ready(path) => Some(path),
+                _ => None,
+            }
+        } else { compat::linux::existing_bridge(root, runner)? };
+        let Some(bridge) = found else { continue; };
+        let exe = match &helper {
+            Some(exe) => exe,
+            None => helper.insert(choose_helper(root, staged)?),
+        };
+        leases.push(acquire_one(root, &bridge, runner, exe).with_context(|| format!(
+            "não consegui confirmar a trava do perfil {}; restaure o runtime correspondente se foi removido", runner.label()
+        ))?);
     }
     Ok(leases)
 }
 
 pub(super) fn probe(root: &Path) -> Result<bool> {
-    let mut leases = match acquire(root, None, false) {
+    let mut leases = match acquire(root, None, false, false) {
         Ok(leases) => leases,
-        Err(error) if error.chain().any(|cause| cause.downcast_ref::<PlayerBusy>().is_some()) => return Ok(true),
+        Err(error) if busy(&error) => return Ok(true),
         Err(error) => return Err(error),
     };
     for lease in &leases { lease.check()?; }
@@ -199,10 +231,10 @@ mod tests {
         assert!(!supported(&exe));
         assert!(choose_helper(root.path(), Some(&exe)).is_err());
         // No prefix: first install has nothing mutable in Wine to lease.
-        assert!(acquire(root.path(), None, true).unwrap().is_empty());
+        assert!(acquire(root.path(), None, true, false).unwrap().is_empty());
         fs::create_dir_all(root.path().join("wine-prefix/drive_c/users/user/AppData/Local/CostaLivre2Launcher")).unwrap();
         // Existing unprovable prefix is fail-closed, not a fallback to flock/PID.
-        assert!(acquire(root.path(), None, true).is_err());
+        assert!(acquire(root.path(), None, true, false).is_err());
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! Local save backups and observed release provenance.
+mod creative;
 mod preferences;
 
 use crate::install::Installed;
@@ -6,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -46,7 +47,34 @@ pub fn profile_for_game(root: &Path, exe: &Path) -> Result<Option<PathBuf>> {
     profile().map(Some)
 }
 
+fn transaction_name(name: &str) -> Option<&str> {
+    let name = name.strip_suffix(".anterior").unwrap_or(name);
+    let base = name.strip_suffix(".0").or_else(|| name.strip_suffix(".1"))?;
+    match base {
+        "CostaPreferencias-v1" | creative::RACES => Some(base),
+        _ => None,
+    }
+}
+
+fn transaction_payload(bytes: &[u8]) -> Option<&[u8]> {
+    if !(41..=(64 * 1024 * 1024 + 40)).contains(&bytes.len()) { return None; }
+    let revision: [u8; 8] = bytes[..8].try_into().ok()?;
+    if i64::from_le_bytes(revision) <= 0 { return None; }
+    let mut sha = Sha256::new();
+    sha.update(revision);
+    sha.update(&bytes[40..]);
+    (sha.finalize()[..] == bytes[8..40]).then_some(&bytes[40..])
+}
+
 fn is_save(name: &str) -> bool {
+    if transaction_name(name).is_some() { return true; }
+    // Other known transaction types keep the reserve's exact filename so the
+    // game decides when to use it, just as it does in the original profile.
+    let name = match name.strip_suffix(".anterior") {
+        Some(used) if used.ends_with(".0") || used.ends_with(".1") => used,
+        Some(_) => return false,
+        None => name,
+    };
     let base = name
         .strip_suffix(".0")
         .or_else(|| name.strip_suffix(".1"))
@@ -58,7 +86,6 @@ fn is_save(name: &str) -> bool {
             | "CostaBank-solo-2.json"
             | "CostaBank-solo-3.json"
             | "CostaLanBank-v1.json"
-            | "CostaPreferencias-v1"
             | "CostaBank-v1.json.contratos-pendentes"
             | "CostaBank-solo-2.json.contratos-pendentes"
             | "CostaBank-solo-3.json.contratos-pendentes"
@@ -213,11 +240,42 @@ pub(crate) fn checked_open(entry: &fs::DirEntry, expected: u64) -> Result<fs::Fi
     Ok(from)
 }
 
-fn copy_files(stage: &Path, source: Vec<(fs::DirEntry, u64)>) -> Result<()> {
+fn copy_files(stage: &Path, source: Vec<(fs::DirEntry, u64)>) -> Result<usize> {
+    let names: BTreeSet<_> = source.iter().map(|(entry, _)| entry.file_name()).collect();
+    let mut transactions: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for (entry, expected) in source {
+        let filename = entry.file_name();
+        let name = filename.to_str().context("nome inesperado no save")?;
+        let restored = name.strip_suffix(".anterior").unwrap_or(name);
+        let family = transaction_name(name);
+        // The Unity reader uses .anterior only when its primary file is absent.
+        if family.is_some() && restored != name && names.contains(std::ffi::OsStr::new(restored)) {
+            continue;
+        }
         let from = checked_open(&entry, expected)?;
         let before = from.metadata()?.modified()?;
-        let path = stage.join(entry.file_name());
+        let projected = if let Some(family) = family {
+            let counts = transactions.entry(family.to_owned()).or_default();
+            let max = if family == creative::RACES { creative::MAX_RACE_TRANSACTION }
+                else { 64 * 1024 * 1024 + 40 };
+            let mut raw = Vec::new();
+            if expected <= max { copy_exact_snapshot(&from, &mut raw, expected)?; }
+            ensure!(from.metadata()?.modified()? == before, "save mudou durante o backup");
+            let Some(payload) = transaction_payload(&raw) else { counts.1 += 1; continue };
+            let projected = if family == creative::RACES {
+                if !creative::races(payload) { counts.1 += 1; continue }
+                raw
+            } else {
+                // A valid transaction with an unsupported schema must not be
+                // silently downgraded: formatting errors still stop publication.
+                preferences::sanitize_with_revision(&raw[..8], payload)
+                    .context("não consegui preservar o progresso das preferências com segurança")?
+            };
+            counts.0 += 1;
+            Some(projected)
+        } else { None };
+
+        let path = stage.join(if family.is_some() { restored } else { name });
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -226,23 +284,35 @@ fn copy_files(stage: &Path, source: Vec<(fs::DirEntry, u64)>) -> Result<()> {
             options.mode(0o600);
         }
         let mut to = options.open(path)?;
-        if entry.file_name().to_str().is_some_and(|name| name.starts_with("CostaPreferencias-")) {
-            ensure!(expected <= 64 * 1024 * 1024 + 40, "preferências excedem o limite do jogo; backup não publicado");
-            let mut raw = Vec::new();
-            copy_exact_snapshot(&from, &mut raw, expected)?;
-            let safe = preferences::sanitize(&raw)
-                .context("não consegui preservar o progresso das preferências com segurança")?;
-            to.write_all(&safe)?;
+        if let Some(projected) = projected {
+            to.write_all(&projected)?;
         } else {
             copy_exact_snapshot(&from, &mut to, expected)?;
         }
-        ensure!(
-            from.metadata()?.modified()? == before,
-            "save mudou durante o backup"
-        );
+        ensure!(from.metadata()?.modified()? == before, "save mudou durante o backup");
         to.sync_all()?;
     }
-    Ok(())
+    let mut skipped = 0;
+    for (name, (good, bad)) in transactions {
+        ensure!(good > 0, "nenhuma geração íntegra de {name}; backup não publicado");
+        skipped += bad;
+    }
+    crate::install::sync_dir(stage)?;
+    Ok(skipped)
+}
+
+#[derive(Debug)]
+pub struct Backup {
+    pub path: PathBuf,
+    pub skipped_invalid: usize,
+}
+
+impl Backup {
+    pub fn warning(&self) -> &'static str {
+        if self.skipped_invalid > 0 {
+            " Uma geração corrompida foi ignorada e a geração íntegra foi preservada."
+        } else { "" }
+    }
 }
 
 pub fn backup(root: &Path, profile: &Path) -> Result<Option<PathBuf>> {
@@ -250,28 +320,37 @@ pub fn backup(root: &Path, profile: &Path) -> Result<Option<PathBuf>> {
 }
 
 pub fn backup_checked(root: &Path, profile: &Path, validate_lease: impl Fn() -> Result<()>) -> Result<Option<PathBuf>> {
-    validate_lease()?;
-    let source = save_files(profile, is_save, &mut 0)?;
-    if source.is_empty() {
-        return Ok(None);
+    backup_profiles_with_prefix(root, vec![("Perfil", profile.to_owned())], "antes-de-voltar-", true, validate_lease)
+        .map(|backup| backup.map(|backup| backup.path))
+}
+
+/// Snapshot both profiles before selecting a different player family. The
+/// caller retains the native lease and the applicable Windows lease(s).
+pub fn backup_transition_checked(root: &Path, current: &Path, previous: &Path,
+    validate_lease: impl Fn() -> Result<()>) -> Result<Option<Backup>>
+{
+    let profiles = transition_profiles(profile_for_game(root, current)?, profile_for_game(root, previous)?);
+    backup_profiles_with_prefix(root, profiles, "antes-de-voltar-", true, validate_lease)
+}
+
+fn transition_profiles(from: Option<PathBuf>, to: Option<PathBuf>) -> Vec<(&'static str, PathBuf)> {
+    let mut profiles = Vec::new();
+    if let Some(path) = from.as_ref() { profiles.push(("Perfil-atual", path.clone())); }
+    if let Some(path) = to
+        && !from.as_ref().is_some_and(|prior| prior == &path || prior.canonicalize().ok()
+            .is_some_and(|x| path.canonicalize().ok() == Some(x)))
+    {
+        profiles.push(("Perfil-de-destino", path));
     }
-    fs::create_dir_all(root)?;
-    let parent = backup_parent(root)?;
-    check_backup_capacity(&parent, "antes-de-voltar-")?;
-    let stage = tempfile::Builder::new()
-        .prefix("antes-de-voltar-")
-        .tempdir_in(&parent)?;
-    copy_files(stage.path(), source)?;
-    validate_lease()?;
-    Ok(Some(stage.keep()))
+    profiles
 }
 
 /// Caller must hold the profile lease and ensure no managed game process is running.
 pub fn backup_all(root: &Path) -> Result<Option<PathBuf>> {
-    backup_all_checked(root, || Ok(()))
+    backup_all_checked(root, || Ok(())).map(|backup| backup.map(|backup| backup.path))
 }
 
-pub fn backup_all_checked(root: &Path, validate_lease: impl Fn() -> Result<()>) -> Result<Option<PathBuf>> {
+pub fn backup_all_checked(root: &Path, validate_lease: impl Fn() -> Result<()>) -> Result<Option<Backup>> {
     let native = profile()?;
     let mut profiles = vec![(
         if cfg!(windows) { "Windows" } else { "Linux" },
@@ -352,48 +431,54 @@ fn regular_directory(path: &Path) -> Result<Option<PathBuf>> {
 }
 
 fn backup_profiles(root: &Path, profiles: Vec<(&'static str, PathBuf)>) -> Result<Option<PathBuf>> {
-    backup_profiles_checked(root, profiles, || Ok(()))
+    backup_profiles_checked(root, profiles, || Ok(())).map(|backup| backup.map(|backup| backup.path))
 }
 
-fn backup_profiles_checked(root: &Path, profiles: Vec<(&'static str, PathBuf)>, validate_lease: impl Fn() -> Result<()>) -> Result<Option<PathBuf>> {
+fn backup_profiles_checked(root: &Path, profiles: Vec<(&'static str, PathBuf)>, validate_lease: impl Fn() -> Result<()>) -> Result<Option<Backup>> {
+    backup_profiles_with_prefix(root, profiles, "manual-", false, validate_lease)
+}
+
+fn backup_profiles_with_prefix(root: &Path, profiles: Vec<(&'static str, PathBuf)>,
+    prefix: &str, flat_if_single: bool, validate_lease: impl Fn() -> Result<()>) -> Result<Option<Backup>>
+{
     validate_lease()?;
     let mut total = 0;
     let mut snapshots = Vec::new();
     for (label, profile) in profiles {
-        // The mixed preference container is projected through a progress-only
-        // allowlist in copy_files, never copied wholesale with identity/secrets.
         let files = save_files(&profile, is_save, &mut total)?;
-        if !files.is_empty() {
-            snapshots.push((label, files));
-        }
+        if !files.is_empty() { snapshots.push((label, files)); }
     }
-    if snapshots.is_empty() {
-        return Ok(None);
-    }
+    if snapshots.is_empty() { return Ok(None); }
+    fs::create_dir_all(root)?;
     let parent = backup_parent(root)?;
-    check_backup_capacity(&parent, "manual-")?;
+    check_backup_capacity(&parent, prefix)?;
     let stage = tempfile::Builder::new()
         .prefix(".backup-em-andamento-")
         .tempdir_in(&parent)?;
+    let flat = flat_if_single && snapshots.len() == 1;
+    let mut skipped_invalid = 0;
     for (index, (label, files)) in snapshots.into_iter().enumerate() {
-        let destination = stage.path().join(format!("{label}-{}", index + 1));
-        fs::create_dir(&destination)?;
-        copy_files(&destination, files)?;
+        let destination = if flat { stage.path().to_owned() } else {
+            let path = stage.path().join(format!("{label}-{}", index + 1));
+            fs::create_dir(&path)?;
+            path
+        };
+        skipped_invalid += copy_files(&destination, files)?;
     }
+    crate::install::sync_dir(stage.path())?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let unique = stage
-        .path()
-        .file_name()
+    let unique = stage.path().file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix(".backup-em-andamento-"))
         .context("não consegui criar um nome para o backup")?;
-    let completed = parent.join(format!("manual-{stamp}-{unique}"));
+    let completed = parent.join(format!("{prefix}{stamp}-{unique}"));
     ensure!(!completed.exists(), "já existe um backup com esse nome");
     validate_lease()?;
     fs::rename(stage.path(), &completed)?;
-    Ok(Some(completed))
+    crate::install::sync_dir(&parent)?;
+    Ok(Some(Backup { path: completed, skipped_invalid }))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -776,6 +861,83 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn backup_reopens_real_created_track_and_all_mission_slot_shapes() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let mut race = 1i32.to_le_bytes().to_vec();
+        race.extend([2, 3]);
+        for x in [0f32, 12.0, 24.0] {
+            for coordinate in [x, 1.0, 0.0] { race.extend(coordinate.to_le_bytes()); }
+        }
+        race.extend([1,0, 1,0, 1,0]);
+        let file = "CostaCorridasCriadas23-v1.0";
+        valid_save(&profile.path().join(file), &race);
+        assert!(creative::races(&race));
+        let preferences = serde_json::json!({"versao":1,"valores":[
+            {"chave":"CriacaoMissao-v1-0","tipo":3,"texto":"M23|0|0,0,1,1|1,6,1,1"},
+            {"chave":"CostaSlot2.CriacaoMissao-v1-3","tipo":3,"texto":"M23|300"},
+            {"chave":"CostaSlot3.CriacaoMissao-v1-2","tipo":3,"texto":"M23|600|1,0,1,1"},
+            {"chave":"CriacaoMissao-v1-4","tipo":3,"texto":"PRIVATE"},
+            {"chave":"CostaResumeKey","tipo":3,"texto":"PRIVATE"}
+        ]});
+        valid_save(&profile.path().join("CostaPreferencias-v1.0"), &serde_json::to_vec(&preferences).unwrap());
+        let backup = backup(root.path(), profile.path()).unwrap().unwrap();
+        let restored_race = fs::read(backup.join(file)).unwrap();
+        assert_eq!(transaction_payload(&restored_race), Some(race.as_slice()));
+        let restored = fs::read(backup.join("CostaPreferencias-v1.0")).unwrap();
+        let restored_prefs: serde_json::Value = serde_json::from_slice(transaction_payload(&restored).unwrap()).unwrap();
+        let entries = restored_prefs["valores"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["texto"], "M23|0|0,0,1,1|1,6,1,1");
+        assert_eq!(entries[1]["texto"], "M23|300");
+        assert_eq!(entries[2]["texto"], "M23|600|1,0,1,1");
+        assert!(!creative::mission("M23|60|1,0,1,0|0,1,1,0")); // Unrealistically close points.
+        assert!(!creative::mission("M23|60|1,NaN,1,0"));
+    }
+
+    #[test]
+    fn backup_recovers_preference_generation_without_silently_accepting_all_invalid() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let save = profile.path().join("CostaPreferencias-v1.0");
+        let reserve = profile.path().join("CostaPreferencias-v1.0.anterior");
+        let corrupt = profile.path().join("CostaPreferencias-v1.1");
+        let pref = br#"{"versao":1,"valores":[{"chave":"CostaProgress.XP","tipo":1,"inteiro":500}]}"#;
+        valid_save(&reserve, pref);
+        fs::write(&corrupt, b"truncated").unwrap();
+        let profiles = vec![("Linux", profile.path().to_owned())];
+        let backup = backup_profiles_checked(root.path(), profiles.clone(), || Ok(())).unwrap().unwrap();
+        assert_eq!(backup.skipped_invalid, 1);
+        assert!(backup.warning().contains("corrompida"));
+        let restored = fs::read(backup.path.join("Linux-1/CostaPreferencias-v1.0")).unwrap();
+        assert!(transaction_payload(&restored).is_some());
+        assert!(!backup.path.join("Linux-1/CostaPreferencias-v1.1").exists());
+        assert_eq!(fs::read(&corrupt).unwrap(), b"truncated");
+        valid_save(&save, pref);
+        let backup = backup_profiles_checked(root.path(), profiles.clone(), || Ok(())).unwrap().unwrap();
+        assert_eq!(backup.skipped_invalid, 1);
+        fs::remove_file(&reserve).unwrap();
+        fs::write(&save, b"truncated").unwrap();
+        assert!(backup_profiles_checked(root.path(), profiles, || Ok(())).is_err());
+    }
+
+    #[test]
+    fn rollback_snapshot_preserves_both_profiles_without_merging_and_deduplicates_one() {
+        let root = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        for (path, bytes) in [(a.path(), &[1u8][..]), (b.path(), &[2u8][..])] {
+            fs::write(path.join("CostaBank-v1.json"), bytes).unwrap();
+        }
+        let from = Some(a.path().to_owned());
+        assert_eq!(transition_profiles(from.clone(), from.clone()).len(), 1);
+        let profiles = transition_profiles(from, Some(b.path().to_owned()));
+        let backup = backup_profiles_with_prefix(root.path(), profiles, "antes-de-voltar-", true, || Ok(())).unwrap().unwrap();
+        assert_eq!(fs::read(backup.path.join("Perfil-atual-1/CostaBank-v1.json")).unwrap(), [1]);
+        assert_eq!(fs::read(backup.path.join("Perfil-de-destino-2/CostaBank-v1.json")).unwrap(), [2]);
     }
 
     #[cfg(target_os = "linux")]

@@ -53,6 +53,16 @@ impl StartupUpdates {
         self.pending && self.game == Some(Some(asset))
     }
 
+    pub fn take_game(&mut self) {
+        self.game = Some(None);
+        if self.ready().is_none() { self.dismiss(); }
+    }
+
+    pub fn take_launcher(&mut self) {
+        self.launcher = Some(None);
+        if self.ready().is_none() { self.dismiss(); }
+    }
+
     pub fn dismiss(&mut self) {
         *self = Self::default();
     }
@@ -91,6 +101,30 @@ mod tests {
         assert!(startup.settle(first + Duration::from_secs(15)));
         startup.launcher(Some("0.5.2".into()));
         assert_eq!(startup.ready(), Some((Some(11), None)));
+    }
+
+    #[test]
+    fn selecting_one_offer_leaves_the_other_and_does_not_create_a_second_offer() {
+        for game_first in [true, false] {
+            let mut startup = StartupUpdates::new(true);
+            startup.game(Some(11));
+            startup.launcher(Some("0.5.2".into()));
+            if game_first {
+                startup.take_game();
+                assert_eq!(startup.ready(), Some((None, Some("0.5.2"))));
+                assert!(!startup.holds_game(11));
+                startup.take_launcher();
+            } else {
+                startup.take_launcher();
+                assert_eq!(startup.ready(), Some((Some(11), None)));
+                assert!(startup.holds_game(11));
+                startup.take_game();
+            }
+            startup.game(Some(12));
+            startup.launcher(Some("0.5.3".into()));
+            assert_eq!(startup.ready(), None);
+            assert!(!startup.holds_game(11));
+        }
     }
 
     #[test]

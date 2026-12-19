@@ -3,7 +3,7 @@
 use crate::install::{self, Installed};
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fs, io::{self, Read, Write}, path::Path};
+use std::{collections::BTreeSet, fs, io::{self, Read, Write}, path::Path, sync::atomic::{AtomicBool, Ordering}};
 
 const RECORD: &str = "confirmed-damage-v1.json";
 
@@ -83,6 +83,25 @@ pub fn verify_and_clear_checked(root: &Path, version: &Installed, validate_lease
         }
         return Err(error);
     }
+    clear(root, version)
+}
+
+/// With the caller holding the same profile lease throughout the scan, an
+/// intact estimate already performed a full hash pass. Do not read every same
+/// byte again just to remove the damage record.
+pub fn estimate_repair_checked(root: &Path, version: &Installed, candidate: &crate::release::Candidate,
+    cancel: &AtomicBool, lease: &super::profile::Lease) -> Result<Option<install::RepairEstimate>>
+{
+    ensure!(lease.library().covers(root), "trava de outra instalação");
+    lease.check()?;
+    let result = install::repair_estimate(root, version, candidate, cancel);
+    lease.check()?;
+    ensure!(!cancel.load(Ordering::Relaxed), "reparo cancelado");
+    if result.is_some_and(|estimate| estimate.files == 0) { clear(root, version)?; }
+    Ok(result)
+}
+
+fn clear(root: &Path, version: &Installed) -> Result<()> {
     let mut entries = read(root)?;
     if entries.remove(&key(version)) { write(root, &entries)?; }
     Ok(())

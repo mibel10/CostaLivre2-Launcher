@@ -968,6 +968,7 @@ dependencies = [
  "getrandom 0.3.4",
  "gilrs",
  "hex",
+ "image",
  "notify-rust",
  "reflink-copy",
  "reqwest",

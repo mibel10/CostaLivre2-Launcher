@@ -4,6 +4,7 @@ export component StartupUpdatePanel inherits Rectangle {
     in property <string> game;
     in property <string> launcher;
     in property <bool> launcher-in-app;
+    in property <bool> launcher-action-enabled;
     in property <bool> game-action-enabled;
     in property <string> pad-focus;
     callback choose(string);
@@ -15,7 +16,10 @@ export component StartupUpdatePanel inherits Rectangle {
     background: #0009;
     TouchArea { }
     keyboard := FocusScope {
-        key-pressed(event) => {
+        width: 100%; height: 100%;
+        // The focused button is a child, so Esc and navigation still work
+        // after keyboard/gamepad focus moves away from this scope itself.
+        capture-key-pressed(event) => {
             if event.text == Key.Escape { root.choose("later"); return accept; }
             if event.text == Key.UpArrow || event.text == Key.LeftArrow ||
                 (event.text == Key.Tab && event.modifiers.shift) {
@@ -24,55 +28,57 @@ export component StartupUpdatePanel inherits Rectangle {
             if event.text == Key.DownArrow || event.text == Key.RightArrow || event.text == Key.Tab {
                 root.pad(2); return accept;
             }
-            if event.text == Key.Return || event.text == " " { root.pad(3); return accept; }
+            if keyboard.has-focus && (event.text == Key.Return || event.text == " ") {
+                root.pad(3); return accept;
+            }
             return reject;
         }
-    }
-    Rectangle {
-        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-        width: min(492px, parent.width - 24px);
-        height: 144px + (root.game != "" ? 57px : 0px) + (root.launcher != "" ? 57px : 0px);
-        background: Colors.surface;
-        border-width: 1px; border-color: Colors.border; border-radius: 12px;
-        VerticalLayout {
-            padding: 17px; spacing: 8px;
-            Name { text: "Atualizações disponíveis"; font-size: 20px; height: 26px; }
-            Note { text: "Escolha o que atualizar agora."; height: 20px; }
-            Rule {}
-            if root.game != "": HorizontalLayout {
-                height: 49px; spacing: 9px;
-                VerticalLayout {
-                    alignment: center; spacing: 2px;
-                    Name { text: "Jogo"; font-size: 16px; }
-                    Note { text: root.game; overflow: elide; wrap: no-wrap; font-size: 13px; }
+        Rectangle {
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            width: min(492px, parent.width - 24px);
+            height: 144px + (root.game != "" ? 57px : 0px) + (root.launcher != "" ? 57px : 0px);
+            background: Colors.surface;
+            border-width: 1px; border-color: Colors.border; border-radius: 12px;
+            VerticalLayout {
+                padding: 17px; spacing: 8px;
+                Name { text: "Atualizações disponíveis"; font-size: 20px; height: 26px; }
+                Note { text: "Escolha o que atualizar agora."; height: 20px; }
+                Rule {}
+                if root.game != "": HorizontalLayout {
+                    height: 49px; spacing: 9px;
+                    VerticalLayout {
+                        alignment: center; spacing: 2px;
+                        Name { text: "Jogo"; font-size: 16px; }
+                        Note { text: root.game; overflow: elide; wrap: no-wrap; font-size: 13px; }
+                    }
+                    Action {
+                        label: "Atualizar jogo"; width: 151px; height: 38px;
+                        modal: true; primary: true; available: root.game-action-enabled;
+                        pad-focused: root.pad-focus == "startup-game";
+                        activated => { root.choose("game"); }
+                    }
                 }
-                Action {
-                    label: "Atualizar jogo"; width: 151px; height: 38px;
-                    modal: true; primary: true; available: root.game-action-enabled;
-                    pad-focused: root.pad-focus == "startup-game";
-                    activated => { root.choose("game"); }
+                if root.launcher != "": HorizontalLayout {
+                    height: 49px; spacing: 9px;
+                    VerticalLayout {
+                        alignment: center; spacing: 2px;
+                        Name { text: "Launcher"; font-size: 16px; }
+                        Note { text: root.launcher; overflow: elide; wrap: no-wrap; font-size: 13px; }
+                    }
+                    Action {
+                        label: root.launcher-in-app ? "Atualizar launcher" : "Ver release"; width: 151px; height: 38px;
+                        modal: true; available: root.launcher-action-enabled;
+                        pad-focused: root.pad-focus == "startup-launcher";
+                        activated => { root.choose("launcher"); }
+                    }
                 }
-            }
-            if root.launcher != "": HorizontalLayout {
-                height: 49px; spacing: 9px;
-                VerticalLayout {
-                    alignment: center; spacing: 2px;
-                    Name { text: "Launcher"; font-size: 16px; }
-                    Note { text: root.launcher; overflow: elide; wrap: no-wrap; font-size: 13px; }
-                }
-                Action {
-                    label: root.launcher-in-app ? "Atualizar launcher" : "Ver release"; width: 151px; height: 38px;
-                    modal: true;
-                    pad-focused: root.pad-focus == "startup-launcher";
-                    activated => { root.choose("launcher"); }
-                }
-            }
-            HorizontalLayout {
-                height: 38px; alignment: end;
-                Action {
-                    label: "Depois"; width: 105px; height: 38px; modal: true;
-                    pad-focused: root.pad-focus == "startup-later";
-                    activated => { root.choose("later"); }
+                HorizontalLayout {
+                    height: 38px; alignment: end;
+                    Action {
+                        label: "Depois"; width: 105px; height: 38px; modal: true;
+                        pad-focused: root.pad-focus == "startup-later";
+                        activated => { root.choose("later"); }
+                    }
                 }
             }
         }

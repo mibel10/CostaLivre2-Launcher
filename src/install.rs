@@ -210,6 +210,10 @@ impl Drop for LauncherLock {
     }
 }
 
+impl ProfileLease {
+    pub(crate) fn covers(&self, root: &Path) -> bool { self.root == root }
+}
+
 impl Drop for ProfileLease {
     fn drop(&mut self) {
         // On Unix a fork briefly shares the open file description before exec.
@@ -1501,7 +1505,7 @@ fn read_inventory(payload: &Path) -> Result<Vec<InventoryEntry>> {
     ensure!(!inventory.is_empty() && inventory.len() <= MAX_FILES, "inventário inválido");
     Ok(inventory)
 }
-fn same_repair_package(v: &Installed, c: &Candidate) -> bool {
+pub fn same_repair_package(v: &Installed, c: &Candidate) -> bool {
     v.inventory_version == 1 && v.asset_id == c.asset_id && v.tag == c.tag
         && v.archive_sha256.as_ref().is_some_and(|h| h.eq_ignore_ascii_case(&c.sha256))
 }
@@ -1515,7 +1519,9 @@ pub struct RepairEstimate {
 pub fn repair_estimate(root: &Path, v: &Installed, c: &Candidate, cancel: &AtomicBool) -> Option<RepairEstimate> {
     let check = || -> Result<RepairEstimate> {
         ensure!(same_repair_package(v, c), "versão precisa de outro pacote");
-        executable_path(root, v)?;
+        let exe = executable_path(root, v)?;
+        ensure!(platform_for_executable(&exe) == Some(Platform::current()?)
+            || crate::compat::uses_compat(&exe), "a instalação não corresponde a este sistema");
         let payload = root.join("versions").join(&v.directory);
         ensure!(repair_directory(&root.join("versions"))?, "biblioteca ausente");
         let entries = read_inventory(&payload)?;
@@ -1533,7 +1539,11 @@ pub fn repair_estimate(root: &Path, v: &Installed, c: &Candidate, cancel: &Atomi
                 ensure!(estimate.bytes <= MAX_EXPANDED, "inventário ultrapassa limite de tamanho");
             }
         }
-        ensure!(estimate.files != 0 || complete(root, v), "instalação incompleta");
+        if estimate.files == 0 {
+            // A zero-result is consumed under a profile lease to prove the
+            // install intact. Require the same essential-file check as launch.
+            check_unity_player_files(&exe).context("instalação incompleta")?;
+        }
         Ok(estimate)
     };
     check().ok()
@@ -1603,6 +1613,18 @@ pub struct PreparedInstall {
 impl PreparedInstall {
     pub fn identity(&self) -> (&str, u64) { (&self.tag, self.asset_id) }
     pub fn for_repair(mut self) -> Self { self.selective = true; self }
+
+    pub fn compat_target(&self) -> bool { crate::compat::uses_compat(&self.executable) }
+
+    /// Only called on the Linux legacy-upgrade fallback. Revalidate the complete
+    /// staging generation against the original inventory before executing it.
+    pub fn verified_compat_helper(&self, root: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
+        ensure!(self.root == root && self.compat_target(), "o pacote não é um helper Windows desta biblioteca");
+        let payload = self.stage.path().join("payload");
+        self.check_staged(&payload, cancel)?;
+        let exe = repair_target(&payload, &self.executable, false)?.context(TransferDiagnosis::PackageCorrupt)?;
+        Ok(exe)
+    }
 
     // Keep a digest of the original inventory in memory, not in the directory
     // being checked. Re-hash on the activation worker while cancellation is
@@ -2620,6 +2642,45 @@ printf '%s\n' "$WINEPREFIX" "$PWD" "$@" > compat-proof.txt
         fs::write(parent.with_file_name("UnityPlayer.so"), b"CORRUPT").unwrap();
         assert!(validate_previous(root.path()).is_err());
         assert_eq!(selected(root.path()).unwrap().tag, "v2");
+    }
+
+    #[test]
+    fn intact_repair_clears_damage_only_after_one_checked_scan_with_correct_lease() {
+        use crate::game_process::{integrity, profile};
+        let _serial = profile::test_serial();
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let client = Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+        let cancel = AtomicBool::new(false);
+        #[cfg(target_os = "linux")]
+        let (archive, fixture) = (Archive::LinuxTarGz, build_linux(false));
+        #[cfg(not(target_os = "linux"))]
+        let (archive, fixture) = (Archive::WindowsZip, build_zip());
+        let (mut candidate, server) = serve_zip(fixture, 8, "v2");
+        candidate.archive = archive;
+        let current = install(path, &client, &candidate, &cancel, 0, |_, _| {}).unwrap();
+        server.join().unwrap();
+        integrity::mark(path, &current).unwrap();
+        let wrong = profile::lease_library(elsewhere.path()).unwrap();
+        assert!(integrity::estimate_repair_checked(path, &current, &candidate, &cancel, &wrong).is_err());
+        drop(wrong);
+        let lease = profile::lease_library(path).unwrap();
+        assert!(integrity::blocked(path, &current).unwrap());
+        assert_eq!(integrity::estimate_repair_checked(path, &current, &candidate, &cancel, &lease).unwrap(),
+            Some(RepairEstimate::default()));
+        assert!(!integrity::blocked(path, &current).unwrap());
+
+        integrity::mark(path, &current).unwrap();
+        let player = executable_path(path, &current).unwrap();
+        let len = fs::metadata(&player).unwrap().len();
+        fs::write(&player, vec![b'x'; len as usize]).unwrap(); // Same-length damage cannot clear the record.
+        assert!(integrity::estimate_repair_checked(path, &current, &candidate, &cancel, &lease)
+            .unwrap().unwrap().files > 0);
+        assert!(integrity::blocked(path, &current).unwrap());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(integrity::estimate_repair_checked(path, &current, &candidate, &cancel, &lease).is_err());
+        assert!(integrity::blocked(path, &current).unwrap());
     }
 
     #[test]

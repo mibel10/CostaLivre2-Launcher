@@ -504,6 +504,7 @@ fn startup_updates_keep_existing_modal_and_controller_actions_isolated() {
     ui.set_startup_game_update("v1.2.3".into());
     ui.set_startup_launcher_update("2.3.4".into());
     ui.set_startup_game_action_enabled(true);
+    ui.set_startup_launcher_action_enabled(true);
     let picked = Rc::new(RefCell::new(Vec::new()));
     let record = picked.clone();
     let weak = ui.as_weak();
@@ -531,8 +532,29 @@ fn startup_updates_keep_existing_modal_and_controller_actions_isolated() {
     assert_eq!(picked.borrow().as_slice(), ["game"]);
     assert!(!ui.get_startup_update_open());
     ui.set_startup_launcher_update("2.3.4".into());
+    ui.set_startup_launcher_action_enabled(false);
+    assert_eq!(page_actions(&ui).len(), 1, "a blocked launcher offer cannot receive controller focus");
+    ui.set_startup_launcher_action_enabled(true);
     assert_eq!(page_actions(&ui).len(), 2);
     press(&ui, &mut nav, PadAction::Back);
     assert_eq!(picked.borrow().as_slice(), ["game", "later"]);
     assert_eq!(ui.get_page(), 0);
+}
+
+#[test]
+fn normal_mode_footer_actions_are_reachable_from_every_page() {
+    slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+    let ui = Launcher::new().unwrap();
+    for page in 0..7 {
+        ui.set_page(page);
+        let actions = page_actions(&ui);
+        assert_eq!(actions.iter().filter(|a| action_focus_key(a.0) == "mode-mini").count(), 1);
+        assert_eq!(actions.iter().filter(|a| action_focus_key(a.0) == "mode-couch").count(), 1);
+    }
+    ui.set_page(0);
+    ui.set_pc_check_open(true);
+    assert!(page_actions(&ui).iter().any(|a| action_focus_key(a.0) == "mode-mini"));
+    ui.set_pc_check_open(false);
+    ui.set_runtime_guide_open(true);
+    assert!(page_actions(&ui).iter().any(|a| action_focus_key(a.0) == "mode-couch"));
 }

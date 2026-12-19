@@ -244,8 +244,14 @@ pub(crate) mod linux {
     }
 
     fn alternative_with_path(root: &Path, path: &std::ffi::OsStr) -> Option<Runner> {
-        let alternative = choose(root, path).ok()?.alternative();
+        let current = choose(root, path).ok()?;
+        let alternative = current.alternative();
         alternative.binary(path)?;
+        // Without a helper-capable runtime, an initialized prefix cannot
+        // positively prove its game is closed. Do not offer a retry that fails.
+        if current.binary(path).is_none()
+            && matches!(classify_bridge(root, current).ok()?, Bridge::Ready(_))
+        { return None; }
         is_prefix_dir(&alternative.prefix(root)).ok()?;
         Some(alternative)
     }
@@ -255,8 +261,8 @@ pub(crate) mod linux {
             !crate::game_process::running(root)?,
             "feche o jogo antes de trocar o runtime"
         );
-        let _lease = crate::game_process::profile::lease_library(root)
-            .context("feche o jogo antes de trocar o runtime")?;
+        let _lease = crate::game_process::profile::lease_runtime_switch(root)
+            .context("não consegui confirmar que os perfis estão livres para trocar o runtime")?;
         ensure!(
             !crate::game_process::running(root)?,
             "feche o jogo antes de trocar o runtime"
@@ -351,12 +357,23 @@ pub(crate) mod linux {
         make_command_for_runner(&root, &exe, work, &env::var_os("PATH").unwrap_or_default(), runner)
     }
 
-    pub(crate) fn existing_bridge(root: &Path, runner: Runner) -> Result<Option<PathBuf>> {
+    pub(crate) enum Bridge { AbsentPrefix, NotInitialized, Ready(PathBuf) }
+
+    pub(crate) fn classify_bridge(root: &Path, runner: Runner) -> Result<Bridge> {
         let prefix = runner.prefix(root);
-        if !is_prefix_dir(&prefix)? { return Ok(None); }
-        let bridge = find_profile(&prefix, Path::new("AppData/Local/CostaLivre2Launcher"))?
-            .context("prefixo existente sem ponte Windows verificável; a manutenção não foi autorizada. Abra uma build compatível nesse perfil e tente novamente")?;
-        Ok(Some(bridge))
+        if !is_prefix_dir(&prefix)? { return Ok(Bridge::AbsentPrefix); }
+        Ok(match find_profile(&prefix, Path::new("AppData/Local/CostaLivre2Launcher"))? {
+            Some(path) => Bridge::Ready(path),
+            None => Bridge::NotInitialized,
+        })
+    }
+
+    pub(crate) fn existing_bridge(root: &Path, runner: Runner) -> Result<Option<PathBuf>> {
+        Ok(match classify_bridge(root, runner)? {
+            Bridge::AbsentPrefix => None,
+            Bridge::NotInitialized => bail!("prefixo existente sem ponte Windows verificável; a manutenção não foi autorizada. Abra uma build compatível nesse perfil e tente novamente"),
+            Bridge::Ready(path) => Some(path),
+        })
     }
 
     pub(super) fn command(root: &Path, exe: &Path, work: &Path) -> Result<Command> {
@@ -499,6 +516,9 @@ pub(crate) mod linux {
             fs::create_dir_all(&proton).unwrap();
             fs::write(wine.join("save"), b"wine").unwrap();
             fs::write(proton.join("save"), b"proton").unwrap();
+            fs::create_dir_all(root.join("active")).unwrap();
+            fs::write(root.join("active/1.json"), br#"{"tag":"v1","asset_id":1,"directory":"fixture","executable":"CostaLivre2.exe","published":""}"#).unwrap();
+            assert!(crate::install::selected(root).is_some());
             assert!(choose(root, path).is_err());
             set_runner(root, Runner::Wine).unwrap();
             assert_eq!(
@@ -524,6 +544,18 @@ pub(crate) mod linux {
             );
             assert_eq!(fs::read(wine.join("save")).unwrap(), b"wine");
             assert_eq!(fs::read(proton.join("save")).unwrap(), b"proton");
+        }
+
+        #[test]
+        fn incomplete_bridge_allows_only_normal_bootstrap_no_maintenance() {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("wine-prefix/drive_c/users/wineuser/AppData/Local");
+            fs::create_dir_all(&path).unwrap();
+            assert!(matches!(classify_bridge(root.path(), Runner::Wine).unwrap(), Bridge::NotInitialized));
+            assert!(existing_bridge(root.path(), Runner::Wine).is_err());
+            let bridge = path.join("CostaLivre2Launcher");
+            fs::create_dir(&bridge).unwrap();
+            assert_eq!(existing_bridge(root.path(), Runner::Wine).unwrap(), Some(bridge));
         }
 
         #[test]

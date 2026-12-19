@@ -1157,16 +1157,78 @@ fn redesigned_home_has_a_persistent_dark_launch_dock() {
     let original = calls.get();
     activate_focused(&ui, "pc-open");
     assert!(ui.get_pc_check_open());
+    // Offscreen has no event loop: mount each conditional view before
+    // attempting to transfer keyboard focus into its focus scope.
+    ui.window().request_redraw();
+    render(&window, 590, 520, "launcher-compacto-pc");
     activate_focused(&ui, "pc-back");
     assert!(!ui.get_pc_check_open());
+    ui.window().request_redraw();
+    render(&window, 590, 520, "launcher-compacto-volta");
     activate_focused(&ui, "manage");
     assert!(ui.get_manage_open());
     ui.set_manage_open(false);
+    ui.window().request_redraw();
+    render(&window, 590, 520, "launcher-compacto-gerencia-volta");
     activate_focused(&ui, "home-news");
     assert_eq!(ui.get_page(), 1);
     ui.set_page(0);
+    ui.window().request_redraw();
+    render(&window, 590, 520, "launcher-compacto-noticias-volta");
     activate_focused(&ui, "home-room");
     assert_eq!(ui.get_page(), 2);
     assert_eq!(calls.get(), original, "home shortcuts never launch the game");
     ui.hide().unwrap();
+}
+
+#[test]
+fn startup_modal_captures_escape_and_navigation_after_button_focus() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+    let ui = Launcher::new().unwrap();
+    window.set_size(PhysicalSize::new(590, 520));
+    ui.set_reduce_motion(true);
+    ui.set_startup_game_update("v1.2.3".into());
+    ui.set_startup_game_action_enabled(true);
+    ui.set_startup_launcher_update("2.3.4".into());
+    ui.set_startup_launcher_action_enabled(true);
+    let events = Rc::new(RefCell::new(Vec::<String>::new()));
+    let choices = events.clone();
+    ui.on_startup_update_action(move |choice| choices.borrow_mut().push(choice.to_string()));
+    ui.show().unwrap();
+    ui.window().request_redraw();
+    render(&window, 590, 520, "startup-keyboard");
+    ui.set_pad_focus("startup-later".into());
+    let key = |text: slint::SharedString| {
+        slint::platform::update_timers_and_animations();
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+    };
+    key(slint::platform::Key::Escape.into());
+    assert_eq!(events.borrow().as_slice(), ["later"]);
+    let before = ui.get_virtual_pad_sequence();
+    key(slint::platform::Key::DownArrow.into());
+    assert_eq!(ui.get_virtual_pad_sequence(), before + 1);
+    assert_eq!(ui.get_virtual_pad_action(), 2);
+    // The Rust controller routes the requested movement to the button.
+    ui.set_pad_focus("startup-game".into());
+    key(" ".into());
+    assert_eq!(events.borrow().as_slice(), ["later", "game"]);
+    ui.hide().unwrap();
+}
+
+#[test]
+fn launcher_release_action_label_describes_what_pressing_it_does() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Offscreen(window))).unwrap();
+    let ui = Launcher::new().unwrap();
+    assert_eq!(ui.get_launcher_update_action_label(), "Buscar atualização do launcher");
+    ui.set_launcher_update_available(true);
+    assert_eq!(ui.get_launcher_update_action_label(), "Ver release do launcher");
+    ui.set_launcher_auto_available(true);
+    assert_eq!(ui.get_launcher_update_action_label(), "Ver release do launcher");
+    ui.set_launcher_offer_in_app(true);
+    assert_eq!(ui.get_launcher_update_action_label(), "Baixar atualização do launcher");
+    ui.set_launcher_update_ready(true);
+    assert_eq!(ui.get_launcher_update_action_label(), "Reiniciar e atualizar");
 }

@@ -7,7 +7,7 @@ build = "build.rs"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:cc", "dep:slint", "dep:slint-build", "dep:gilrs", "dep:windows", "dep:notify-rust"]
+desktop = ["dep:cc", "dep:slint", "dep:slint-build", "dep:gilrs", "dep:image", "dep:windows", "dep:notify-rust"]
 
 [[bin]]
 name = "costa-livre-launcher"
@@ -22,6 +22,7 @@ flate2 = "1.1"
 tar = "0.4"
 getrandom = "0.3"
 gilrs = { version = "=0.11.2", optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "json"] }
 serde = { version = "1.0", features = ["derive"] }

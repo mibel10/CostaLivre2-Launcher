@@ -32,11 +32,12 @@ pub enum PadStatus {
 pub enum PadFamily { Neutral, Xbox, PlayStation }
 
 pub fn pad_family(vendor: Option<u16>, name: &str) -> PadFamily {
-    let name = name.to_ascii_lowercase();
-    if vendor == Some(0x054c) || name.contains("playstation")
-        || name.contains("dualshock") || name.contains("dualsense") {
+    let contains = |word: &str| name.as_bytes().windows(word.len())
+        .any(|part| part.eq_ignore_ascii_case(word.as_bytes()));
+    if vendor == Some(0x054c) || contains("playstation")
+        || contains("dualshock") || contains("dualsense") {
         PadFamily::PlayStation
-    } else if vendor == Some(0x045e) || name.contains("xbox") || name.contains("x-box") {
+    } else if vendor == Some(0x045e) || contains("xbox") || contains("x-box") {
         PadFamily::Xbox
     } else {
         PadFamily::Neutral
@@ -58,6 +59,7 @@ pub struct GamepadInput {
     held: HashSet<(GamepadId, Button)>,
     stick: HashMap<GamepadId, i8>,
     owner: Option<(GamepadId, Instant)>,
+    family_cache: Option<(GamepadId, PadFamily)>,
     active_last_poll: bool,
     discarding_backlog: bool,
 }
@@ -70,6 +72,7 @@ impl GamepadInput {
             held: HashSet::new(),
             stick: HashMap::new(),
             owner: None,
+            family_cache: None,
             active_last_poll: false,
             discarding_backlog: false,
         }
@@ -83,16 +86,19 @@ impl GamepadInput {
         }
     }
 
-    pub fn family(&self) -> PadFamily {
+    pub fn family(&mut self) -> PadFamily {
         let Some(backend) = &self.backend else { return PadFamily::Neutral; };
-        if let Some((owner, _)) = self.owner
-            && let Some(gamepad) = backend.connected_gamepad(owner) {
-            return pad_family(gamepad.vendor_id(), gamepad.name());
-        }
-        let mut devices = backend.gamepads();
-        let Some((_, first)) = devices.next() else { return PadFamily::Neutral; };
-        if devices.next().is_some() { return PadFamily::Neutral; }
-        pad_family(first.vendor_id(), first.name())
+        let owner = self.owner.and_then(|(id, _)| backend.connected_gamepad(id).map(|pad| (id, pad)));
+        let (id, gamepad) = if let Some(owner) = owner { owner } else {
+            let mut devices = backend.gamepads();
+            let Some(first) = devices.next() else { return PadFamily::Neutral; };
+            if devices.next().is_some() { return PadFamily::Neutral; }
+            first
+        };
+        if let Some((cached_id, family)) = self.family_cache && id == cached_id { return family; }
+        let family = pad_family(gamepad.vendor_id(), gamepad.name());
+        self.family_cache = Some((id, family));
+        family
     }
 
     /// Pass false while the launcher is unfocused. This still drains connection and
@@ -115,6 +121,7 @@ impl GamepadInput {
             };
             match event.event {
                 EventType::Connected | EventType::Disconnected => {
+                    self.family_cache = None;
                     self.held.retain(|(id, _)| *id != event.id);
                     self.stick.remove(&event.id);
                     if self.owner.is_some_and(|(id, _)| id == event.id) {
@@ -218,6 +225,7 @@ mod tests {
         assert_eq!(pad_family(None, "DualSense Edge"), PadFamily::PlayStation);
         assert_eq!(pad_family(None, "Generic Bluetooth Controller"), PadFamily::Neutral);
         assert_eq!(pad_family(None, "Xbox 360 Controller"), PadFamily::Xbox);
+        assert_eq!(pad_family(None, "Controle X-bOx 🎮"), PadFamily::Xbox);
     }
 
     #[test]

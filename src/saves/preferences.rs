@@ -68,21 +68,27 @@ fn string_progress(key: &str, text: &str) -> bool {
             && text.split(';').all(|pin| pin.split(':').count() == 4
                 && pin.split(':').all(|n| n.parse::<i32>().is_ok())));
     }
+    if matches!(key, "CriacaoMissao-v1-0" | "CriacaoMissao-v1-1" | "CriacaoMissao-v1-2" | "CriacaoMissao-v1-3") {
+        return super::creative::mission(text);
+    }
     false
 }
 
 /// Preserve the original generation/revision but seal a NEW checksum over the
 /// progress-only JSON. Restoring these .0/.1 files uses the game's normal reader.
+#[cfg(test)]
 pub(super) fn sanitize(bytes: &[u8]) -> Result<Vec<u8>> {
-    ensure!(bytes.len() > 40 && bytes.len() <= 64 * 1024 * 1024 + 40,
-        "preferências de progresso fora do limite; backup não publicado");
-    let revision: [u8; 8] = bytes[..8].try_into().unwrap();
-    ensure!(i64::from_le_bytes(revision) > 0, "revisão das preferências inválida");
-    let mut sha = Sha256::new();
-    sha.update(revision);
-    sha.update(&bytes[40..]);
-    ensure!(sha.finalize()[..] == bytes[8..40], "preferências corrompidas; backup não publicado");
-    let data: Data = serde_json::from_slice(&bytes[40..])?;
+    let revision: [u8; 8] = bytes.get(..8)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| anyhow::anyhow!("revisão das preferências inválida"))?;
+    let payload = super::transaction_payload(bytes)
+        .ok_or_else(|| anyhow::anyhow!("preferências corrompidas; backup não publicado"))?;
+    sanitize_with_revision(&revision, payload)
+}
+
+/// The save reader validated the transaction before requesting this projection.
+pub(super) fn sanitize_with_revision(revision: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
+    let data: Data = serde_json::from_slice(payload)?;
     ensure!(data.versao == 1 && data.valores.len() <= 8192, "formato das preferências incompatível");
     let mut keys = BTreeSet::new();
     let mut values = Vec::new();

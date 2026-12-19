@@ -149,10 +149,12 @@ export component Launcher inherits Window {
     in-out property <bool> quality-compare: false;
     in property <string> quality-recommendation;
     in property <bool> quality-previews-available: false;
+    in property <bool> quality-previews-busy: false;
     in property <image> quality-preview-low;
     in property <image> quality-preview-balanced;
     in property <image> quality-preview-high;
     callback load-quality-previews();
+    changed quality-compare => { root.load-quality-previews(); }
     in-out property <bool> background-downloads: false;
     in-out property <int> download-rate: 0;
     in property <string> release-diagnostic;
@@ -210,9 +212,14 @@ export component Launcher inherits Window {
     in property <bool> launcher-can-apply;
     in property <bool> launcher-update-ready;
     in property <bool> launcher-update-available;
+    in property <bool> launcher-offer-in-app;
+    out property <string> launcher-update-action-label: root.launcher-update-ready ? "Reiniciar e atualizar" :
+        !root.launcher-update-available ? "Buscar atualização do launcher" :
+        root.launcher-auto-available && root.launcher-offer-in-app ? "Baixar atualização do launcher" : "Ver release do launcher";
     in property <string> startup-game-update;
     in property <string> startup-launcher-update;
     in property <bool> startup-launcher-in-app;
+    in property <bool> startup-launcher-action-enabled;
     in property <bool> startup-game-action-enabled;
     out property <bool> startup-update-open: (root.startup-game-update != "" || root.startup-launcher-update != "")
         && !root.install-open && !root.manage-open && !root.splash-visible && !root.offline;
@@ -1103,18 +1110,14 @@ export component Launcher inherits Window {
                         Chapter { text: "LAUNCHER" + (root.launcher-version == "" ? "" : "   /   " + root.launcher-version); }
                         Note { text: "Busca automática ao abrir. Você decide quando baixar o instalador."; }
                         if root.launcher-update-status != "": Note { text: root.launcher-update-status; }
-                        if root.launcher-auto-available: Action {
-                            label: root.launcher-update-ready ? "Reiniciar e atualizar" : root.launcher-update-available ?
-                                "Baixar atualização do launcher" : "Buscar atualização do launcher";
+                        Action {
+                            label: root.launcher-update-action-label;
                             available: root.launcher-update-ready ? root.launcher-can-apply : root.launcher-can-check;
                             pad-focused: root.pad-focus == "settings-launcher-update"; reveal(y, h) => { versions.reveal-row(y, h); }
                             activated => {
                                 if root.launcher-update-ready { root.apply-launcher-update(); }
                                 else { root.check-launcher-update(); }
                             }
-                        }
-                        if root.launcher-update-available && !root.launcher-auto-available: Action {
-                            label: "Abrir releases do launcher"; pad-focused: root.pad-focus == "settings-launcher-releases"; reveal(y, h) => { versions.reveal-row(y, h); } activated => { root.manage-action("launcher-releases"); }
                         }
                         if root.desktop-launcher-action != "": Action {
                             label: root.confirm-desktop-removal ? "Confirmar remoção do launcher" : root.desktop-launcher-action;
@@ -1160,11 +1163,12 @@ export component Launcher inherits Window {
                         Action {
                             label: root.quality-compare ? "Fechar comparação" : "Comparar perfis";
                             pad-focused: root.pad-focus == "quality-compare"; reveal(y, h) => { game.reveal-row(y, h); }
-                            activated => { root.quality-compare = !root.quality-compare; if root.quality-compare { root.load-quality-previews(); } }
+                            activated => { root.quality-compare = !root.quality-compare; }
                         }
                         if root.quality-compare: VerticalLayout {
                             spacing: 6px;
-                            Note { text: root.quality-previews-available ? "Mesma cena, três perfis." : "Sem capturas ainda. Numa build compatível, entre no Modo Foto (F6) e pressione F8 para capturar a mesma cena."; }
+                            Note { text: root.quality-previews-busy ? "Carregando capturas…" : root.quality-previews-available ?
+                                "Mesma cena, três perfis." : "Sem capturas ainda. Numa build compatível, entre no Modo Foto (F6) e pressione F8 para capturar a mesma cena."; }
                             if root.quality-previews-available: HorizontalLayout {
                                 spacing: 7px; height: 98px;
                                 Image { source: root.quality-preview-low; image-fit: contain; horizontal-stretch: 1; }
@@ -1804,6 +1808,7 @@ export component Launcher inherits Window {
         width: 100%; height: 100%;
         game: root.startup-game-update; launcher: root.startup-launcher-update;
         launcher-in-app: root.startup-launcher-in-app;
+        launcher-action-enabled: root.startup-launcher-action-enabled;
         game-action-enabled: root.startup-game-action-enabled;
         pad-focus: root.pad-focus;
         choose(action) => { root.startup-update-action(action); }
