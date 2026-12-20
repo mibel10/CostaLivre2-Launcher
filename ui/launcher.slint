@@ -381,6 +381,11 @@ export component Launcher inherits Window {
     callback rollback();
     callback preferences-changed();
     callback releases();
+    callback download-hd-pack();
+    in property <bool> hd-pack-available;
+    in property <bool> hd-pack-game-present;
+    in property <bool> hd-pack-installed;
+    in property <string> hd-pack-status;
     callback open-device-download(bool);
     callback open-device-catalog();
     in property <bool> device-download-busy;
@@ -1063,6 +1068,19 @@ export component Launcher inherits Window {
                         if root.recovery-message != "": Note {
                             text: root.recovery-message + " " + root.rollback-explanation; }
                         if root.offline: Note { text: "Para buscar versões, desligue o modo offline em Ferramentas."; color: Colors.sand; }
+                        Rule {}
+                        Chapter { text: "PACOTE HD OPCIONAL"; }
+                        Note { text: "Texturas 2K para carros, garagem e orla. O jogo base não baixa esse extra. Requer uma build compatível; a #111 não reconhece o pacote."; }
+                        if root.offline || !root.hd-pack-game-present: Note {
+                            text: root.offline ? "Desative o modo offline para baixar." : "Instale o jogo pelo launcher antes de baixar o HD.";
+                            color: Colors.sand;
+                        }
+                        if root.hd-pack-status != "": Note { text: root.hd-pack-status; color: Colors.sand; }
+                        if root.hd-pack-installed: Tag { text: "HD INSTALADO"; }
+                        Action { label: root.hd-pack-installed ? "Reinstalar Pacote HD" : "Baixar Pacote HD · 118 MB";
+                            available: root.hd-pack-available;
+                            pad-focused: root.pad-focus == "download-hd-pack"; reveal(y, h) => { operations.reveal-row(y, h); }
+                            activated => { root.download-hd-pack(); } }
                         Rule {}
                         Chapter { text: "OUTROS APARELHOS"; }
                         Note { text: "Downloads oficiais pelo navegador. Se só houver prévia, abre a release pra você escolher. A versão pode ser diferente da do PC."; }

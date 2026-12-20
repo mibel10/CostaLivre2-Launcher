@@ -162,7 +162,19 @@ fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
     );
 
     assert!(!page_actions(&ui).iter().any(|a| action_focus_key(a.0).starts_with("device-")));
+    ui.set_hd_pack_available(true);
+    assert!(!page_actions(&ui).iter().any(|a| action_focus_key(a.0) == "download-hd-pack"));
     ui.set_offline(false);
+    let hd = Rc::new(Cell::new(0));
+    let observed = hd.clone();
+    ui.on_download_hd_pack(move || observed.set(observed.get() + 1));
+    select(&ui, &mut nav, "download-hd-pack");
+    press(&ui, &mut nav, Confirm);
+    assert_eq!(hd.get(), 1);
+    ui.set_hd_pack_installed(true);
+    sync(&ui, &mut nav);
+    assert_eq!(ui.get_pad_focus(), "download-hd-pack");
+    ui.set_hd_pack_available(false);
     let catalog = Rc::new(Cell::new(0));
     let observed = catalog.clone();
     ui.on_open_device_catalog(move || observed.set(observed.get() + 1));

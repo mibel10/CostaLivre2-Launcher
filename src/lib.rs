@@ -14,3 +14,5 @@ pub mod storage_tools;
 pub mod invite_link;
 pub mod pc_check;
 pub mod studio;
+
+pub mod hd_pack;

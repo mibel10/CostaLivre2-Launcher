@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use costa_livre_launcher::{
     gamepad::{GamepadInput, PadAction, PadStatus},
-    compat, game_process, invites, reports, saves, launcher_health, storage_tools,
+    compat, game_process, hd_pack, invites, reports, saves, launcher_health, storage_tools,
     launcher_reliability::{self as reliability, MaintenanceOperation as Operation, MaintenanceOutcome as Outcome},
 };
 use costa_livre_launcher::{
@@ -232,6 +232,8 @@ struct Model {
     profile_error: Option<String>,
     next_progress_paint: Instant,
     release_diagnostic: Option<ReleaseDiagnostic>,
+    hd_pack_working: bool,
+    hd_pack_status: String,
     device_download_busy: bool,
     device_download_generation: u64,
     device_download_status: String,
@@ -370,6 +372,7 @@ enum Notification {
     Restored(Result<(Installed, Option<saves::Backup>)>),
     Friends(u64, Result<costa_livre_launcher::social::Snapshot>),
     BrowserOpened { report: bool, result: Result<()> },
+    HdPackDone(Result<()>),
     DeviceDownloadResolved(u64, release::OtherDevice, Result<release::DeviceDownload>),
     DeviceDownloadOpened(u64, release::OtherDevice, release::DeviceDownload, Result<()>),
     DeviceCatalogOpened(u64, Result<()>),
@@ -978,6 +981,15 @@ impl Model {
         ui.set_invite_test_status(self.invite_test_status.as_str().into());
         let has_game = !self.integrity_blocked && self.disk_snapshot.as_ref().is_some_and(|disk| disk.valid);
         let downloading = self.busy == Busy::Downloading;
+        let hd_installed = ui.get_page() == 3 && self.active.as_ref()
+            .and_then(|v| install::executable_path(&self.folder, v).ok())
+            .is_some_and(|exe| hd_pack::present(&exe));
+        ui.set_hd_pack_game_present(has_game);
+        ui.set_hd_pack_available(has_game && !self.prefs.offline && self.can_maintain() && !self.launcher_update_busy);
+        ui.set_hd_pack_installed(hd_installed);
+        ui.set_hd_pack_status(if self.hd_pack_working { self.message.as_str() }
+            else if !hd_installed && self.hd_pack_status.starts_with("Pacote HD instalado") { "" }
+            else { self.hd_pack_status.as_str() }.into());
         let phase = self.transfer_phase.load(Ordering::Acquire);
         let committing = downloading && phase == TRANSFER_COMMITTING;
         let running = self.game_running();
@@ -1050,6 +1062,7 @@ impl Model {
                 && !running
                 && !self.friends_helper
                 && !committing
+                && !self.hd_pack_working
                 && (!downloading || self.prefs.background_downloads),
         );
         ui.set_recovery_message(self.recovery.as_deref().unwrap_or_default().into());
@@ -1558,7 +1571,7 @@ impl Model {
     }
 
     fn play_request(&mut self, tx: &mpsc::Sender<Notification>, room: Option<costa_livre_launcher::invite_link::Pending>) {
-        if self.launch_pending || self.close_pending || self.game_running() || self.recovery_pending || self.integrity_blocked
+        if self.hd_pack_working || self.launch_pending || self.close_pending || self.game_running() || self.recovery_pending || self.integrity_blocked
             || self.busy == Busy::Restoring
             || (self.busy == Busy::Downloading
                 && (!self.prefs.background_downloads
@@ -1841,6 +1854,35 @@ impl Model {
     fn device_request_current(&self, generation: u64) -> bool {
         self.device_download_busy && generation == self.device_download_generation
             && !self.prefs.offline && !self.close_pending
+    }
+
+    fn install_hd_pack(&mut self, tx: mpsc::Sender<Notification>) {
+        if self.prefs.offline || !self.can_maintain() || self.launcher_update_busy || self.integrity_blocked {
+            return;
+        }
+        let Some(version) = self.active.clone() else { return; };
+        self.busy = Busy::Downloading;
+        self.hd_pack_working = true;
+        self.progress = 0.0;
+        self.hd_pack_status = "Preparando o download opcional…".into();
+        self.message = self.hd_pack_status.clone();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.transfer_phase = Arc::new(AtomicU8::new(TRANSFER_OPEN));
+        let cancel = self.cancel.clone();
+        let phase = self.transfer_phase.clone();
+        let root = self.folder.clone();
+        let guard = self.launcher_lock.clone();
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let result = hd_pack::download(&root, &version, &cancel,
+                || claim_transfer(&phase, TRANSFER_COMMITTING),
+                |fraction, status| {
+                    // The common UI reserves .72–.73 for verification.
+                    let progress = if fraction >= 0.94 { 0.73 } else { fraction * 0.8 };
+                    let _ = tx.send(Notification::Progress(progress, status.into()));
+                });
+            let _ = tx.send(Notification::HdPackDone(result));
+        });
     }
 
     fn begin_device_request(&mut self, status: String) -> Option<u64> {
@@ -2246,6 +2288,21 @@ impl Model {
                     }
 
                 };
+            }
+            Notification::HdPackDone(result) => {
+                let cancelled = self.transfer_phase.load(Ordering::Acquire) == TRANSFER_CANCELLED;
+                self.hd_pack_working = false;
+                self.busy = Busy::Idle;
+                self.progress = 0.0;
+                self.hd_pack_status = match result {
+                    Ok(()) => "Pacote HD instalado. Em uma build compatível, ative em Gráficos → Ajustes avançados.".into(),
+                    Err(_) if cancelled => "Download cancelado. O jogo e o pacote anterior foram preservados.".into(),
+                    Err(e) => format!("Não consegui instalar o Pacote HD: {e:#}. Tente novamente."),
+                };
+                self.message = self.hd_pack_status.clone();
+                self.toast(if cancelled { "Pacote HD cancelado" } else if self.hd_pack_status.starts_with("Pacote HD instalado") {
+                    "Pacote HD instalado"
+                } else { "Falha no Pacote HD" }, !cancelled && self.hd_pack_status.starts_with("Não consegui"));
             }
             Notification::DeviceDownloadResolved(generation, device, result) => {
                 if !self.device_request_current(generation) {
@@ -3824,6 +3881,16 @@ fn bind(ui: &Launcher, state: &Rc<RefCell<Model>>, tx: &mpsc::Sender<Notificatio
         let model = Rc::clone(state);
         let tx = tx.clone();
         let weak = ui.as_weak();
+        ui.on_download_hd_pack(move || {
+            let mut model = model.borrow_mut();
+            model.install_hd_pack(tx.clone());
+            if let Some(ui) = weak.upgrade() { model.paint(&ui); }
+        });
+    }
+    {
+        let model = Rc::clone(state);
+        let tx = tx.clone();
+        let weak = ui.as_weak();
         ui.on_open_device_download(move |xbox| {
             let mut model = model.borrow_mut();
             let device = if xbox { release::OtherDevice::Xbox } else { release::OtherDevice::Android };
@@ -3979,6 +4046,7 @@ fn action_focus_key(label: &str) -> &'static str {
         "Entrar pelo convite" => "friends-enter-room",
         "Limpar convite" => "friends-discard-room",
         "Buscar atualização" => "update-refresh",
+        "Baixar Pacote HD · 118 MB" | "Reinstalar Pacote HD" => "download-hd-pack",
         "Baixar APK Android" => "device-android",
         "Abrir pacote Xbox" => "device-xbox",
         "Ver versões oficiais" => "device-catalog",
@@ -4223,6 +4291,10 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             }
             if ui.get_can_cancel_transfer() {
                 a.push((if ui.get_can_pause_transfer() { "Pausar instalação" } else { "Cancelar instalação" }, Launcher::invoke_cancel_transfer));
+            }
+            if ui.get_hd_pack_available() && !ui.get_offline() {
+                a.push((if ui.get_hd_pack_installed() { "Reinstalar Pacote HD" } else { "Baixar Pacote HD · 118 MB" },
+                    Launcher::invoke_download_hd_pack));
             }
             if !ui.get_offline() && !ui.get_device_download_busy() {
                 a.push(("Baixar APK Android", |w| w.invoke_open_device_download(false)));
@@ -4920,6 +4992,8 @@ fn main() -> Result<()> {
         next_progress_paint: Instant::now(),
         profile_error: None,
         release_diagnostic: None,
+        hd_pack_working: false,
+        hd_pack_status: String::new(),
         device_download_busy: false,
         device_download_generation: 0,
         device_download_status: String::new(),

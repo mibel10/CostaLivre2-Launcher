@@ -975,6 +975,11 @@ fn check_uninstall_inventory(payload: &Path) -> Result<()> {
             let meta = fs::symlink_metadata(&absolute)?;
             ensure!(!redirected(&meta), "há um atalho dentro da instalação. Nenhum arquivo foi removido");
             if meta.is_dir() {
+                if !dirs.contains(rel) && rel.file_name() == Some(std::ffi::OsStr::new("CL2-HD"))
+                    && crate::hd_pack::managed(&absolute).is_ok()
+                {
+                    continue; // É um extra do launcher, não faz parte do ZIP base.
+                }
                 ensure!(dirs.contains(rel), "há uma pasta fora do pacote: {}. Mova seus arquivos antes de remover", rel.display());
                 stack.push(absolute);
             } else {
@@ -1709,6 +1714,15 @@ impl PreparedInstall {
             return selective_repair(root, active, &payload, cancel, entries, self.inventory_digest, begin_commit);
         }
         drop(entries);
+        if let Some(active) = selected(root)
+            && let Ok(old_exe) = executable_path(root, &active)
+        {
+            // Um extra ausente ou sem espaço não impede atualizar o jogo.
+            // A versão anterior retém seu pacote independente.
+            let new_exe = payload.join(&self.executable);
+            crate::hd_pack::inherit(&old_exe, &new_exe, cancel)?;
+        }
+        ensure!(!cancel.load(Ordering::Relaxed), "instalação cancelada");
         let id = next_id(root)?;
         let directory = format!("{}-{id:039}", self.asset_id);
         let destination = root.join("versions").join(&directory);
