@@ -1,6 +1,10 @@
 name: Preparar atualização assinada do launcher Linux
 
 on:
+  workflow_run:
+    workflows: [Build launcher Linux]
+    branches: [main]
+    types: [completed]
   workflow_dispatch:
     inputs:
       build_run:
@@ -18,7 +22,10 @@ concurrency:
 
 jobs:
   prepare:
-    if: github.repository == 'mibel10/CostaLivre2-Launcher' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'mibel10/CostaLivre2-Launcher' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_sha == github.sha))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: launcher-linux-signing
@@ -29,7 +36,7 @@ jobs:
       - name: Validar e baixar os artefatos do commit
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_RUN: ${{ inputs.build_run }}
+          BUILD_RUN: ${{ inputs.build_run || github.event.workflow_run.id }}
           CL2_SIGN_INPUT: ${{ runner.temp }}/cl2-linux-release
         run: |
           set -euo pipefail
