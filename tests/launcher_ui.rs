@@ -60,7 +60,9 @@ fn open_home_extras(ui: &Launcher, window: &MinimalSoftwareWindow) {
     let width = size.width as usize;
     let mut pixels = vec![Rgb8Pixel::default(); width * size.height as usize];
     ui.window().request_redraw();
-    assert!(window.draw_if_needed(|renderer| renderer.render(&mut pixels, width)));
+    assert!(window.draw_if_needed(|renderer| {
+        renderer.render(&mut pixels, width);
+    }));
 }
 
 // A software frame must contain visible contrast across appreciable areas.

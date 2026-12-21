@@ -4106,10 +4106,10 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
     let mut a: Vec<UiAction> = Vec::new();
     if ui.get_startup_update_open() {
         a.push(("Lembrar depois", |w| w.invoke_startup_update_action("later".into())));
-        if ui.get_startup_game_action_enabled() {
+        if !ui.get_startup_game_update().is_empty() && ui.get_startup_game_action_enabled() {
             a.push(("Atualizar jogo na abertura", |w| w.invoke_startup_update_action("game".into())));
         }
-        if ui.get_startup_launcher_action_enabled() {
+        if !ui.get_startup_launcher_update().is_empty() && ui.get_startup_launcher_action_enabled() {
             let label = if ui.get_startup_launcher_in_app() { "Atualizar launcher na abertura" }
                 else { "Ver release na abertura" };
             a.push((label, |w| w.invoke_startup_update_action("launcher".into())));
@@ -4781,6 +4781,10 @@ fn minimized_tick_keeps_background_tasks_alive_without_foreground_cadence() {
 }
 
 fn main() -> Result<()> {
+    run_launcher(|ui| ui.run())
+}
+
+fn run_launcher(run_window: impl FnOnce(&Launcher) -> Result<(), slint::PlatformError>) -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--block-index")) {
         return install::write_block_index(Path::new(&std::env::args_os().nth(2).context("informe o pacote")?));
     }
@@ -5283,7 +5287,7 @@ fn main() -> Result<()> {
             }
         });
     }
-    ui.run()?;
+    run_window(&ui)?;
     drop(timer);
     drop(ui);
     let pending = {

@@ -409,8 +409,7 @@ fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
 #[cfg(target_os = "linux")]
 #[test]
 fn offline_main_renders_and_persists_the_selected_city() {
-    use slint::platform::{PointerEventButton, WindowEvent};
-    use slint::{LogicalPosition, PhysicalSize, Rgb8Pixel};
+    use slint::{PhysicalSize, Rgb8Pixel};
 
     const CHILD: &str = "CL2_OFFLINE_UI_SANDBOX";
     if std::env::var_os(CHILD).is_none() {
@@ -474,55 +473,60 @@ fn offline_main_renders_and_persists_the_selected_city() {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
             Ok(self.0.clone())
         }
-        fn run_event_loop(&self) -> Result<(), slint::PlatformError> {
-            let window = &self.0;
-            window.set_size(PhysicalSize::new(1366, 768));
-            let tap = |x, y| {
-                let position = LogicalPosition::new(x, y);
-                let button = PointerEventButton::Left;
-                window.dispatch_event(WindowEvent::PointerMoved { position });
-                window.dispatch_event(WindowEvent::PointerPressed { position, button });
-                window.dispatch_event(WindowEvent::PointerReleased { position, button });
-                slint::platform::update_timers_and_animations();
-            };
-            let frame = |name: &str| {
-                slint::platform::update_timers_and_animations();
-                window.request_redraw();
-                let mut pixels = vec![Rgb8Pixel::default(); 1366 * 768];
-                assert!(window.draw_if_needed(|renderer| {
-                    renderer.render(&mut pixels, 1366);
-                }));
-                assert!(pixels.iter().filter(|p| p.r > 180 && p.g > 120).count() > 1000);
-                if let Some(path) = std::env::var_os("CL2_UI_PREVIEW_DIR") {
-                    use std::io::Write;
-                    let dir = PathBuf::from(path);
-                    fs::create_dir_all(&dir).unwrap();
-                    let mut file =
-                        std::io::BufWriter::new(fs::File::create(dir.join(name)).unwrap());
-                    write!(file, "P6\n1366 768\n255\n").unwrap();
-                    for pixel in &pixels {
-                        file.write_all(&[pixel.r, pixel.g, pixel.b]).unwrap();
-                    }
-                    file.flush().unwrap();
-                }
-            };
-            frame("49-linux-offline-inicio.ppm");
-            tap(1140.0, 425.0); // Configurar conexão
-            frame("53-linux-offline-conexao.ppm");
-            tap(73.0, 35.0); // Jogo
-            frame("54-linux-offline-volta.ppm");
-            tap(490.0, 649.0); // Calado
-            frame("50-linux-offline-calado.ppm");
-            tap(570.0, 35.0); // Opções
-            frame("51-linux-offline-opcoes.ppm");
-            tap(455.0, 380.0); // Receber versões beta do jogo
-            frame("52-linux-offline-beta.ppm");
-            Ok(())
-        }
     }
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(MainWindow(window))).unwrap();
-    super::main().unwrap();
+    slint::platform::set_platform(Box::new(MainWindow(window.clone()))).unwrap();
+    super::run_launcher(|ui| {
+        ui.show()?;
+        window.set_size(PhysicalSize::new(1366, 768));
+        let frame = |name: &str| {
+            slint::platform::update_timers_and_animations();
+            window.request_redraw();
+            let mut pixels = vec![Rgb8Pixel::default(); 1366 * 768];
+            assert!(window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, 1366);
+            }));
+            assert!(pixels.iter().filter(|p| p.r > 180 && p.g > 120).count() > 1000);
+            if let Some(path) = std::env::var_os("CL2_UI_PREVIEW_DIR") {
+                use std::io::Write;
+                let dir = PathBuf::from(path);
+                fs::create_dir_all(&dir).unwrap();
+                let mut file =
+                    std::io::BufWriter::new(fs::File::create(dir.join(name)).unwrap());
+                write!(file, "P6\n1366 768\n255\n").unwrap();
+                for pixel in &pixels {
+                    file.write_all(&[pixel.r, pixel.g, pixel.b]).unwrap();
+                }
+                file.flush().unwrap();
+            }
+        };
+        frame("49-linux-offline-inicio.ppm");
+        let mut nav = PadUi::default();
+        select(ui, &mut nav, "status");
+        press(ui, &mut nav, PadAction::Confirm);
+        assert_eq!(ui.get_page(), 6, "offline status leads to connection settings");
+        frame("53-linux-offline-conexao.ppm");
+        press(ui, &mut nav, PadAction::Back);
+        assert_eq!(ui.get_page(), 0);
+        frame("54-linux-offline-volta.ppm");
+        open_home_shortcuts(ui, &mut nav);
+        select(ui, &mut nav, "play-city");
+        press(ui, &mut nav, PadAction::Confirm);
+        assert_eq!(ui.get_city(), 1);
+        frame("50-linux-offline-calado.ppm");
+        for _ in 0..7 {
+            if ui.get_page() == 4 { break; }
+            press(ui, &mut nav, PadAction::NextTab);
+        }
+        assert_eq!(ui.get_page(), 4);
+        frame("51-linux-offline-opcoes.ppm");
+        select(ui, &mut nav, "settings-beta");
+        press(ui, &mut nav, PadAction::Confirm);
+        assert!(ui.get_beta());
+        frame("52-linux-offline-beta.ppm");
+        ui.hide()
+    })
+    .unwrap();
 }
 
 #[test]
@@ -564,7 +568,10 @@ fn startup_updates_keep_existing_modal_and_controller_actions_isolated() {
     assert!(!ui.get_startup_update_open());
     ui.set_startup_launcher_update("2.3.4".into());
     ui.set_startup_launcher_action_enabled(false);
-    assert_eq!(page_actions(&ui).len(), 1, "a blocked launcher offer cannot receive controller focus");
+    // The prior game offer was cleared but its availability flag is intentionally
+    // still true: a stale flag cannot add a button the modal does not display.
+    let focused = page_actions(&ui).into_iter().map(|a| action_focus_key(a.0)).collect::<Vec<_>>();
+    assert_eq!(focused, ["startup-later"], "only visible, enabled offers can receive controller focus");
     ui.set_startup_launcher_action_enabled(true);
     assert_eq!(page_actions(&ui).len(), 2);
     press(&ui, &mut nav, PadAction::Back);
