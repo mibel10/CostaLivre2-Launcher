@@ -1,0 +1,63 @@
+name: Preparar atualização assinada do launcher Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: ID da build Linux bem-sucedida no mesmo commit da main
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: launcher-linux-signing
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'mibel10/CostaLivre2-Launcher' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: launcher-linux-signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validar e baixar os artefatos do commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run }}
+          CL2_SIGN_INPUT: ${{ runner.temp }}/cl2-linux-release
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RUN" =~ ^[1-9][0-9]{0,17}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" |
+            jq -e --arg repository "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
+              .path == ".github/workflows/linux.yml"
+              and .head_branch == "main"
+              and .head_sha == $sha
+              and .head_repository.full_name == $repository
+              and .status == "completed"
+              and .conclusion == "success"
+              and (.event == "workflow_dispatch" or .event == "push")' >/dev/null
+          mkdir -m 700 "$CL2_SIGN_INPUT"
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" \
+            --name CostaLivre2-Launcher-Native-x64 --dir "$CL2_SIGN_INPUT"
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" \
+            --name CostaLivre2-Launcher-Linux-x64 --dir "$CL2_SIGN_INPUT"
+          test -s "$CL2_SIGN_INPUT/CostaLivre2-Launcher-Linux-x64.tar.gz"
+      - name: Assinar manifesto e verificar com a chave do launcher
+        env:
+          CL2_SIGN_INPUT: ${{ runner.temp }}/cl2-linux-release
+          CL2_LAUNCHER_UPDATE_PUBLIC_KEY: ${{ vars.CL2_LAUNCHER_UPDATE_PUBLIC_KEY }}
+          CL2_LAUNCHER_SIGNING_PEM: ${{ secrets.CL2_LAUNCHER_SIGNING_PEM }}
+        run: python3 .github/scripts/assinar-launcher-linux.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: CostaLivre2-Launcher-Linux-Release-Assinada
+          path: ${{ runner.temp }}/cl2-linux-release
+          if-no-files-found: error
+          retention-days: 7
