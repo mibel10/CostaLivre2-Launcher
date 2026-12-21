@@ -34,7 +34,8 @@ jobs:
       - name: Testar navegação por controle
         run: cargo test --release --locked --lib gamepad::tests
       - name: Testar assinatura e troca do executável Linux
-        run: cargo test --release --locked --bin costa-livre-launcher launcher_distribution:: -- --test-threads=1
+        run: |
+          cargo test --release --locked --bin costa-livre-launcher 'launcher_distribution::' -- --test-threads=1
       - name: Testar interface Slint sem janela
         run: cargo test --release --locked --test launcher_ui
       - name: Consultar o ZIP Windows compartilhado (sonda externa)
