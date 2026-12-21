@@ -56,6 +56,16 @@ fn select(ui: &Launcher, nav: &mut PadUi, key: &str) {
     panic!("focus {key} not reachable on page {}", ui.get_page());
 }
 
+fn open_home_shortcuts(ui: &Launcher, nav: &mut PadUi) {
+    if ui.get_home_extras_open() { return; }
+    select(ui, nav, "home-more");
+    press(ui, nav, PadAction::Confirm);
+    assert!(ui.get_home_extras_open());
+    assert_eq!(ui.get_pad_focus(), "home-more");
+    assert!(ui.get_controller_hint().contains("Menos atalhos"));
+    check_unique_targets(ui);
+}
+
 fn check_unique_targets(ui: &Launcher) {
     let mut targets = std::collections::HashSet::new();
     for (label, _) in page_actions(ui) {
@@ -105,11 +115,19 @@ fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
     }
     for (key, page) in [("home-news", 1), ("home-room", 2), ("home-friends", 2)] {
         ui.set_page(0);
+        assert!(!ui.get_home_extras_open());
+        assert!(!page_actions(&ui).iter().any(|a| action_focus_key(a.0) == key));
+        open_home_shortcuts(&ui, &mut nav);
         select(&ui, &mut nav, key);
         press(&ui, &mut nav, Confirm);
         assert_eq!(ui.get_page(), page, "home shortcut {key} uses the existing page");
     }
     ui.set_page(0);
+    open_home_shortcuts(&ui, &mut nav);
+    press(&ui, &mut nav, Back);
+    assert!(!ui.get_home_extras_open());
+    assert_eq!(ui.get_pad_focus(), "home-more");
+    open_home_shortcuts(&ui, &mut nav);
     select(&ui, &mut nav, "pc-open");
     press(&ui, &mut nav, Confirm);
     assert!(ui.get_pc_check_open());
@@ -334,6 +352,7 @@ fn controller_focus_tracks_visible_actions_and_never_reuses_a_confirmation() {
 
     ui.set_page(0);
     sync(&ui, &mut nav);
+    open_home_shortcuts(&ui, &mut nav);
     select(&ui, &mut nav, "manage");
     press(&ui, &mut nav, Confirm);
     assert!(ui.get_manage_open());
@@ -560,10 +579,14 @@ fn normal_mode_footer_actions_are_reachable_from_every_page() {
     for page in 0..7 {
         ui.set_page(page);
         let actions = page_actions(&ui);
-        assert_eq!(actions.iter().filter(|a| action_focus_key(a.0) == "mode-mini").count(), 1);
-        assert_eq!(actions.iter().filter(|a| action_focus_key(a.0) == "mode-couch").count(), 1);
+        let expected = usize::from(page != 0);
+        assert_eq!(actions.iter().filter(|a| action_focus_key(a.0) == "mode-mini").count(), expected);
+        assert_eq!(actions.iter().filter(|a| action_focus_key(a.0) == "mode-couch").count(), expected);
     }
     ui.set_page(0);
+    ui.set_home_extras_open(true);
+    assert!(page_actions(&ui).iter().any(|a| action_focus_key(a.0) == "mode-mini"));
+    assert!(page_actions(&ui).iter().any(|a| action_focus_key(a.0) == "mode-couch"));
     ui.set_pc_check_open(true);
     assert!(page_actions(&ui).iter().any(|a| action_focus_key(a.0) == "mode-mini"));
     ui.set_pc_check_open(false);

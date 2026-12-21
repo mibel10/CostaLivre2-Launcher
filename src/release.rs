@@ -28,10 +28,9 @@ impl Platform {
             _ => bail!("este launcher é para Windows e Linux x64"),
         }
     }
-    /// Desktop hosts share the official Windows game archive.
+    /// New installs use the official native game package for this host.
     pub fn game_download() -> Result<Self> {
-        Self::current()?;
-        Ok(Self::Windows)
+        Self::current()
     }
 
     pub fn name(self) -> &'static str {
@@ -1116,6 +1115,20 @@ Descrição geral: novo HUD e um passeio por Santa Luz.
             "CostaLivre2-Windows.zip", "CostaLivre2Windows.zip",
         ]);
         assert!(repair_asset(&ambiguous, "v2", 17, Platform::Windows).is_err());
+    }
+
+    #[test]
+    fn desktop_download_targets_the_host_and_linux_never_falls_back_to_wine() {
+        let host = Platform::current().unwrap();
+        assert_eq!(Platform::game_download().unwrap(), host);
+        let both = availability_release("v0.5.7", false, false, &[
+            "CostaLivre2-Windows-x64.zip", "CostaLivre2-Linux-x64.tar.gz"]);
+        assert_eq!(desktop_asset(&both, Platform::Linux).unwrap().unwrap().1, Archive::LinuxTarGz);
+        assert_eq!(desktop_asset(&both, Platform::Windows).unwrap().unwrap().1, Archive::WindowsZip);
+        let windows = availability_release("newer", false, false, &["CostaLivre2-Windows-x64.zip"]);
+        assert!(desktop_asset(&windows, Platform::Linux).unwrap().is_none());
+        assert!(installed_asset(&both, "v0.5.7", both.assets[0].id, Platform::Windows).is_ok());
+        assert!(installed_asset(&both, "v0.5.7", both.assets[0].id, Platform::Linux).is_err());
     }
 
     #[test]

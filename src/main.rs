@@ -710,12 +710,12 @@ impl Model {
     fn newer(&self) -> bool {
         !self.prefs.offline && self.remote.as_ref().is_some_and(|r| {
             self.active.as_ref().is_none_or(|v| {
+                let platform_changes = install::platform_for_executable(&v.executable)
+                    .is_some_and(|p| p != r.archive.platform());
                 reliability::is_republished(v, r) || (r.asset_id != v.asset_id
-                    && !(v.published.is_empty() && v.tag == r.tag
-                        && install::platform_for_executable(&v.executable) == Some(r.archive.platform()))
+                    && !(v.published.is_empty() && v.tag == r.tag && !platform_changes)
                     && (r.published > v.published
-                        || (r.published == v.published && (r.asset_id > v.asset_id
-                            || install::platform_for_executable(&v.executable) == Some(Platform::Linux)))))
+                        || (r.published == v.published && (r.asset_id > v.asset_id || platform_changes))))
             })
         })
     }
@@ -752,9 +752,10 @@ impl Model {
             && matches!(self.active_transfer, Some((Operation::Install | Operation::Update, _)))
     }
 
-    fn switching_to_compat(&self) -> bool {
-        self.platform == Platform::Linux && self.active.as_ref().is_some_and(|v|
-            install::platform_for_executable(&v.executable) == Some(Platform::Linux))
+    fn switching_to_native_linux(&self) -> bool {
+        self.platform == Platform::Linux
+            && self.remote.as_ref().is_some_and(|remote| remote.archive.platform() == Platform::Linux)
+            && self.active.as_ref().is_some_and(|v| compat::uses_compat(&v.executable))
     }
 
     fn repairable(&self) -> bool {
@@ -1220,7 +1221,7 @@ impl Model {
         let diagnostic = self.release_diagnostic.as_ref();
         ui.set_release_diagnostic(
             diagnostic
-                .map(|d| d.detail(Platform::Windows))
+                .map(|d| d.detail(self.platform))
                 .unwrap_or_default()
                 .into(),
         );
@@ -2527,8 +2528,8 @@ impl Model {
                             format!("{problem}. O pacote estável anterior pode ser selecionado manualmente.")
                         } else if self.newer() && self.paused_offer() {
                             "Download pausado. Selecione Retomar para continuar.".into()
-                        } else if self.newer() && self.switching_to_compat() {
-                            "Atualizar troca para a edição Windows via Proton/Wine. Os saves Linux antigos ficam onde estão.".into()
+                        } else if self.newer() && self.switching_to_native_linux() {
+                            "A edição Linux nativa está disponível. Se instalar, a versão Wine/Proton e os saves dela ficam guardados.".into()
                         } else if self.newer() {
                             format!("{} está disponível.", self.remote.as_ref().unwrap().tag)
                         } else {
@@ -2570,7 +2571,7 @@ impl Model {
                     }
                 };
                 if let Some(d) = &diagnostic {
-                    self.message = d.detail(Platform::Windows);
+                    self.message = d.detail(self.platform);
                 }
                 self.release_diagnostic = diagnostic;
                 let game_offer = self.remote.as_ref().filter(|candidate| self.active.as_ref()
@@ -2997,7 +2998,7 @@ impl Model {
         }
         if self.prefs.auto && self.install_offer.is_none() && !self.active.as_ref().is_some_and(|v| v.published.is_empty()
             || self.remote.as_ref().is_some_and(|r| reliability::is_republished(v, r)))
-            && !self.switching_to_compat()
+            && !self.switching_to_native_linux()
             && self.active.is_some()
             && !matches!(self.release_diagnostic, Some(ReleaseDiagnostic::CheckFailed(_)))
             && self.blocked_newer.is_none()
@@ -3970,6 +3971,7 @@ fn action_focus_key(label: &str) -> &'static str {
         "Jogar" | "Atualizar" | "Instalar" | "Reparar" | "Retomar" | "Opções de beta" => "play",
         "Jogar instalada" => "play-installed",
         "Pausar download" | "Cancelar download" | "Recuperar instalação" | "Ver release" | "Buscar update" | "Configurar conexão" | "Instalar Wine" | "Guia do Proton" => "status",
+        "Mais atalhos" => "home-more",
         "Última atualização" => "home-news",
         "Entrar com convite" => "home-room",
         "Ver amigos e convites" => "home-friends",
@@ -4219,23 +4221,26 @@ fn page_actions(ui: &Launcher) -> Vec<UiAction> {
             } else {
                 a.push(("Diagnóstico de abertura", |w| w.invoke_set_page_with_mode(6)));
             }
-            a.push(("Gerenciar instalação", Launcher::invoke_open_manage));
-            a.push(("Meu PC roda?", Launcher::invoke_open_pc_check));
             if ui.get_launcher_update_available() {
                 a.push(("Atualização do launcher", open_launcher_settings));
             }
-            add_window_modes(&mut a);
-            a.push(("Trocar cidade", |w| w.set_city((w.get_city() + 1) % 3)));
-            a.push(("Última atualização", |w| w.set_page(1)));
-            a.push(("Entrar com convite", |w| {
-                if w.get_has_pending_room() && w.get_pending_room_ready() && w.get_room_link_input().is_empty() {
-                    w.invoke_enter_room_link();
-                } else {
-                    w.set_page(2);
-                }
-            }));
-            a.push(("Ver amigos e convites", |w| w.set_page(2)));
-            a.push(("Estúdio", Launcher::invoke_open_studio));
+            a.push(("Mais atalhos", Launcher::invoke_toggle_home_extras));
+            if ui.get_home_extras_open() {
+                a.push(("Meu PC roda?", Launcher::invoke_open_pc_check));
+                a.push(("Gerenciar instalação", Launcher::invoke_open_manage));
+                a.push(("Última atualização", |w| w.set_page(1)));
+                a.push(("Entrar com convite", |w| {
+                    if w.get_has_pending_room() && w.get_pending_room_ready() && w.get_room_link_input().is_empty() {
+                        w.invoke_enter_room_link();
+                    } else {
+                        w.set_page(2);
+                    }
+                }));
+                a.push(("Ver amigos e convites", |w| w.set_page(2)));
+                add_window_modes(&mut a);
+                a.push(("Estúdio", Launcher::invoke_open_studio));
+                a.push(("Trocar cidade", |w| w.set_city((w.get_city() + 1) % 3)));
+            }
         }
         1 => a.push(("Abrir releases", Launcher::invoke_releases)),
         2 => {
@@ -4574,6 +4579,10 @@ fn navigate(ui: &Launcher, nav: &mut PadUi, actions: impl IntoIterator<Item = Pa
             PadAction::Back if ui.get_launcher_mode() != 0 => ui.invoke_set_mode(0),
             PadAction::Back if ui.get_page() == 0 && ui.get_pc_check_open() => ui.set_pc_check_open(false),
             PadAction::Back if ui.get_runtime_guide_open() => ui.set_runtime_guide_open(false),
+            PadAction::Back if ui.get_page() == 0 && ui.get_home_extras_open() => {
+                ui.set_home_extras_open(false);
+                nav.focus = Some("Mais atalhos");
+            }
             PadAction::Back => ui.set_page(0),
             PadAction::ScrollPrevious | PadAction::ScrollNext if scrollable(ui) => {
                 ui.set_pad_scroll_direction(if ev == PadAction::ScrollNext { 1 } else { -1 });
@@ -4688,6 +4697,7 @@ fn update_controller_hint(
             ui.get_startup_launcher_action_enabled(),
             ui.get_startup_launcher_in_app(),
             ui.get_launcher_offer_in_app(),
+            ui.get_home_extras_open(),
         ];
         debug_assert!(flags.len() <= 72);
         let availability = flags
@@ -4722,7 +4732,11 @@ fn update_controller_hint(
         }
         let help = if scrollable(ui) { "  ·  ←→ Rolar" } else { "" };
         match actions.iter().find(|a| Some(a.0) == nav.focus) {
-            Some((label, _)) => format!("{bumper_glyph}  Abas · ↑↓  Ações · {confirm_glyph}  {label}{help}"),
+            Some((label, _)) => {
+                let label = if *label == "Mais atalhos" && ui.get_home_extras_open() { "Menos atalhos" } else { *label };
+                format!("{bumper_glyph}  Abas · ↑↓  Ações · {confirm_glyph}  {label}{help}")
+            }
+
             None => format!("{bumper_glyph}  Abas · ↑↓  Ações · {back_glyph}  Início"),
         }
     } else {
@@ -4847,11 +4861,7 @@ fn main() -> Result<()> {
     distribution::clean_setup_cache(restarting);
     let ui = Launcher::new().context("abrir interface Slint")?;
     ui.set_linux_host(platform == Platform::Linux);
-    ui.set_platform_label(if platform == Platform::Linux {
-        "Linux · jogo Windows"
-    } else {
-        platform.name()
-    }.into());
+    ui.set_platform_label(if platform == Platform::Linux { "Linux · nativo" } else { platform.name() }.into());
     let (prefs, preferences_warning) = read_preferences(&root);
     set_appearance(&ui, &prefs.appearance);
     if prefs.appearance.startup_sound {

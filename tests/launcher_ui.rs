@@ -50,6 +50,19 @@ fn activate_focused(ui: &Launcher, id: &str) {
     slint::platform::update_timers_and_animations();
 }
 
+fn open_home_extras(ui: &Launcher, window: &MinimalSoftwareWindow) {
+    if ui.get_home_extras_open() {
+        return;
+    }
+    activate_focused(ui, "home-more");
+    assert!(ui.get_home_extras_open(), "the home shortcut drawer opens with keyboard focus");
+    let size = ui.window().size();
+    let width = size.width as usize;
+    let mut pixels = vec![Rgb8Pixel::default(); width * size.height as usize];
+    ui.window().request_redraw();
+    assert!(window.draw_if_needed(|renderer| renderer.render(&mut pixels, width)));
+}
+
 // A software frame must contain visible contrast across appreciable areas.
 // One bright glyph/sample is not stable across Windows/Linux font rasterizers,
 // antialiasing, dark palettes, or an in-progress opacity animation.
@@ -161,6 +174,7 @@ fn native_views_render_and_route_actions() {
         let ui = weak.unwrap();
         ui.set_pc_check_summary("GPU/driver: Intel (i915). Disco: 4 GiB livres.".into());
     });
+    open_home_extras(&ui, &window);
     activate_focused(&ui, "pc-open");
     assert!(ui.get_pc_check_open());
     assert_eq!(
@@ -447,6 +461,7 @@ fn native_views_render_and_route_actions() {
     let modes = Rc::new(Cell::new(0));
     let callback = modes.clone();
     ui.on_mode_changed(move || callback.set(callback.get() + 1));
+    open_home_extras(&ui, &window);
     activate_focused(&ui, "mode-mini");
     assert_eq!(ui.get_launcher_mode(), 1);
     assert_eq!(modes.get(), 1);
@@ -461,6 +476,7 @@ fn native_views_render_and_route_actions() {
     ui.set_status_text("Jogo instalado.".into());
     ui.set_launcher_update_status("Nenhuma atualização nova do launcher.".into());
     ui.set_manage_installed(true);
+    open_home_extras(&ui, &window);
     activate_focused(&ui, "mode-couch");
     assert_eq!(ui.get_launcher_mode(), 2);
     render(&window, 1120, 740, "13-modo-sofa");
@@ -708,15 +724,23 @@ fn exercise_santa_luz(
     let before = launched.get();
     click(ui, 91.0, 492.0);
     assert_eq!(launched.get(), before + 1, "desktop dock launches at minimum size");
+    open_home_extras(ui, window);
     activate_focused(ui, "home-news");
     assert_eq!(ui.get_page(), 1, "home news opens real release notes");
+    assert!(!ui.get_home_extras_open(), "leaving Home collapses the optional shortcuts");
     ui.set_page(0);
+    open_home_extras(ui, window);
     activate_focused(ui, "home-room");
     assert_eq!(ui.get_page(), 2, "home room opens the existing invitation flow");
     ui.set_page(0);
+    open_home_extras(ui, window);
     activate_focused(ui, "home-friends");
     assert_eq!(ui.get_page(), 2, "home friends opens the existing social screen");
     ui.set_page(0);
+    assert!(!ui.get_home_extras_open());
+    open_home_extras(ui, window);
+    activate_focused(ui, "home-more");
+    assert!(!ui.get_home_extras_open(), "the same keyboard shortcut can collapse the drawer");
 
     ui.set_theme_contrast(true);
     at_size(1366, 768, "28-santa-luz-contraste");
@@ -1205,6 +1229,7 @@ fn redesigned_home_has_a_persistent_dark_launch_dock() {
         assert_eq!(ui.get_launcher_mode(), 0, "the old Miniplayer toolbar cannot intercept the dock");
     }
     let original = calls.get();
+    open_home_extras(&ui, &window);
     activate_focused(&ui, "pc-open");
     assert!(ui.get_pc_check_open());
     // Offscreen has no event loop: mount each conditional view before
@@ -1215,10 +1240,12 @@ fn redesigned_home_has_a_persistent_dark_launch_dock() {
     assert!(!ui.get_pc_check_open());
     ui.window().request_redraw();
     render(&window, 590, 520, "launcher-compacto-volta");
+    open_home_extras(&ui, &window);
     activate_focused(&ui, "manage");
     assert!(ui.get_manage_open());
     ui.window().request_redraw();
     render(&window, 590, 520, "launcher-compacto-gerencia");
+    open_home_extras(&ui, &window);
     activate_focused(&ui, "home-news");
     assert_eq!(ui.get_page(), 0, "the modal still blocks background shortcuts");
     let escape = slint::platform::Key::Escape.into();
@@ -1226,11 +1253,13 @@ fn redesigned_home_has_a_persistent_dark_launch_dock() {
     assert!(!ui.get_manage_open(), "Escape closes the mounted modal");
     ui.window().request_redraw();
     render(&window, 590, 520, "launcher-compacto-gerencia-volta");
+    open_home_extras(&ui, &window);
     activate_focused(&ui, "home-news");
     assert_eq!(ui.get_page(), 1);
     ui.set_page(0);
     ui.window().request_redraw();
     render(&window, 590, 520, "launcher-compacto-noticias-volta");
+    open_home_extras(&ui, &window);
     activate_focused(&ui, "home-room");
     assert_eq!(ui.get_page(), 2);
     assert_eq!(calls.get(), original, "home shortcuts never launch the game");

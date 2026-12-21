@@ -134,7 +134,12 @@ export component Launcher inherits Window {
         root.begin-reveal();
         root.city-changed();
     }
+    in-out property <bool> home-extras-open: false;
+    public function toggle-home-extras() {
+        root.home-extras-open = !root.home-extras-open;
+    }
     changed page => {
+        root.home-extras-open = false;
         root.begin-reveal();
         root.manage-open = false;
         root.install-open = false;
@@ -491,11 +496,8 @@ export component Launcher inherits Window {
 
         if !root.pc-check-open && !root.runtime-guide-open: home := Rectangle {
             width: 100%; height: 100%;
-            private property <length> social-w: clamp(self.width * 0.29, 187px, 420px);
-            private property <length> main-w: self.width - self.social-w - root.gap;
-            private property <length> edge: root.compact ? 12px : 21px;
             home-scroll := PageScroll {
-                x: 0px; y: 0px; width: home.main-w; height: home.height - 9px;
+                x: 0px; y: 0px; width: min(760px, home.width); height: home.height - 9px;
                 scroll-event: root.pad-scroll-sequence; direction: root.pad-scroll-direction;
                 VerticalLayout {
                     padding-top: root.short ? 1px : 11px; padding-right: 13px;
@@ -515,18 +517,6 @@ export component Launcher inherits Window {
                     }
                     if root.transferring: Etapas { stage: root.transfer-stage; amount: root.progress; }
                     if root.runtime-help != "" && !root.transferring: Note { text: root.runtime-hint; }
-                    Action {
-                        height: root.short ? 36px : 43px; label: "Meu PC roda?";
-                        icon: @image-url("../assets/coast-screen.svg"); leading: true; arrow: true;
-                        pad-focused: root.pad-focus == "pc-open"; reveal(y,h) => { home-scroll.reveal-row(y,h); }
-                        activated => { root.open-pc-check(); }
-                    }
-                    Action {
-                        height: root.short ? 36px : 43px; label: "Gerenciar instalação";
-                        icon: @image-url("../assets/coast-folder.svg"); leading: true; arrow: true;
-                        pad-focused: root.pad-focus == "manage"; reveal(y,h) => { home-scroll.reveal-row(y,h); }
-                        activated => { root.open-manage(); }
-                    }
                     status-row := HorizontalLayout {
                         height: root.short ? 36px : 41px; spacing: 7px;
                         Action {
@@ -559,76 +549,69 @@ export component Launcher inherits Window {
                         activated => { root.set-page-with-mode(4); root.settings-group = 0; }
                     }
                     Action {
-                        height: root.short ? 36px : 42px;
-                        label: "Última atualização"; icon: @image-url("../assets/coast-news.svg"); leading: true; arrow: true;
-                        pad-focused: root.pad-focus == "home-news"; reveal(y,h) => { home-scroll.reveal-row(y,h); }
-                        activated => { root.page = 1; }
+                        height: 35px; flat: true; size: 13px;
+                        label: root.home-extras-open ? "Menos atalhos" : "Mais atalhos";
+                        pad-focused: root.pad-focus == "home-more";
+                        reveal(y,h) => { home-scroll.reveal-row(y,h); }
+                        activated => { root.toggle-home-extras(); }
                     }
-                    if root.channel != "": Tag {
-                        text: root.channel + "  ·  " + (root.offline ? "Downloads pausados" : root.available-text);
-                        color: Colors.muted; font-size: 11px;
-                    }
-                    modes-row := HorizontalLayout {
-                        height: 34px; spacing: 7px;
-                        Action { label: "Miniplayer"; horizontal-stretch: 1; size: 11px; inset: 4px;
-                            pad-focused: root.pad-focus == "mode-mini"; reveal(y,h) => { home-scroll.reveal-row(modes-row.y,h); }
-                            activated => { root.set-mode(1); } }
-                        Action { label: "Modo sofá"; horizontal-stretch: 1; size: 11px; inset: 4px;
-                            pad-focused: root.pad-focus == "mode-couch"; reveal(y,h) => { home-scroll.reveal-row(modes-row.y,h); }
-                            activated => { root.set-mode(2); } }
-                        Action { label: "Estúdio"; horizontal-stretch: 1; size: 11px; inset: 4px;
-                            pad-focused: root.pad-focus == "home-studio"; reveal(y,h) => { home-scroll.reveal-row(modes-row.y,h); }
-                            activated => { root.open-studio(); } }
-                    }
-                    cities-row := HorizontalLayout {
-                        height: 32px; spacing: 7px;
-                        for place[idx] in root.cities: Action {
-                            horizontal-stretch: 1; label: place; choice: true; active: root.city == idx; size: 11px; inset: 4px;
-                            pad-focused: root.pad-focus == "play-city" && root.city == idx;
-                            reveal(y,h) => { home-scroll.reveal-row(cities-row.y,h); }
-                            activated => { root.city = idx; }
-                        }
-                    }
-                }
-            }
-            Panel {
-                x: parent.main-w + root.gap; y: 0px; width: parent.social-w; height: parent.height - 9px;
-                background: Colors.surface.with-alpha(Colors.panel-opacity);
-                friend-scroll := PageScroll {
-                    x: home.edge; y: home.edge; width: parent.width - 2 * self.x; height: parent.height - 2 * self.y;
-                    VerticalLayout {
-                        spacing: root.short ? 8px : 12px; padding-right: 6px; alignment: start;
-                        Name { text: "Amigos"; font-size: root.compact ? 19px : 24px; }
-                        Note { text: root.social-profile; font-size: 13px; }
-                        Rule {}
-                        if root.invite-count != "": Note { text: root.invite-count; color: Colors.accent; }
-                        if root.pending-room-text != "": Note { text: root.pending-room-text; }
+                    if root.home-extras-open: extras := VerticalLayout {
+                        spacing: 7px; alignment: start;
                         Action {
-                            label: "Entrar com convite"; active: true; inset: 6px; size: root.compact ? 12px : 14px;
-                            pad-focused: root.pad-focus == "home-room"; reveal(y,h) => { friend-scroll.reveal-row(y,h); }
-                            activated => {
-                                if root.has-pending-room && root.pending-room-ready && root.room-link-input == "" { root.enter-room-link(); }
-                                else { root.page = 2; }
-                            }
+                            height: root.short ? 36px : 43px; label: "Meu PC roda?";
+                            icon: @image-url("../assets/coast-screen.svg"); leading: true; arrow: true;
+                            pad-focused: root.pad-focus == "pc-open"; reveal(y,h) => { home-scroll.reveal-row(extras.y + y,h); }
+                            activated => { root.open-pc-check(); }
                         }
                         Action {
-                            label: "Ver amigos e convites"; inset: 6px; size: root.compact ? 12px : 14px;
-                            pad-focused: root.pad-focus == "home-friends"; reveal(y,h) => { friend-scroll.reveal-row(y,h); }
-                            activated => { root.page = 2; }
+                            height: root.short ? 36px : 43px; label: "Gerenciar instalação";
+                            icon: @image-url("../assets/coast-folder.svg"); leading: true; arrow: true;
+                            pad-focused: root.pad-focus == "manage"; reveal(y,h) => { home-scroll.reveal-row(extras.y + y,h); }
+                            activated => { root.open-manage(); }
                         }
-                        if root.friends-rows.length > 0: Tag {
-                            text: "AMIGOS SINCRONIZADOS"; color: Colors.muted; letter-spacing: 0.3px;
+                        Action {
+                            height: root.short ? 36px : 42px;
+                            label: "Última atualização"; icon: @image-url("../assets/coast-news.svg"); leading: true; arrow: true;
+                            pad-focused: root.pad-focus == "home-news"; reveal(y,h) => { home-scroll.reveal-row(extras.y + y,h); }
+                            activated => { root.page = 1; }
                         }
-                        for idx in min(root.friends-rows.length, 3): Rectangle {
-                            private property <FriendRow> friend: root.friends-rows[idx];
-                            height: 25px;
-                            Rectangle {
-                                x: 1px; y: 9px; width: 7px; height: 7px; border-radius: 4px;
-                                background: friend.online ? Colors.accent : Colors.border;
+                        home-invite-row := HorizontalLayout {
+                            height: 37px; spacing: 7px;
+                            Action {
+                                label: "Entrar com convite"; horizontal-stretch: 1;
+                                pad-focused: root.pad-focus == "home-room";
+                                reveal(y,h) => { home-scroll.reveal-row(extras.y + home-invite-row.y,h); }
+                                activated => {
+                                    if root.has-pending-room && root.pending-room-ready && root.room-link-input == "" { root.enter-room-link(); }
+                                    else { root.page = 2; }
+                                }
                             }
-                            Note {
-                                x: 16px; width: parent.width - self.x; height: parent.height;
-                                text: friend.label; wrap: no-wrap; overflow: elide; vertical-alignment: center; font-size: 13px;
+                            Action {
+                                label: "Ver amigos e convites"; horizontal-stretch: 1;
+                                pad-focused: root.pad-focus == "home-friends";
+                                reveal(y,h) => { home-scroll.reveal-row(extras.y + home-invite-row.y,h); }
+                                activated => { root.page = 2; }
+                            }
+                        }
+                        modes-row := HorizontalLayout {
+                            height: 34px; spacing: 7px;
+                            Action { label: "Miniplayer"; horizontal-stretch: 1; size: 11px; inset: 4px;
+                                pad-focused: root.pad-focus == "mode-mini"; reveal(y,h) => { home-scroll.reveal-row(extras.y + modes-row.y,h); }
+                                activated => { root.set-mode(1); } }
+                            Action { label: "Modo sofá"; horizontal-stretch: 1; size: 11px; inset: 4px;
+                                pad-focused: root.pad-focus == "mode-couch"; reveal(y,h) => { home-scroll.reveal-row(extras.y + modes-row.y,h); }
+                                activated => { root.set-mode(2); } }
+                            Action { label: "Estúdio"; horizontal-stretch: 1; size: 11px; inset: 4px;
+                                pad-focused: root.pad-focus == "home-studio"; reveal(y,h) => { home-scroll.reveal-row(extras.y + modes-row.y,h); }
+                                activated => { root.open-studio(); } }
+                        }
+                        cities-row := HorizontalLayout {
+                            height: 32px; spacing: 7px;
+                            for place[idx] in root.cities: Action {
+                                horizontal-stretch: 1; label: place; choice: true; active: root.city == idx; size: 11px; inset: 4px;
+                                pad-focused: root.pad-focus == "play-city" && root.city == idx;
+                                reveal(y,h) => { home-scroll.reveal-row(extras.y + cities-row.y,h); }
+                                activated => { root.city = idx; }
                             }
                         }
                     }
@@ -684,7 +667,7 @@ export component Launcher inherits Window {
                             Chapter { text: "01   /   PREPARE O LINUX"; }
                             Note { text: root.runtime-proton ?
                                 "Já existe um perfil Proton neste computador. Instale umu-launcher pelo gerenciador de pacotes da sua distribuição. O comando umu-run precisa estar disponível." :
-                                "O jogo usa a versão de Windows. No CachyOS ou Arch, com o sistema atualizado, use o comando abaixo. Em outras distribuições, procure o Wine no repositório oficial.";
+                                "Sua instalação atual é a edição Windows. No CachyOS ou Arch, use o comando abaixo se quiser continuar usando essa edição. A edição Linux nativa não precisa de Wine.";
                                 color: Colors.text; font-size: 15px; }
                             if !root.runtime-proton: LineEdit {
                                 text: "sudo pacman -S wine"; read-only: true; font-size: 15px; height: 42px;

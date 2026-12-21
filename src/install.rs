@@ -2383,7 +2383,10 @@ printf '%s\n' "$WINEPREFIX" "$PWD" "$@" > compat-proof.txt
         server.join().unwrap();
 
         let (windows, server) = serve_zip(build_zip(), 9, "v1");
-        assert_eq!(windows.archive.platform(), Platform::game_download().unwrap());
+        // Legacy Windows packages remain usable on Linux for existing installs
+        // and explicit recovery, but are no longer chosen for new downloads.
+        assert_eq!(windows.archive.platform(), Platform::Windows);
+        assert_eq!(Platform::game_download().unwrap(), Platform::Linux);
         let v = install(root.path(), &client, &windows, &cancel, 0, |_, _| {}).unwrap();
         server.join().unwrap();
         verify_installed_full(root.path(), &v).unwrap();
@@ -2399,6 +2402,21 @@ printf '%s\n' "$WINEPREFIX" "$PWD" "$@" > compat-proof.txt
             exe.to_str().unwrap(), "-screen-width", "960",
         ]);
         assert_eq!(validate_previous(root.path()).unwrap().asset_id, 10);
+
+        // An explicit switch to the native package retains both the Windows
+        // installation for rollback and the separate Wine save directory.
+        let compat_save = root.path().join("wine-prefix").join("test-save");
+        fs::create_dir_all(compat_save.parent().unwrap()).unwrap();
+        fs::write(&compat_save, b"wine-save").unwrap();
+        let (mut native, server) = serve_zip(build_linux(false), 11, "v1");
+        native.archive = Archive::LinuxTarGz;
+        let activated = install(root.path(), &client, &native, &cancel, 0, |_, _| {}).unwrap();
+        server.join().unwrap();
+        assert_eq!(platform_for_executable(&activated.executable), Some(Platform::Linux));
+        let mut process = launch(root.path(), &activated).unwrap();
+        assert!(process.wait().unwrap().success());
+        assert_eq!(validate_previous(root.path()).unwrap().asset_id, v.asset_id);
+        assert_eq!(fs::read(compat_save).unwrap(), b"wine-save");
     }
 
     #[cfg(target_os = "linux")]

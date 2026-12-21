@@ -36,9 +36,10 @@ jobs:
       - name: Testar assinatura e troca do executável Linux
         run: |
           cargo test --release --locked --bin costa-livre-launcher 'launcher_distribution::' -- --test-threads=1
+          cargo test --release --locked --bin costa-livre-launcher 'pad_navigation_tests::' -- --test-threads=1
       - name: Testar interface Slint sem janela
         run: cargo test --release --locked --test launcher_ui
-      - name: Consultar o ZIP Windows compartilhado (sonda externa)
+      - name: Consultar o jogo Linux nativo (sonda externa)
         continue-on-error: true
         run: target/release/costa-livre-launcher --check-release
       - name: Empacotar

@@ -1,12 +1,12 @@
 # Costa Livre 2 Launcher
 
-Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher não precisa de navegador embutido, WebView2 ou Unity para iniciar. A tela inicial tem um painel escuro sem imagens, atalhos de instalação e diagnóstico, amigos e um botão de ação fixo no rodapé. Miniplayer, Modo sofá e Estúdio oferecem os recursos de arte; as capas incorporadas são ilustrativas, não capturas do jogo.
+Central nativa para Windows e Linux x64 feita em **Rust + Slint**. O launcher não precisa de navegador embutido, WebView2 ou Unity para iniciar. A tela inicial tem status da instalação, progresso de download quando necessário e o botão de ação no rodapé. Diagnóstico, amigos e os demais atalhos ficam agrupados em **Mais atalhos**. Miniplayer, Modo sofá e Estúdio oferecem os recursos de arte; as capas incorporadas são ilustrativas, não capturas do jogo.
 
 ## O que já faz
 
 - Abas **Jogo**, **Notícias**, **Amigos**, **Versões**, **Opções**, **Suporte** e **Ferramentas**.
 - Consulta o jogo e o launcher em segundo plano ao abrir, exceto no modo offline. Quando há versões mais novas disponíveis, o aviso inicial distingue **Jogo** de **Launcher**. Fechar o aviso mantém disponíveis as ações de atualização já existentes. Enquanto a janela está aberta, o catálogo do jogo é revisto periodicamente. O botão **Buscar atualização** faz uma consulta manual.
-- Instala, atualiza e abre o mesmo ZIP Windows do jogo nos dois sistemas. No Linux, o launcher continua nativo e abre o jogo via Proton (com `umu-run`) ou Wine. Atualização automática é opcional; a primeira instalação sempre exige clicar em **Instalar**. Uma versão mais antiga só entra por ação explícita de voltar.
+- Instala, atualiza e abre o pacote nativo do jogo: ZIP x64 no Windows, TAR.GZ x64 no Linux. Instalações Windows/Proton/Wine que já existam no Linux continuam disponíveis. Atualização automática é opcional; a primeira instalação sempre exige clicar em **Instalar**. Uma versão mais antiga só entra por ação explícita de voltar.
 - Quando só há uma beta compatível, **Opções de beta** abre a seção certa. Você escolhe se quer ativar o canal. O launcher não aceita betas nem inicia a primeira instalação sozinho.
 - Ao baixar uma instalação ou atualização do jogo, use **Pausar**. **Retomar** reabre a confirmação com o espaço necessário e o tamanho já guardado em cache. A pausa da mesma versão e do mesmo arquivo sobrevive a uma nova consulta e à reabertura do launcher, mesmo com atualização automática. Uma release diferente segue a preferência do canal. O servidor ainda pode exigir reinício do download. Em verificação, extração, importação ou reparo a ação continua sendo **Cancelar** até o início da aplicação.
 - Mostra progresso, cancela transferências, pode reinstalar a release disponível e volta para a instalação anterior. Retoma downloads interrompidos do mesmo pacote, inclusive após reabrir o launcher; o Estúdio permite ativar atualizações diferenciais quando há índice de blocos.
@@ -102,9 +102,9 @@ A substituição do catálogo existe apenas em `cfg(test)`. O ensaio não consul
 
 ## Jogar no Linux
 
-Instale **Proton via [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher)** (com `umu-run` no PATH) ou **Wine** (com `wine` ou `wine64` no PATH). Clique em **Instalar** e depois **Jogar**. Na primeira abertura, o launcher prefere Proton se detectar `umu-run`; caso contrário, usa Wine. O Proton pode baixar o próprio runtime na primeira abertura. O launcher não instala Wine nem altera o prefixo global. Por padrão, mantém o prefixo existente; em Ferramentas, você pode selecionar outro runtime explicitamente.
+Clique em **Instalar** e depois em **Jogar**. O launcher baixa a edição Linux x64 do repositório oficial e inicia `CostaLivre2.x86_64` diretamente, sem Wine nem Proton. Se não houver pacote Linux, ele não troca para Windows.
 
-O perfil fica em `proton-prefix` ou `wine-prefix` dentro da pasta do launcher e não é substituído quando o jogo atualiza. Builds Linux antigas já instaladas ainda abrem direto. A primeira troca de uma instalação Linux nativa para a edição Windows exige clicar em **Atualizar**, mesmo com atualização automática ligada. Essa troca preserva os saves Linux antigos no perfil original, mas **não os importa** para o perfil Windows.
+Quem já usa uma edição Windows pode continuar jogando com seu runtime atual. A troca para a edição Linux pede confirmação em **Atualizar**, mesmo com auto-update do jogo ligado. O launcher preserva a versão Windows anterior e seu perfil em `proton-prefix` ou `wine-prefix`; não converte os saves entre os dois sistemas.
 
 ### Meu PC roda?
 
@@ -157,7 +157,7 @@ Se você tentar **Jogar** sem um runtime compatível, o launcher mostra **Instal
 
 1. Abra [mibel10/CostaLivre2-Downloads → Releases](https://github.com/mibel10/CostaLivre2-Downloads/releases).
 2. Anexe **um** ZIP de Windows x64 à release, por exemplo `CostaLivre2-Windows-x64.zip`. Ele precisa conter `Costa Livre 2.exe` (ou `CostaLivre2.exe`), `UnityPlayer.dll` e a pasta `_Data` correspondente; uma pasta externa no ZIP é aceita. Inclua também as demais DLLs e arquivos que a Unity gerou. A primeira beta também é reconhecida com o nome legado `CostaLivre2Windows.zip`.
-3. Não precisa anexar um pacote Linux: o launcher atualizado escolhe o ZIP Windows nos dois sistemas. A build do launcher em si continua separada para cada sistema.
+3. Para Linux, anexe `CostaLivre2-Linux-x64.tar.gz` com `CostaLivre2.x86_64` executável, `UnityPlayer.so` e os dados da Unity. A build do launcher em si continua separada para cada sistema.
 4. Publique a release. **Rascunho não aparece para jogadores**. Se marcada como pré-release, habilite **Opções → Versões → Receber versões beta do jogo** no launcher. Se faltarem pacotes para sua plataforma, o Radar do Patch explica e oferece o link direto da release.
 5. Atualize a consulta no launcher. Sem pacote compatível, o app informa que não há release para o sistema atual e não substitui uma versão instalada.
 
@@ -170,7 +170,7 @@ Para exigir assinatura da equipe além do SHA-256 do GitHub, configure a variáv
 - `windows-update.json` com os campos exatos `release` (tag), `filename` (nome do ZIP), `bytes` e `sha256` (64 dígitos hex sem prefixo).
 - `windows-update.sig` com a assinatura Ed25519 dos bytes exatos de `windows-update.json`, em hex.
 
-Os dois sistemas usam o manifesto Windows acima. Os arquivos `linux-update.json` e `linux-update.sig` só são necessários para reparar instalações Linux nativas antigas distribuídas com assinatura.
+Para o TAR.GZ nativo, publique `linux-update.json` e `linux-update.sig` no mesmo formato, com os dados exatos do pacote Linux.
 
 Mantenha a chave privada apenas no ambiente de assinatura e não a inclua no repositório nem no launcher. Com o modo assinado ativo, ausência de manifesto, assinatura inválida ou digest divergente impede a instalação.
 
@@ -259,7 +259,7 @@ O botão de instalação mantém o lugar enquanto baixa, verifica e instala. A c
 - A retomada usa `Range` e `If-Range` com ETag forte ou Last-Modified quando disponíveis. Só aceita `206` com offset e tamanho total corretos. Um `200` reinicia o arquivo, sem concatenar; um `416` coerente reinicia de forma limitada. Respostas incompatíveis e SHA-256 incorreto invalidam os bytes do cache. Erros de rede têm no máximo três tentativas; rate limit não é contornado.
 - Antes de extrair, o launcher verifica o **SHA-256 de todos os bytes**, inclusive os recuperados do disco, em uma cópia publicada sem sobrescrever arquivos. Assinatura configurada e restrições de origem/redirecionamento continuam obrigatórias. Metadados locais não substituem a autenticação da release.
 - Velocidade e ETA contam apenas os bytes transferidos nesta tentativa; o progresso inclui o prefixo retomado. O orçamento considera os bytes ainda ausentes, uma cópia verificada do pacote, expansão e reserva de disco. Falta de espaço ou permissão mantém a versão ativa e o parcial recuperável.
-- Windows x64 e Linux x64 continuam usando o ZIP Windows, com Proton/umu ou Wine no Linux; reparo/rollback de TAR.GZ Linux legado continuam disponíveis.
+- Windows x64 usa o ZIP Windows; Linux x64 usa o TAR.GZ nativo. Reparar e voltar para uma instalação Windows/Proton/Wine anterior continuam disponíveis.
 
 ## Estúdio do launcher
 
