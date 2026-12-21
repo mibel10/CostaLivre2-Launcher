@@ -263,6 +263,12 @@ fn native_views_render_and_route_actions() {
     render(&window, 1120, 740, "06-inicio-jogar");
 
     ui.set_city(0);
+    // The Home city buttons are created only while Mais atalhos is expanded.
+    open_home_extras(&ui, &window);
+    let city_changes = Rc::new(RefCell::new(Vec::new()));
+    let changes = city_changes.clone();
+    let city_view = ui.as_weak();
+    ui.on_city_changed(move || changes.borrow_mut().push(city_view.unwrap().get_city()));
     ui.set_pad_focus("play-city".into());
     slint::platform::update_timers_and_animations();
     ui.set_pad_focus("".into());
@@ -278,6 +284,7 @@ fn native_views_render_and_route_actions() {
     render(&window, 1120, 740, "02-calado");
     next_city();
     assert_eq!(ui.get_city(), 2);
+    assert_eq!(city_changes.borrow().as_slice(), [1, 2]);
     render(&window, 1120, 740, "03-antutu");
     for page in 1..=5 {
         // The top bar retains every page, including those reordered by pins.
